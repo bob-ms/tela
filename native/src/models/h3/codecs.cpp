@@ -629,7 +629,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     });
   }
   std::vector<Impl::PrefixSheet> fitted;
-  fitted.reserve(pics.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
+  fitted.reserve(pics.size() + std::size_t(g.prompt_keyframe_count()));
   for (std::size_t i = 0; i < pics.size(); ++i) {
     if (!window_scope_includes(g.sheets[i].window_mask, window_index)) continue;
     const int qw = g.sheets[i].vision_width > 0 ? g.sheets[i].vision_width : g.sheets[i].width;
@@ -637,12 +637,12 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     fitted.push_back({qw, qh, int(i) + 1, vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, qw, qh)});
   }
   int next_label = int(pics.size()) + 1;
-  if (g.has_first_frame) {
+  if (g.has_first_frame && g.keyframes_in_prompt()) {
     if (!keyframes || !keyframes->first.rgb) throw std::runtime_error("encode_prompt: first_frame pixels missing");
     fitted.push_back({g.width, g.height, next_label++,
                       vae::fit_cover(keyframes->first.rgb, keyframes->first.width, keyframes->first.height, g.width, g.height)});
   }
-  if (g.has_last_frame) {
+  if (g.has_last_frame && g.keyframes_in_prompt()) {
     if (!keyframes || !keyframes->last.rgb) throw std::runtime_error("encode_prompt: last_frame pixels missing");
     fitted.push_back({g.width, g.height, next_label++,
                       vae::fit_cover(keyframes->last.rgb, keyframes->last.width, keyframes->last.height, g.width, g.height)});
@@ -975,8 +975,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
         const int qh = s.vision_height > 0 ? s.vision_height : s.height;
         sheet_vtokens += (qh / 32) * (qw / 32);
       }
-      const int kf_count = (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0);
-      sheet_vtokens += kf_count * (g.height / 32) * (g.width / 32);
+      sheet_vtokens += g.prompt_keyframe_count() * (g.height / 32) * (g.width / 32);
       int guide_vtokens = 0;
       for (const GuideGeometry& gg : g.guides) {
         const int sampled = gg.frames > 0 ? (gg.frames + 11) / 12 : 0;

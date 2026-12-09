@@ -114,6 +114,11 @@ int main() {
       const engine::Geometry g_mix = engine::geometry(mixed, s, &kf_first);
       check::require(g_mix.has_first_frame && g_mix.sheets.size() == 1,
                      "keyframes combine cleanly with ref sheet");
+      check::require(g_f.keyframes_in_prompt() && g_f.prompt_keyframe_count() == 1 &&
+                         g_b.prompt_keyframe_count() == 2,
+                     "keyframes without references are shown to the text encoder");
+      check::require(!g_mix.keyframes_in_prompt() && g_mix.prompt_keyframe_count() == 0,
+                     "keyframes beside a ref sheet are latent anchors only (ComfyUI AddGuide parity)");
       std::printf("fl2va geometry: canvas inference, alignment, and mixing guards ok\n");
 
       engine::PackSettings rs;

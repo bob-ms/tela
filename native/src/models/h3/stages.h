@@ -175,6 +175,10 @@ struct Geometry {
 
   bool has_guides() const noexcept { return !guides.empty(); }
   bool has_keyframes() const noexcept { return has_first_frame || has_last_frame || !pins.empty(); }
+  bool keyframes_in_prompt() const noexcept { return sheets.empty() && guides.empty(); }
+  int prompt_keyframe_count() const noexcept {
+    return keyframes_in_prompt() ? (has_first_frame ? 1 : 0) + (has_last_frame ? 1 : 0) : 0;
+  }
   const AudioGeometry& forced_audio() const noexcept {
     static constexpr AudioGeometry k_empty{};
     if (guides.size() == 1 && standalone_audios.empty()) return guides[0].audio;
