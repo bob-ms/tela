@@ -332,8 +332,8 @@ Not flipped in gen yet: regional and face pass flip together (lease cost, below)
 Crop and resamplers (D11), the edit patch with fit and `beside`, `ref_boost`, grounded encode with two images,
 partial denoise and initial latent (D5), colour match, sequential composite. Inputs: the keyframe, and per
 character box, `up_w/up_h`, soft mask, reference, LoRA, denoise, slot. gen-comfy gains an export graph that saves
-`BobmsFaceMasks`' boxes and soft masks losslessly (float safetensors), which is both the golden input and, until
-stage 4, what gen passes to tela. Gate: per-crop and mask-boundary parity on the stage-2 keyframes, both mask
+`BobmsFaceMasks`' boxes and soft masks losslessly (float safetensors), as golden input only: gen flips the face
+pass after stage 4 and never passes masks to tela. Gate: per-crop and mask-boundary parity on the stage-2 keyframes, both mask
 modes, zero-denoise slots, whole-frame PSNR.
 
 ### Stage 4. Face masks (D10)
@@ -383,6 +383,11 @@ Then: gen moves regional and face pass together; the default keyframe chain no l
 - **R4. vert's RAM** is already committed by the ComfyUI `mem_limit`s (`compose/services/comfyui.yml:114-119`);
   tela-4070's limit and its host-side LoRA buffers are in the stage-0 budget.
 - **R5. Reference pixels.** gen's library refs may not be the scripts' files; goldens use gen's graph inputs.
+
+## Hand-offs
+
+Each gen move is sent to gen's video-agent session (vert.default.i35y2yrd2jqm) first, which routes it into gen,
+so two sessions never edit `run-pictures.ts` at once. gen's S1 lease hardening is already on gen main.
 
 ## Open questions
 
