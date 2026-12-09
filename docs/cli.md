@@ -610,12 +610,15 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 
 | Method & Path | Mode | Purpose |
 |---|---|---|
-| `GET /health` | sync | Server status (`status: "ok"`, `version`, GPU, VRAM, render & video queue counts) |
+| `GET /health` | sync | Server status (`status: "ok"`, `version`, GPU, VRAM, renders and shared image/video job counts) |
 | `POST /free` | sync | Unload/park VRAM on demand while keeping the process alive |
 | `GET /v1/models` | sync | List installed H3/Viggle `.safetensors` checkpoints in `$TELA_MODELS/diffusion_models/` |
 | `GET /v1/models/{id}` | sync | Inspect a single installed checkpoint card |
-| `POST /v1/images/generations` | sync | OpenAI image generation (`prompt`, `size`, `model`, `response_format` `b64_json`/`url`, `seed`, `steps`, `cfg`, `quant`) |
-| `POST /v1/images/edits` | sync | Multipart or JSON (`image`/`ref` data URI or file) reference-conditioned image edit |
+| `POST /v1/images/generations` | sync or async (`202`) | OpenAI image generation (`prompt`, `size`, `model`, `response_format` `b64_json`/`url`, `seed`, `steps`, `cfg`, `quant`), or enqueue with `"async": true` |
+| `POST /v1/images/edits` | sync or async (`202`) | Multipart or JSON reference-conditioned edit, with the same `async` option |
+| `GET /v1/images/{id}` | sync | Poll `status`, `progress`, and `error` of an async image job |
+| `GET /v1/images/{id}/content` | sync | Stream the completed PNG, JPEG or WebP (also used by synchronous `response_format: "url"`) |
+| `DELETE /v1/images/{id}` | sync | Remove an image job and its artifact; cancel a queued or running job |
 | `POST /v1/videos` | async (`202`) | Enqueue video render job (JSON or multipart); returns `{"id":"vid_...","object":"video","status":"queued",...}` |
 | `GET /v1/videos/{id}` | sync | Poll async video job `status`, live `progress` (`0..100`), `elapsed_s`, and `error` |
 | `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` bytes |
@@ -654,7 +657,20 @@ curl -s -X POST http://127.0.0.1:8765/free
 
 `tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
 
-By default an HTTP request may not name a file on the server: media arrives as an upload or a data URL, and model-asset options such as `lora` and `video-vae-decode` are refused. `--allow-local-paths` is for a server whose every client may read the host's files (a private network, a sidecar): requests may then pass server paths for media and for model-asset options. Host-only options such as `device`, `preset` and `models` stay refused.
+HTTP `model` (a top-level field) and `checkpoint` take asset IDs relative to `diffusion_models/` in the configured model roots. `lora` takes an ID relative to `loras/`, with its usual optional `:strength[:mode]` suffix. Subfolders and spaces are allowed, for example `Krea 2/character/x.safetensors` as a LoRA ID. Absolute IDs, `..` components and missing assets are refused. `model: "default"` or `"tela"` selects the loaded default.
+
+Media arrives as multipart uploads or base64 data URIs. Use `--allow-local-paths` only on a trusted server: it also accepts server media paths and model-asset paths for options such as `video-vae-decode`, including the existing absolute `lora` syntax. `model`, `checkpoint` and LoRAs inside `regions`/`characters` still take IDs. Host-only options such as `device`, `preset` and `models` stay refused.
+
+### Async images and indexed inputs
+
+Images are synchronous unless the request sets `"async": true` (multipart: `-F 'async=true'`). `background` is the OpenAI background style and is still ignored. An async submission returns HTTP `202` with `{"id":"img_...","object":"image","status":"queued",...}`. Poll for `queued`, `in_progress`, `completed` or `failed`; failures carry `error.message`. Download `/content` after completion (`409` before completion or after failure). `DELETE` removes the job from polling and cancels work if still queued or running. A running job stays in the shared `/health` count until it exits. Async images use the video job queue and its existing capacity and retention limits.
+
+Pass indexed inputs as JSON keys `"image[0]"`, `"image[1]"`, … or multipart fields such as `-F 'image[0]=@scene.png'`. Supply contiguous indices starting at zero; field order does not matter. Do not mix indexed inputs and unindexed `image`/`refs` inputs. The fields below are only for `/v1/images/edits` with a Krea checkpoint. JSON takes arrays directly; multipart sends `regions` and `characters` as JSON array text and `description` and `crop` as scalar fields:
+
+- `regions`: one or two `{lora, strength, prompt, box}` objects. `lora` is a LoRA asset ID, `strength` is in `[0,2]`, and `prompt` is non-empty. `box` has `x,y` in `[0,1]`, `w,h` in `(0,1]`, and non-empty `desc`. The box must fit the frame to within `1e-9`. Supply `image[0]` as the scene and a non-empty `description`. `crop` defaults to `0`; a nonzero crop requires an explicit output width (`size` or `width`/`height`). Crop is a non-negative integer with `2*crop < width`.
+- `characters`: one or two `{lora, strength, prompt, denoise, ref}` objects, in slot order, optionally with both `mask` and `box`. `lora`, `strength` and `prompt` follow the same rules as for regions; `denoise` is in `[0,1]`. `image[0]` is the keyframe; `ref` and `mask` name distinct existing indices greater than zero, with no reuse across slots. The pixel `box` has non-negative integer `x,y` and positive integer `w,h`.
+
+Unknown fields in the edit schema are refused. Invalid fields return HTTP `400` with an `error.param` such as `characters[1].denoise`. Krea checkpoint detection and request validation are available, but Krea rendering itself is not implemented yet.
 
 ---
 

@@ -1,4 +1,5 @@
 #include "serve/internal.h"
+#include "serve/image_inputs.h"
 
 #include "engine/pipeline.h"
 
@@ -46,7 +47,8 @@ namespace {
 namespace fs = std::filesystem;
 using serve_detail::ArtifactFile;
 using serve_detail::Clock;
-using serve_detail::VideoRecord;
+using serve_detail::JobKind;
+using serve_detail::JobRecord;
 using serve_detail::openai_error;
 using serve_detail::send_json;
 using serve_detail::since_ms;
@@ -189,34 +191,60 @@ const engine::Family* resolve_family_for(const serve_detail::ServerCore& s, std:
     if (const engine::Family* f = s.backend.resolve_family(model)) return f;
   if (const engine::Family* f = probe_family_in_roots(model, active_roots(s))) return f;
   const auto fams = engine::families();
+  if (s.backend.resolve_spec)
+    if (const auto spec = s.backend.resolve_spec(model); spec && spec->family)
+      for (const auto& family : fams)
+        if (std::string_view(family.name) == spec->family) return &family;
   return fams.empty() ? nullptr : &fams[0];
 }
 
-std::string resolve_verified_model(const serve_detail::ServerCore& s, std::string_view requested,
-                                   const engine::Family** out_family = nullptr,
-                                   std::optional<engine::ModelSpec>* out_spec = nullptr) {
-  const auto roots = active_roots(s);
+const engine::Family* resolve_verified_model(const serve_detail::ServerCore& s, RenderSpec& spec,
+                                             const MediaResolver& resolver, std::string_view requested,
+                                             std::optional<engine::ModelSpec>* out_spec = nullptr) {
   const std::string def_model = s.current_default_model();
-  if (requested.empty()) {
-    if (out_family) *out_family = resolve_family_for(s, def_model);
-    if (out_spec && s.backend.resolve_spec) *out_spec = s.backend.resolve_spec({});
-    return {};
-  }
-  validate_model_id(requested);
   const std::string low = ascii_lower(requested);
-  if (low == "default" || low == "tela" || requested == def_model ||
+  if (requested.empty() || low == "default" || low == "tela" || requested == def_model ||
       (std::string(requested) + ".safetensors") == def_model) {
-    if (out_family) *out_family = resolve_family_for(s, def_model);
     if (out_spec && s.backend.resolve_spec) *out_spec = s.backend.resolve_spec(def_model);
-    return def_model;
+    if (!requested.empty()) spec.model = def_model;
+    return resolve_family_for(s, def_model);
   }
-  const nlohmann::json catalog = s.backend.list_models ? s.backend.list_models() : scan_diffusion_models(roots, def_model);
-  const auto hit = find_model_entry(catalog, requested);
-  if (!hit) throw BadRequest("model not found: " + std::string(requested), "model", 404, "model_not_found");
-  const std::string id = (*hit)["id"].get<std::string>();
-  if (out_family) *out_family = resolve_family_for(s, id);
-  if (out_spec) *out_spec = s.backend.resolve_spec ? s.backend.resolve_spec(id) : probe_model_in_roots(id, roots);
-  return id;
+  std::string id(requested);
+  auto path = resolver.find_asset_id("model", id, "diffusion_models");
+  if (path.empty()) {
+    const auto with_ext = id + ".safetensors";
+    path = resolver.find_asset_id("model", with_ext, "diffusion_models");
+    if (!path.empty()) id = with_ext;
+  }
+  if (!path.empty()) {
+    if (const auto p = probe_cached(path)) {
+      spec.model = std::move(id);
+      spec.resolved_model = std::move(path);
+      if (out_spec) *out_spec = p->spec;
+      return p->family;
+    }
+  } else if (s.backend.list_models) {
+    if (const auto hit = find_model_entry(s.backend.list_models(), id)) {
+      spec.model = (*hit)["id"].get<std::string>();
+      if (out_spec && s.backend.resolve_spec) *out_spec = s.backend.resolve_spec(spec.model);
+      return resolve_family_for(s, spec.model);
+    }
+  }
+  throw BadRequest("model not found: " + std::string(requested), "model", 404, "model_not_found");
+}
+
+const engine::Family* option_checkpoint_family(const RenderSpec& spec, const engine::Family* fallback,
+                                                std::optional<engine::ModelSpec>* model_spec = nullptr) {
+  if (spec.model.empty()) {
+    const auto checkpoint = find_option_value(spec.options, "checkpoint");
+    if (!checkpoint.empty()) {
+      if (const auto p = probe_cached(checkpoint)) {
+        if (model_spec) *model_spec = p->spec;
+        return p->family;
+      }
+    }
+  }
+  return fallback;
 }
 
 std::string take_json_geometry_dim(nlohmann::json& j, const char* key) {
@@ -305,7 +333,7 @@ void wire_edit_canvas_and_mask(serve_detail::ServerCore& s, RenderSpec& spec, st
 
 MediaResolver make_resolver(serve_detail::ServerCore& s, ScopedTempFiles& temps, bool force_local = false) {
   return {force_local ? SpecPolicy::local_fs : SpecPolicy::http_upload, s.work_dir, &temps, &s.seq,
-          force_local || s.backend.allow_local_paths};
+          force_local || s.backend.allow_local_paths, active_roots(s)};
 }
 
 void check_serving_ready(const serve_detail::ServerCore& s) {
@@ -361,14 +389,15 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   ScopedTempFiles temps;
   const MediaResolver resolver = make_resolver(s, temps);
   RenderSpec spec;
+  serve_detail::ImageInputs inputs;
   std::string response_format = "b64_json", output_format = "png", mask_path;
+  bool is_async = false;
   const engine::Family* family = nullptr;
 
   std::optional<std::string> size_val, width_val, height_val;
   if (req.is_multipart_form_data()) {
     if (!is_edit) throw BadRequest("multipart/form-data is only supported on /v1/images/edits");
-    spec.model = req.form.has_field("model") ? resolve_verified_model(s, req.form.get_field("model"), &family)
-                                             : (family = resolve_family_for(s, s.current_default_model()), std::string{});
+    family = resolve_verified_model(s, spec, resolver, req.form.get_field("model"));
     bool has_prompt = false;
     for (const auto& [k, field] : req.form.fields) {
       const std::string norm = ascii_lower(k);
@@ -382,10 +411,12 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       else if (norm == "output_format") output_format = ascii_lower(field.content);
       else if (norm == "output_compression") { int c = 0; if (!read_integer(field.content, c) || c < 0 || c > 100) throw BadRequest("'output_compression' must be in 0..100", "output_compression"); }
       else if (norm == "stream") { if (parse::toggle("stream", ascii_lower(field.content))) throw BadRequest("stream=true is not supported", "stream"); }
+      else if (norm == "async") is_async = parse::toggle("async", ascii_lower(field.content));
       else if (norm == "image" || norm == "image[]" || norm == "images") spec.refs.push_back(resolver.resolve_media("image", field.content, ".png"));
       else if (norm == "mask") mask_path = resolver.resolve_media("mask", field.content, ".png");
       else if (norm == "options" || norm == "options[]") apply_multipart_options(spec, field.content, family, resolver);
-      else apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
+      else if (!inputs.take_multipart(k, field.content, resolver))
+        apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
     }
     if (!has_prompt && !has_prompt_source(spec.options, family))
       throw BadRequest("missing required field 'prompt'", "prompt");
@@ -395,14 +426,14 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       const std::string saved = resolver.materialize_upload(k, f.content, f.filename, f.content_type, ".png");
       if (norm == "image" || norm == "image[]" || norm == "images" || norm == "ref" || norm == "refs") spec.refs.push_back(saved);
       else if (norm == "mask") mask_path = saved;
+      else if (serve_detail::is_indexed_image(k)) inputs.take_image(k, saved);
       else apply_spec_field(spec, k, saved, SpecPolicy::http_upload, family, &resolver, true);
     }
-    if (spec.refs.empty()) throw BadRequest("missing required 'image' file upload", "image");
   } else {
     nlohmann::json j = parse_json_object(req.body);
     if (j.contains("model") && !j["model"].is_null()) {
       if (!j["model"].is_string()) throw BadRequest("'model' must be a string", "model");
-      spec.model = resolve_verified_model(s, j["model"].get<std::string>(), &family);
+      family = resolve_verified_model(s, spec, resolver, j["model"].get<std::string>());
       j.erase("model");
     } else family = resolve_family_for(s, s.current_default_model());
 
@@ -425,9 +456,15 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
         throw BadRequest("'output_compression' must be in 0..100", "output_compression");
       j.erase("output_compression");
     }
+    if (j.contains("async")) {
+      if (!j["async"].is_boolean()) throw BadRequest("'async' must be a boolean", "async");
+      is_async = j["async"].get<bool>();
+      j.erase("async");
+    }
     take_str("response_format", response_format);
     take_str("output_format", output_format);
     for (const char* k : k_openai_ignored_image_keys) j.erase(k);
+    inputs.take_json(j, resolver);
     if (is_edit) {
       for (const char* field : {"image", "images"}) {
         if (!j.contains(field) || j[field].is_null()) continue;
@@ -450,8 +487,11 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     extract_json_geometry(j, size_val, width_val, height_val);
     parse_spec_json(j, spec, SpecPolicy::http_upload, family, &resolver, true);
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
-    if (is_edit && spec.refs.empty()) throw BadRequest("missing required 'image' input", "image");
   }
+  family = option_checkpoint_family(spec, family);
+  const bool accepts_krea_fields = is_edit && family && std::string_view(family->name) == "krea";
+  inputs.bind(spec, resolver, accepts_krea_fields, !mask_path.empty());
+  if (is_edit && spec.refs.empty()) throw BadRequest("missing required 'image' input", "image");
 
   if (response_format != "b64_json" && response_format != "url")
     throw BadRequest("'response_format' must be b64_json or url", "response_format");
@@ -469,9 +509,27 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   const std::string ctype = (output_format == "jpeg") ? "image/jpeg" : (output_format == "webp" ? "image/webp" : "image/png");
   const fs::path out_path = s.work_dir / (img_id + ext);
   spec.out = out_path.string();
+  if (is_async) {
+    auto rec = std::make_shared<JobRecord>();
+    rec->kind = JobKind::image;
+    rec->id = img_id;
+    rec->model = spec.model.empty() ? s.current_default_model() : spec.model;
+    rec->created_at = unix_now();
+    rec->size_label = spec.size;
+    rec->content_type = ctype;
+    rec->output_path = out_path;
+    rec->spec = std::move(spec);
+    rec->temp_inputs = std::move(temps);
+    const auto reply = s.enqueue_job(rec);
+    if (!reply) {
+      res.set_header("Retry-After", "5");
+      throw BadRequest("image job queue is full", std::nullopt, 503, "service_unavailable");
+    }
+    send_json(res, 202, *reply);
+    return;
+  }
   auto out_art = std::make_shared<ArtifactFile>(out_path);
-  if (!s.backend.render) throw std::runtime_error("render backend not configured");
-  const RenderResult rr = s.backend.render(spec, {});
+  const RenderResult rr = s.render_sync(spec);
   s.renders.fetch_add(1, std::memory_order_relaxed);
   std::error_code sz_ec;
   out_art->bytes = fs::file_size(out_path, sz_ec);
@@ -489,15 +547,14 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
 
 void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res) {
   check_serving_ready(s);
-  auto rec = std::make_shared<VideoRecord>();
+  auto rec = std::make_shared<JobRecord>();
   const MediaResolver resolver = make_resolver(s, rec->temp_inputs);
   const engine::Family* family = nullptr;
   std::optional<engine::ModelSpec> mspec;
 
   std::optional<std::string> size_val, width_val, height_val;
   if (req.is_multipart_form_data()) {
-    if (req.form.has_field("model")) rec->spec.model = resolve_verified_model(s, req.form.get_field("model"), &family, &mspec);
-    else { family = resolve_family_for(s, s.current_default_model()); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
+    family = resolve_verified_model(s, rec->spec, resolver, req.form.get_field("model"), &mspec);
     bool has_prompt = false;
     for (const auto& [k, field] : req.form.fields) {
       const std::string norm = ascii_lower(k);
@@ -523,7 +580,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     nlohmann::json j = parse_json_object(req.body);
     if (j.contains("model") && !j["model"].is_null()) {
       if (!j["model"].is_string()) throw BadRequest("'model' must be a string", "model");
-      rec->spec.model = resolve_verified_model(s, j["model"].get<std::string>(), &family, &mspec);
+      family = resolve_verified_model(s, rec->spec, resolver, j["model"].get<std::string>(), &mspec);
       j.erase("model");
     } else { family = resolve_family_for(s, s.current_default_model()); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
     if (j.contains("input_reference") && !j["input_reference"].is_null()) {
@@ -536,6 +593,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
   }
 
+  family = option_checkpoint_family(rec->spec, family, &mspec);
   const std::string def_model = s.current_default_model();
   if (mspec && !mspec->supports_video)
     throw BadRequest("model '" + (rec->spec.model.empty() ? def_model : rec->spec.model) + "' does not support video", "model");
@@ -552,7 +610,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   rec->output_path = s.work_dir / (rec->id + ".mp4");
   rec->spec.out = rec->output_path.string();
 
-  const auto reply = s.enqueue_video(rec);
+  const auto reply = s.enqueue_job(rec);
   if (!reply) {
     res.set_header("Retry-After", "5");
     throw BadRequest("video job queue is full", std::nullopt, 503, "service_unavailable");
@@ -598,8 +656,7 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     parse_spec_json(parse_json_object(req.body), spec, SpecPolicy::local_fs, nullptr, &resolver, true);
     if (spec.out.empty()) throw BadRequest("missing required string field 'out'", "out");
     validate_spec_geometry(spec);
-    if (!s.backend.render) throw std::runtime_error("render backend not configured");
-    const RenderResult rr = s.backend.render(spec, {});
+    const RenderResult rr = s.render_sync(spec);
     s.renders.fetch_add(1, std::memory_order_relaxed);
     send_json(res, 200, {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
                          {"wall_ms", rr.wall_ms}, {"dit_ms", rr.dit_ms}, {"encode_ms", rr.encode_ms},
@@ -619,7 +676,7 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
   if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" || p == "/v1/images/edits")
     return "POST";
   if (p == "/v1/videos") return "GET, POST";
-  if (p.starts_with("/v1/videos/")) return "GET, DELETE";
+  if (p.starts_with("/v1/videos/") || p.starts_with("/v1/images/")) return "GET, DELETE";
   return std::nullopt;
 }
 
@@ -678,11 +735,27 @@ void serve_detail::ServerCore::register_routes() {
       if (p.size() > 19 && p.starts_with("/v1/images/") && p.ends_with("/content")) {
         const std::string id(std::string_view(p).substr(11, p.size() - 19));
         const auto art = find_image_artifact(id);
-        if (!art || !art->file) send_json(res, 404, openai_error(404, "image artifact not found: " + id, "id"));
-        else {
+        if (art && art->file) {
           const std::string name = art->file->path.filename().string();
           stream_artifact(res, art->file, art->content_type, name);
+        } else {
+          auto lookup = get_job_artifact(id, JobKind::image);
+          switch (lookup.status) {
+            case ArtifactLookup::Status::ok: {
+              const std::string name = lookup.file->path.filename().string();
+              stream_artifact(res, std::move(lookup.file), lookup.content_type, name);
+              break;
+            }
+            case ArtifactLookup::Status::not_found: send_json(res, 404, openai_error(404, "image job not found: " + id, "id")); break;
+            case ArtifactLookup::Status::not_ready: send_json(res, 409, openai_error(409, "image job is not completed yet", "id")); break;
+          }
         }
+        return;
+      }
+      if (p.starts_with("/v1/images/") && p != "/v1/images/generations" && p != "/v1/images/edits") {
+        const std::string id(std::string_view(p).substr(11));
+        if (const auto body = get_job(id, JobKind::image)) send_json(res, 200, *body);
+        else send_json(res, 404, openai_error(404, "image job not found: " + id, "id"));
         return;
       }
       if (p == "/v1/videos") { handle_video_list(*this, req, res); return; }
@@ -692,7 +765,7 @@ void serve_detail::ServerCore::register_routes() {
           if (!v.empty() && v != "video") throw BadRequest("unsupported variant '" + v + "'", "variant");
         }
         const std::string id(std::string_view(p).substr(11, p.size() - 19));
-        auto lookup = get_video_artifact(id);
+        auto lookup = get_job_artifact(id);
         switch (lookup.status) {
           case ArtifactLookup::Status::ok:        stream_artifact(res, std::move(lookup.file), "video/mp4", id + ".mp4"); break;
           case ArtifactLookup::Status::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
@@ -706,7 +779,7 @@ void serve_detail::ServerCore::register_routes() {
       }
       if (p.starts_with("/v1/videos/")) {
         const std::string id(std::string_view(p).substr(11));
-        if (const auto body = get_video_json(id)) send_json(res, 200, *body);
+        if (const auto body = get_job(id)) send_json(res, 200, *body);
         else send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
         return;
       }
@@ -732,9 +805,18 @@ void serve_detail::ServerCore::register_routes() {
   http.Delete(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] {
       const std::string& p = req.path;
+      if (p.starts_with("/v1/images/") && p != "/v1/images/generations" && p != "/v1/images/edits" && !p.ends_with("/content")) {
+        const std::string id(std::string_view(p).substr(11));
+        switch (delete_job(id, JobKind::image)) {
+          case DeleteResult::ok: send_json(res, 200, {{"id", id}, {"object", "image.deleted"}, {"deleted", true}}); break;
+          case DeleteResult::not_found: send_json(res, 404, openai_error(404, "image job not found: " + id, "id")); break;
+          case DeleteResult::conflict: send_json(res, 409, openai_error(409, "cannot delete an image job while in_progress", "id")); break;
+        }
+        return;
+      }
       if (p.starts_with("/v1/videos/") && !p.ends_with("/content") && !p.ends_with("/events")) {
         const std::string id(std::string_view(p).substr(11));
-        switch (delete_video(id)) {
+        switch (delete_job(id)) {
           case DeleteResult::ok:        send_json(res, 200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}}); break;
           case DeleteResult::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
           case DeleteResult::conflict:  send_json(res, 409, openai_error(409, "cannot delete a video job while in_progress", "id")); break;

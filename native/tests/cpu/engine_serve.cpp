@@ -486,6 +486,30 @@ void test_openai_images_generations_and_edits() {
   }
 
   {
+    const auto queued = cli_http.Post("/v1/images/generations",
+                                      R"({"prompt":"cat","async":true,"background":"opaque"})", "application/json");
+    require(queued && queued->status == 202, "async image with OpenAI background queues a job");
+    const std::string id = nlohmann::json::parse(queued->body)["id"].get<std::string>();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    nlohmann::json job;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto response = cli_http.Get("/v1/images/" + id);
+      require(response && response->status == 200, "GET image job succeeds");
+      job = nlohmann::json::parse(response->body);
+      if (job["status"] == "completed") break;
+      std::this_thread::yield();
+    }
+    require(job["status"] == "completed", "image job completes");
+    const auto content = cli_http.Get("/v1/images/" + id + "/content");
+    require(content && content->status == 200 && content->body == fake_png, "image job content returned");
+    const auto deleted = cli_http.Delete("/v1/images/" + id);
+    require(deleted && deleted->status == 200 && nlohmann::json::parse(deleted->body)["deleted"] == true,
+            "image job deleted");
+    const auto missing = cli_http.Get("/v1/images/" + id);
+    require(missing && missing->status == 404, "deleted image job missing");
+  }
+
+  {
     const auto r_wh = cli_http.Post("/v1/images/generations",
                                     R"({"prompt":"cat","size":"1.5mp","width":640,"height":480})", "application/json");
     require(r_wh && r_wh->status == 200 && last_spec.width == 640 && last_spec.height == 480 &&

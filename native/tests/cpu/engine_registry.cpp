@@ -53,12 +53,69 @@ struct DirGuard {
     fs::remove_all(dir, ec);
   }
 };
+void write_krea_header(const fs::path& path, std::string_view prefix, bool projector, int kv_width) {
+  nlohmann::json header = nlohmann::json::object();
+  std::uint64_t offset = 0;
+  const auto tensor = [&](std::string_view name, int rows, int cols) {
+    const auto end = offset + std::uint64_t(rows) * cols;
+    header[std::string(prefix) + std::string(name)] = {
+        {"dtype", "I8"}, {"shape", {rows, cols}}, {"data_offsets", {offset, end}}};
+    offset = end;
+  };
+  if (projector) tensor("txtfusion.projector.weight", 1, 12);
+  tensor("blocks.0.attn.wq.weight", 6144, 6144);
+  tensor("blocks.0.attn.wk.weight", kv_width, 6144);
+  tensor("blocks.0.mlp.down.weight", 6144, 16384);
+  tensor("blocks.27.attn.wq.weight", 6144, 6144);
+  tensor("blocks.0.attn.qkv_proj.weight", 4, 4);
+  const std::string json = header.dump();
+  const std::uint64_t size = json.size();
+  std::ofstream file(path, std::ios::binary);
+  for (int i = 0; i < 8; ++i) file.put(static_cast<char>((size >> (8 * i)) & 255));
+  file << json;
+  file.seekp(static_cast<std::streamoff>(offset - 1), std::ios::cur);
+  file.put('\0');
+  require(bool(file), "synthetic Krea header written");
+}
+
+void test_krea(const fs::path& dir) {
+  const auto prefixed = dir / "krea_prefixed.safetensors";
+  write_krea_header(prefixed, "model.diffusion_model.", true, 1536);
+  const auto probed = engine::probe_model(prefixed);
+  require(probed && std::string_view(probed->spec.family) == "krea" && probed->spec.total_blocks == 28 &&
+              probed->spec.spatial_multiple == 16 && probed->spec.latent_channels == 16 &&
+              !probed->spec.supports_video && !probed->spec.supports_audio,
+          "prefixed Krea header wins even with the H3 signature");
+
+  const auto plain = dir / "krea_plain.safetensors";
+  write_krea_header(plain, "", true, 1536);
+  require(engine::probe_family_path(plain) == probed->family, "unprefixed Krea header is detected");
+
+  const auto wrong = dir / "krea_wrong_shape.safetensors";
+  write_krea_header(wrong, "", true, 6144);
+  require(!engine::probe_model(wrong), "wrong Krea block shape matches neither family");
+
+  const auto no_projector = dir / "krea_without_projector.safetensors";
+  write_krea_header(no_projector, "", false, 1536);
+  const Safetensors st(no_projector);
+  require(!probed->family->probe(st), "Krea block shapes without projector do not identify Krea");
+
+  auto pipeline = probed->family->create();
+  try {
+    (void)pipeline->render({}, nullptr, nullptr, nullptr);
+  } catch (const std::runtime_error& e) {
+    require(std::string_view(e.what()) == "krea rendering is not implemented yet", "Krea stub error");
+    return;
+  }
+  require(false, "Krea stub must refuse rendering");
+}
 
 }
 
 int main() {
   return check::run("engine_registry", [] {
     DirGuard tmp("tela_test_registry");
+    test_krea(tmp.dir);
 
     const fs::path h3_vid = tmp.dir / "h3_video.safetensors";
     write_tensors(h3_vid, {"blocks.0.attn.qkv_proj.weight", "audio_patch_proj.weight"});

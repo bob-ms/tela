@@ -257,17 +257,24 @@ error.
 - **D11. Resampling primitives.** PIL Lanczos on uint8, torch bilinear (align_corners false), torch bicubic with
   antialias, area downscale and Qwen smart_resize, each a host or GPU primitive with CPU tests against PIL and torch
   values.
-- **D12. Requests and jobs.** Krea renders are async jobs in the serve job store, counted for the lease drain
-  like video jobs (`serve/jobs.cpp:101`): `POST /v1/images/generations` and `/v1/images/edits` accept
-  `"background": true` and answer a job id, then `GET /v1/images/{id}`, `/content`, `DELETE`, mirroring
-  `/v1/videos`. Typed bindings, no paths inside free-text options:
-  - assets as root-relative ids under the models roots (`Krea 2/character/x.safetensors`), subfolders allowed,
-    `..` and absolute paths refused, existence checked; a new `HttpPolicy::asset_id` for `checkpoint`, `lora` and
-    the LoRAs inside `regions` and `characters`;
-  - media as indexed images: `image[0]` the scene or keyframe, `image[1..]` the references in `characters[]`
-    order, masks by index from the JSON; uploads or data URIs, or server paths under `--allow-local-paths`;
-  - `regions` and `characters` as JSON options with a schema, validated in a CPU test that also covers each
-    refusal.
+- **D12. Requests and jobs.** Submit Krea as an async image job: `POST /v1/images/generations` and
+  `/v1/images/edits` accept `"async": true` and return `202` and a job id. `background` remains the ignored
+  OpenAI style string. Poll `GET /v1/images/{id}`, fetch `/content` when complete, and `DELETE` to remove or
+  cancel a job. Images share the video job store and lease-drain counts; a cancelled render counts until it exits.
+  Typed bindings:
+  - `model`/`checkpoint` IDs are relative to `diffusion_models/`; `lora` (including `regions` and `characters`
+    LoRAs) is relative to `loras/`. `HttpPolicy::asset_id` allows subfolders like `Krea 2/character/x.safetensors`,
+    rejects `..` and absolute IDs, and checks existence. Keep the existing absolute top-level/option `lora` path
+    with `--allow-local-paths` for gen.
+  - `image[0]` is the scene or keyframe. Use contiguous `image[1..]` inputs, bound by explicit `ref` and `mask`
+    indices, not by upload order. Accept multipart uploads, base64 data URIs or server paths under
+    `--allow-local-paths`.
+  - On Krea `/v1/images/edits`, `regions` and `characters` are top-level arrays of one or two objects (JSON array
+    text in multipart), in slot order. Both use gen's `lora`, `strength`, and `prompt`. `regions` also has a
+    normalized `box` with `desc` and requires a non-empty `description`; `crop` is a non-negative integer, defaults
+    to zero and requires explicit width if nonzero (`2*crop < width`). Characters carry `denoise`, a required
+    `ref`, and optional `mask` and integer pixel `box` together, with no reused image indices. Refuse unknown
+    fields and report the failing field path, with CPU coverage of the contract.
 
 ## Parity harness (stage 0, used by every stage)
 

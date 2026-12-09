@@ -116,11 +116,14 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
   const std::string req_model = !job.model.empty() ? job.model : find_option_value(job.options, "checkpoint");
   std::string resolved_ckpt = st.policy.startup_checkpoint, target_family = st.policy.startup_family;
-  if (!req_model.empty() && ascii_lower(req_model) != "default" && ascii_lower(req_model) != "tela") {
-    const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint");
+  const bool use_default = req_model.empty() || ascii_lower(req_model) == "default" || ascii_lower(req_model) == "tela" ||
+                           (!job.model.empty() && req_model == fs::path(resolved_ckpt).filename().string());
+  fs::path ckpt_path = job.resolved_model;
+  if (ckpt_path.empty() && !use_default)
+    ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint");
+  if (!ckpt_path.empty()) {
     resolved_ckpt = ckpt_path.string();
-    if (auto p = probe_cached(ckpt_path); p && p->family)
-      target_family = p->spec.family ? std::string(p->spec.family) : std::string(p->family->name);
+    if (auto p = probe_cached(ckpt_path); p && p->family) target_family = p->family->name;
   }
   const std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   engine::VideoEncodeOptions encode = st.video_encode;
@@ -191,7 +194,7 @@ serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int 
     if (!http.bind_to_port(bind_host, p)) throw std::runtime_error("serve: failed to bind " + bind_host + ":" + std::to_string(p));
     bound_port = p;
   }
-  worker = std::thread([this] { run_video_worker(); });
+  worker = std::thread([this] { run_job_worker(); });
 }
 
 serve_detail::ServerCore::~ServerCore() noexcept { stop(); }

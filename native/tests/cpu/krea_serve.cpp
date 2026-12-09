@@ -1,0 +1,375 @@
+#include "check.h"
+#include "core/safetensors.h"
+#include "models/krea/pipeline.h"
+#include "serve.h"
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace h3;
+using check::require;
+using Json = nlohmann::json;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr const char* k_edits = "/v1/images/edits";
+constexpr const char* k_generate = "/v1/images/generations";
+constexpr const char* k_lora = "Krea 2/character/x.safetensors";
+constexpr const char* k_model = "Krea 2/realistic/x.safetensors";
+
+std::string bytes(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+struct RequestFixture {
+  check::ScratchDir tmp{"krea_serve"};
+  std::string failures;
+  std::function<void(const cli::RenderSpec&)> inspect;
+
+  cli::RenderBackend backend(bool allow_local_paths = false) {
+    const auto ckpt = tmp.dir / "diffusion_models" / k_model;
+    const auto lora = tmp.dir / "loras" / k_lora;
+    fs::create_directories(ckpt.parent_path());
+    fs::create_directories(lora.parent_path());
+    const std::byte value{0};
+    const std::pair<std::string, TensorView> tensors[] = {{"blocks.0.attn.qkv_proj.weight", {Dtype::i8, {1}, &value, 1}}};
+    write_safetensors(ckpt, tensors);
+    const std::vector<std::pair<std::string, TensorView>> adapter = {
+        {"blocks.0.attn.qkv_proj.lora_A.weight", {Dtype::i8, {1, 1}, &value, 1}},
+        {"blocks.0.attn.qkv_proj.lora_B.weight", {Dtype::i8, {1, 1}, &value, 1}},
+    };
+    write_safetensors(lora, adapter);
+    cli::RenderBackend b;
+    b.models_dir = tmp.dir;
+    b.work_dir = tmp.dir / "work";
+    b.allow_local_paths = allow_local_paths;
+    b.render = [&](const cli::RenderSpec& s, const cli::ProgressFn&) {
+      if (inspect) inspect(s);
+      std::ofstream out(s.out, std::ios::binary);
+      out << s.model << '\n' << cli::find_option_value(s.options, "checkpoint") << '\n'
+          << cli::find_option_value(s.options, "lora") << '\n';
+      for (const auto& ref : s.refs) out << bytes(ref);
+      return cli::RenderResult{.out = s.out, .frames = 1, .width = 64, .height = 64};
+    };
+    return b;
+  }
+
+  cli::RenderBackend krea_backend() {
+    auto b = backend();
+    b.resolve_family = [](std::string_view) { return &models::krea::family(); };
+    return b;
+  }
+
+  void reject(httplib::Client& http, const Json& body, std::string_view field, int status = 400,
+              const char* endpoint = k_edits) {
+    const auto r = http.Post(endpoint, body.dump(), "application/json");
+    if (!r || r->status != status || Json::parse(r->body)["error"]["param"] != field)
+      failures += std::string(field) + ": " + (r ? std::to_string(r->status) + " " + r->body : "no response") + '\n';
+  }
+
+  void accept(httplib::Client& http, const Json& body, std::string_view expected, const char* endpoint = k_edits) {
+    accept(http.Post(endpoint, body.dump(), "application/json"), expected);
+  }
+
+  void accept(const httplib::Result& r, std::string_view expected) {
+    if (!r || r->status != 200 || cli::base64::decode(Json::parse(r->body)["data"][0]["b64_json"].get<std::string>()) != expected)
+      failures += "expected render " + std::string(expected) + ": " + (r ? r->body : "no response") + '\n';
+  }
+};
+
+Json image_request() {
+  return {{"prompt", "p"}, {"size", "64x64"}, {"image[0]", "data:image/png;base64,QQ=="},
+          {"image[1]", "data:image/png;base64,Qg=="}, {"image[2]", "data:image/png;base64,Qw=="}};
+}
+
+Json region_request() {
+  Json j = image_request();
+  j["description"] = "scene";
+  j["regions"] = Json::array({{{"lora", k_lora}, {"strength", 2}, {"prompt", "p"},
+                                {"box", {{"x", 0.5000000005}, {"y", 0}, {"w", 0.5}, {"h", 1}, {"desc", "left"}}}}});
+  return j;
+}
+
+Json face_request() {
+  Json j = image_request();
+  j["characters"] = Json::array({{{"lora", k_lora}, {"strength", 0}, {"prompt", "first"}, {"denoise", 0}, {"ref", 2}},
+                                    {{"lora", k_lora}, {"strength", 2}, {"prompt", "second"}, {"denoise", 1}, {"ref", 1}}});
+  return j;
+}
+
+void test_asset_ids_and_indexed_images() {
+  RequestFixture f;
+  cli::HttpServer server(f.backend());
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+  const std::string ckpt = (f.tmp.dir / "diffusion_models" / k_model).string();
+  const std::string lora = (f.tmp.dir / "loras" / k_lora).string();
+  f.accept(http, {{"prompt", "p"}, {"model", k_model}}, std::string(k_model) + "\n\n\n", k_generate);
+  f.accept(http, {{"prompt", "p"}, {"checkpoint", k_model}, {"lora", std::string(k_lora) + ":0.6:branch"}},
+           "\n" + ckpt + "\n" + lora + ":0.6:branch\n", k_generate);
+  f.reject(http, {{"prompt", "p"}, {"model", "Krea 2/../x.safetensors"}}, "model", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"model", ckpt}}, "model", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"model", "Krea 2/missing.safetensors"}}, "model", 404, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"checkpoint", "Krea 2/../x.safetensors"}}, "checkpoint", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"checkpoint", ckpt}}, "checkpoint", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"checkpoint", "Krea 2/missing.safetensors"}}, "checkpoint", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"lora", "Krea 2/../x.safetensors"}}, "lora", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"lora", "C:\\outside\\x.safetensors"}}, "lora", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"lora", "Krea 2/missing.safetensors"}}, "lora", 400, k_generate);
+
+  f.reject(http, region_request(), "regions");
+  f.reject(http, face_request(), "characters");
+  f.accept(http, image_request(), "\n\n\nABC");
+  f.accept(http.Post(k_edits, httplib::UploadFormDataItems{{"image[1]", "B", "ref.png", "image/png"},
+                                                        {"image[0]", "A", "key.png", "image/png"},
+                                                        {"prompt", "p", "", ""}}), "\n\n\nAB");
+  Json j = image_request(); j.erase("image[1]");
+  f.reject(http, j, "image[1]");
+  j = image_request(); j["image[03]"] = j["image[0]"];
+  f.reject(http, j, "image[03]");
+  j = image_request(); j["image[-1]"] = j["image[0]"];
+  f.reject(http, j, "image[-1]");
+  j = image_request(); j["image[1]"] = 1;
+  f.reject(http, j, "image[1]");
+  j = image_request(); j["image[1]"] = ckpt;
+  f.reject(http, j, "image[1]");
+  j = image_request(); j["image"] = j["image[0]"];
+  f.reject(http, j, "image");
+  const auto dup = http.Post(k_edits, httplib::UploadFormDataItems{{"image[0]", "A", "key.png", "image/png"},
+                                                                  {"image[0]", "B", "ref.png", "image/png"},
+                                                                  {"prompt", "p", "", ""}});
+  if (!dup || dup->status != 400 || Json::parse(dup->body)["error"]["param"] != "image[0]")
+    f.failures += "duplicate multipart image[0] not rejected at image[0]\n";
+
+  cli::HttpServer trusted(f.backend(true));
+  trusted.start();
+  httplib::Client local("127.0.0.1", trusted.port());
+  const auto path = f.tmp.dir / "source.png";
+  std::ofstream(path) << 'A';
+  f.accept(local, {{"prompt", "p"}, {"image[0]", path.string()}}, "\n\n\nA");
+  require(f.failures.empty(), f.failures);
+}
+
+void test_regions() {
+  RequestFixture f;
+  f.inspect = [&](const cli::RenderSpec& s) {
+    require(s.edits.regions.size() == 1 && s.edits.description == "scene" && (s.edits.crop == 0 || s.edits.crop == 31),
+            "regional fields are bound to the render");
+    const auto& region = s.edits.regions[0];
+    require(region.look.lora == (f.tmp.dir / "loras" / k_lora).string() && region.look.strength == 2 &&
+                region.look.prompt == "p" && region.box.desc == "left" && region.box.w == 0.5,
+            "regional LoRA is resolved, with its prompt and box");
+  };
+  cli::HttpServer server(f.krea_backend());
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+  f.reject(http, region_request(), "regions", 400, k_generate);
+  f.accept(http, region_request(), "\n\n\nABC");
+  const auto reject = [&](std::string_view pointer, const Json& value, std::string_view field) {
+    auto j = region_request(); j[Json::json_pointer(std::string(pointer))] = value;
+    f.reject(http, j, field);
+  };
+  reject("/regions", nullptr, "regions");
+  reject("/regions", Json::array(), "regions");
+  reject("/regions", Json::array({1, 2, 3}), "regions");
+  reject("/regions/0", 1, "regions[0]");
+  reject("/regions/0/unknown", true, "regions[0].unknown");
+  reject("/regions/0/lora", "", "regions[0].lora");
+  reject("/regions/0/lora", "../x.safetensors", "regions[0].lora");
+  reject("/regions/0/lora", "/x.safetensors", "regions[0].lora");
+  reject("/regions/0/lora", "missing.safetensors", "regions[0].lora");
+  reject("/regions/0/strength", -0.01, "regions[0].strength");
+  reject("/regions/0/strength", 2.01, "regions[0].strength");
+  reject("/regions/0/strength", "1", "regions[0].strength");
+  reject("/regions/0/prompt", "", "regions[0].prompt");
+  reject("/regions/0/box", 1, "regions[0].box");
+  reject("/regions/0/box/extra", 1, "regions[0].box.extra");
+  reject("/regions/0/box/x", -0.1, "regions[0].box.x");
+  reject("/regions/0/box/x", 1.1, "regions[0].box.x");
+  reject("/regions/0/box/y", -0.1, "regions[0].box.y");
+  reject("/regions/0/box/y", 1.1, "regions[0].box.y");
+  reject("/regions/0/box/w", 0, "regions[0].box.w");
+  reject("/regions/0/box/w", 1.1, "regions[0].box.w");
+  reject("/regions/0/box/h", 0, "regions[0].box.h");
+  reject("/regions/0/box/h", 1.1, "regions[0].box.h");
+  reject("/regions/0/box/x", 0.6, "regions[0].box.w");
+  reject("/regions/0/box/y", 0.1, "regions[0].box.h");
+  reject("/regions/0/box/desc", "", "regions[0].box.desc");
+  reject("/description", "", "description");
+  reject("/crop", -1, "crop");
+  reject("/crop", 0.5, "crop");
+  reject("/crop", 32, "crop");
+  reject("/crop", 18446744073709551615ull, "crop");
+  auto j = region_request(); j.erase("description");
+  f.reject(http, j, "description");
+  j = region_request(); j.erase("size"); j["crop"] = 1;
+  f.reject(http, j, "crop");
+  j = region_request(); j["mask"] = j["image[0]"];
+  f.reject(http, j, "mask");
+  j = region_request(); j["regions"][0].erase("prompt");
+  f.reject(http, j, "regions[0].prompt");
+  j = region_request(); j["crop"] = 31;
+  f.accept(http, j, "\n\n\nABC");
+  f.accept(http.Post(k_edits, httplib::UploadFormDataItems{{"image[0]", "A", "scene.png", "image/png"},
+                                                        {"description", "scene", "", ""},
+                                                        {"size", "64x64", "", ""},
+                                                        {"regions", j["regions"].dump(), "", ""},
+                                                        {"crop", "31", "", ""}, {"prompt", "p", "", ""}}), "\n\n\nA");
+  require(f.failures.empty(), f.failures);
+}
+
+void test_characters() {
+  RequestFixture f;
+  f.inspect = [](const cli::RenderSpec& s) {
+    require(s.edits.characters.size() == 2, "both character slots are bound");
+    const auto& first = s.edits.characters[0];
+    const auto& second = s.edits.characters[1];
+    require(first.look.prompt == "first" && first.ref == 2 && first.denoise == 0 &&
+                second.look.prompt == "second" && second.ref == 1 && second.denoise == 1,
+            "slot order is independent of the order of reference inputs");
+    if (s.refs.size() == 3) require(!first.mask, "mask and box may be omitted");
+    else require(first.mask && first.mask->image == 3 && first.mask->box.w == 2, "mask and box are bound together");
+  };
+  cli::HttpServer server(f.krea_backend());
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+  f.accept(http, face_request(), "\n\n\nABC");
+  auto masked = face_request();
+  masked["image[3]"] = "data:image/png;base64,RA==";
+  masked["characters"][0]["mask"] = 3;
+  masked["characters"][0]["box"] = {{"x", 0}, {"y", 1}, {"w", 2}, {"h", 3}};
+  f.accept(http, masked, "\n\n\nABCD");
+  const auto reject = [&](std::string_view pointer, const Json& value, std::string_view field) {
+    auto j = masked; j[Json::json_pointer(std::string(pointer))] = value;
+    f.reject(http, j, field);
+  };
+  reject("/characters", Json::object(), "characters");
+  reject("/characters", Json::array(), "characters");
+  reject("/characters", Json::array({1, 2, 3}), "characters");
+  reject("/characters/0", nullptr, "characters[0]");
+  reject("/characters/1/mystery", true, "characters[1].mystery");
+  reject("/characters/1/lora", "missing.safetensors", "characters[1].lora");
+  reject("/characters/1/strength", 2.01, "characters[1].strength");
+  reject("/characters/1/prompt", "", "characters[1].prompt");
+  reject("/characters/1/denoise", -0.01, "characters[1].denoise");
+  reject("/characters/1/denoise", 1.01, "characters[1].denoise");
+  reject("/characters/1/ref", 0, "characters[1].ref");
+  reject("/characters/1/ref", -1, "characters[1].ref");
+  reject("/characters/1/ref", 1.5, "characters[1].ref");
+  reject("/characters/1/ref", 4, "characters[1].ref");
+  reject("/characters/1/ref", 2, "characters[1].ref");
+  reject("/characters/1/ref", 3, "characters[1].ref");
+  reject("/characters/0/mask", 0, "characters[0].mask");
+  reject("/characters/0/mask", 2, "characters[0].mask");
+  reject("/characters/0/mask", 4, "characters[0].mask");
+  reject("/characters/0/box/x", -1, "characters[0].box.x");
+  reject("/characters/0/box/y", 1.5, "characters[0].box.y");
+  reject("/characters/0/box/w", 0, "characters[0].box.w");
+  reject("/characters/0/box/h", 0, "characters[0].box.h");
+  reject("/characters/0/box/extra", 1, "characters[0].box.extra");
+  auto j = masked; j["characters"][0].erase("box");
+  f.reject(http, j, "characters[0].box");
+  j = masked; j["characters"][0].erase("mask");
+  f.reject(http, j, "characters[0].mask");
+  j = face_request(); j.erase("image[0]");
+  f.reject(http, j, "image[0]");
+  require(f.failures.empty(), f.failures);
+}
+
+Json poll(httplib::Client& http, const std::string& path, std::string_view state) {
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  do {
+    const auto r = http.Get(path);
+    require(r && r->status == 200, "poll job " + path);
+    auto j = Json::parse(r->body);
+    if (j["status"] == state) return j;
+    std::this_thread::yield();
+  } while (std::chrono::steady_clock::now() < deadline);
+  throw std::runtime_error("job did not reach " + std::string(state));
+}
+
+void test_image_cancellation_and_failure() {
+  check::ScratchDir tmp("image_jobs");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool interrupted = false, released = false;
+  cli::RenderBackend backend;
+  backend.work_dir = tmp.dir;
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    std::ofstream(spec.out) << "partial";
+    if (spec.prompt == "fail") throw std::runtime_error("krea rendering is not implemented yet");
+    std::unique_lock lk(mu);
+    cv.wait_for(lk, 5s, [&] { return released; });
+    throw std::runtime_error("cancelled");
+  };
+  backend.cancel = [&] {
+    std::lock_guard lk(mu);
+    interrupted = true;
+    cv.notify_all();
+  };
+  cli::HttpServer server(std::move(backend));
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+  auto post = [&](const char* endpoint, const Json& j) {
+    const auto r = http.Post(endpoint, j.dump(), "application/json");
+    require(r && r->status == 202, "async job queued");
+    return Json::parse(r->body)["id"].get<std::string>();
+  };
+  const std::string path = "/v1/images/" + post(k_generate, {{"prompt", "block"}, {"async", true}});
+  (void)poll(http, path, "in_progress");
+  const std::string queued = "/v1/images/" + post(k_generate, {{"prompt", "queued"}, {"async", true}});
+  const auto counts = http.Get("/health");
+  require(counts && Json::parse(counts->body)["jobs_queued"] == 1 && Json::parse(counts->body)["jobs_in_progress"] == 1,
+          "lease drain counts queued and running image jobs");
+  const auto queued_delete = http.Delete(queued);
+  require(queued_delete && queued_delete->status == 200, "queued image job deletes");
+  const auto queued_missing = http.Get(queued);
+  require(queued_missing && queued_missing->status == 404, "deleted queued image job disappears");
+  const auto cancelled = http.Delete(path);
+  require(cancelled && cancelled->status == 200, "running image job cancels");
+  const auto still_active = http.Get("/health");
+  bool did_interrupt = false;
+  {
+    std::lock_guard lk(mu);
+    did_interrupt = interrupted;
+    released = true;
+  }
+  cv.notify_all();
+  require(did_interrupt, "running cancellation is relayed to backend");
+  require(still_active && Json::parse(still_active->body)["jobs_in_progress"] == 1,
+          "lease drain still counts a deleted render until the backend exits");
+
+  const std::string failed = "/v1/images/" + post(k_edits, {{"prompt", "fail"}, {"async", true},
+                                                          {"image", "data:image/png;base64,QQ=="}});
+  const auto j = poll(http, failed, "failed");
+  require(j["error"]["message"] == "krea rendering is not implemented yet", "async edit failure preserves backend error");
+  const auto content = http.Get(failed + "/content");
+  require(content && content->status == 409, "failed image job has no content");
+  const auto metrics = http.Get("/health");
+  require(metrics && Json::parse(metrics->body)["jobs_in_progress"] == 0, "failed image no longer counts for lease drain");
+  require(fs::is_empty(tmp.dir), "failed and cancelled image jobs leave no files");
+}
+
+}
+
+int main() {
+  const int assets = check::run("krea_serve assets and images", test_asset_ids_and_indexed_images);
+  const int regions = check::run("krea_serve regions", test_regions);
+  const int characters = check::run("krea_serve characters", test_characters);
+  const int jobs = check::run("krea_serve jobs", test_image_cancellation_and_failure);
+  return assets || regions || characters || jobs;
+}

@@ -197,6 +197,33 @@ void ScopedTempFiles::clear() noexcept {
   paths.clear();
 }
 
+fs::path MediaResolver::find_asset_id(std::string_view param, std::string_view id, std::string_view folder) const {
+  const auto parts = parse::split(id, '/');
+  if (id.find_first_of("\\:\r\n") != std::string_view::npos || id.find('\0') != std::string_view::npos ||
+      std::ranges::any_of(parts, [](std::string_view p) { return p.empty() || p == "." || p == ".."; }))
+    throw BadRequest("path not allowed over HTTP for '" + std::string(param) + "'; use a root-relative asset id",
+                     std::string(param), 400, "invalid_value");
+
+  std::error_code ec;
+  for (const auto& root : model_roots) {
+    const auto base = fs::canonical(root.dir, ec);
+    if (ec) continue;
+    const fs::path candidate = base / folder / path_from_utf8(id);
+    const auto file = folder == "diffusion_models" ? Safetensors::try_resolve_checkpoint_path(candidate)
+                                                   : std::optional<fs::path>(candidate);
+    if (!file || !fs::is_regular_file(*file, ec)) continue;
+    const auto canonical = fs::canonical(*file, ec);
+    if (!ec && std::ranges::mismatch(base, canonical).in1 == base.end()) return candidate;
+  }
+  return {};
+}
+
+std::string MediaResolver::resolve_asset_id(std::string_view param, std::string_view id, std::string_view folder) const {
+  const auto path = find_asset_id(param, id, folder);
+  if (path.empty()) throw BadRequest("asset not found: " + std::string(id), std::string(param));
+  return path.string();
+}
+
 std::string MediaResolver::resolve_prompt(std::string_view param, std::string_view value, bool strict_at_reject) const {
   if (policy == SpecPolicy::local_fs) {
     try {
@@ -553,11 +580,6 @@ std::string find_option_value(std::span<const std::string> opts, std::string_vie
   return out;
 }
 
-void validate_model_id(std::string_view requested) {
-  if (!requested.empty() && !is_bare_asset_spec(requested, false))
-    throw BadRequest("'model' must be a bare checkpoint name without path separators or traversal", "model", 400, "invalid_value");
-}
-
 void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_view value, SpecPolicy policy,
                       const engine::Family* family, const MediaResolver* resolver, bool trusted_upload_path,
                       std::string_view error_param) {
@@ -568,7 +590,11 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
 
   if (key == "prompt") { spec.prompt = res.resolve_prompt(param, value); return; }
   if (key == "prompt-neg") { spec.prompt_neg = res.resolve_prompt(param, value); return; }
-  if (key == "model") { if (policy == SpecPolicy::http_upload) validate_model_id(value); spec.model = std::string(value); return; }
+  if (key == "model") {
+    if (policy == SpecPolicy::http_upload) throw BadRequest("'model' must be a top-level field", param);
+    spec.model = std::string(value);
+    return;
+  }
   if (key == "size") {
     if (policy == SpecPolicy::http_upload && ascii_lower(value) == "auto") { spec.size.clear(); spec.width = spec.height = 0; return; }
     apply_size_spec(std::string(value), spec.width, spec.height, spec.options, "size");
@@ -641,6 +667,19 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     if (def->http == engine::HttpPolicy::bare_model_id && low != "none" && low != "off" &&
         !is_bare_asset_spec(value, def->repeatable))
       throw BadRequest("'" + param + "' must be a bare model identifier without path separators", param, 400, "invalid_value");
+    if (def->http == engine::HttpPolicy::asset_id) {
+      if (key == "lora" && (low == "none" || low == "off")) {
+        spec.options.push_back("lora=" + low);
+        return;
+      }
+      const auto name_start = value.find_last_of("/\\");
+      const auto suffix_start = key == "lora" ? value.find(':', name_start == value.npos ? 0 : name_start + 1) : value.npos;
+      const auto id = value.substr(0, suffix_start);
+      const bool trusted_lora = key == "lora" && res.allow_local_paths && path_from_utf8(id).has_root_directory();
+      const std::string path = trusted_lora ? std::string(id) : res.resolve_asset_id(param, id, def->model_subdir);
+      spec.options.push_back(key + "=" + path + (suffix_start == value.npos ? "" : std::string(value.substr(suffix_start))));
+      return;
+    }
     if (def->http == engine::HttpPolicy::upload_only && !trusted_upload_path && low != "off" && low != "none" &&
         !(res.allow_local_paths && !value.starts_with("data:"))) {
       const auto& field = key == "canvas" && value.starts_with("data:") ? key : param;

@@ -48,13 +48,15 @@ struct ImageArtifact {
   std::string content_type;
 };
 
-enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
+enum class JobKind : std::uint8_t { video, image };
+enum class JobStatus : std::uint8_t { queued, in_progress, completed, failed };
 enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
-struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; };
+struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; std::string content_type; };
 
-struct VideoRecord {
-  std::string id, model, size_label;
-  VideoJobStatus status = VideoJobStatus::queued;
+struct JobRecord {
+  std::string id, model, size_label, content_type;
+  JobKind kind = JobKind::video;
+  JobStatus status = JobStatus::queued;
   int progress = 0;
   std::uint64_t version = 0;
   std::int64_t created_at = 0;
@@ -93,9 +95,11 @@ struct ServerCore {
   std::mutex jobs_mu;
   std::condition_variable jobs_cv, events_cv;
   bool worker_stop = false;
-  std::map<std::string, std::shared_ptr<VideoRecord>> jobs;
+  std::map<std::string, std::shared_ptr<JobRecord>> jobs;
   std::deque<std::string> job_order, queue;
   std::thread worker;
+  std::shared_ptr<JobRecord> running_job;
+  std::mutex render_lane;
 
   mutable std::mutex model_mu;
   std::string default_model;
@@ -120,15 +124,16 @@ struct ServerCore {
   }
 
   std::pair<int, int> count_active_jobs();
-  std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);
+  std::optional<nlohmann::json> enqueue_job(const std::shared_ptr<JobRecord>& rec);
   std::vector<nlohmann::json> list_videos(bool asc);
-  std::optional<nlohmann::json> get_video_json(const std::string& id);
-  ArtifactLookup get_video_artifact(const std::string& id);
-  DeleteResult delete_video(const std::string& id);
+  std::optional<nlohmann::json> get_job(const std::string& id, JobKind kind = JobKind::video);
+  ArtifactLookup get_job_artifact(const std::string& id, JobKind kind = JobKind::video);
+  DeleteResult delete_job(const std::string& id, JobKind kind = JobKind::video);
   void handle_video_events(httplib::Response& res, std::string_view id);
   void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);
   std::optional<ImageArtifact> find_image_artifact(const std::string& id);
-  void run_video_worker();
+  RenderResult render_sync(const RenderSpec& spec);
+  void run_job_worker();
   void stop_worker() noexcept;
 };
 

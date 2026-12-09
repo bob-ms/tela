@@ -6,6 +6,7 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "h3/engine.h"
+#include "models/krea/request.h"
 
 #include <nlohmann/json.hpp>
 
@@ -40,7 +41,9 @@ struct BadRequest : std::runtime_error {
 
 struct RenderSpec {
   std::string prompt, prompt_neg, model, size, out;
+  std::filesystem::path resolved_model;
   std::vector<std::string> refs, options;
+  models::krea::Edits edits;
   int width = 0, height = 0, frames = 0;
   std::optional<double> seconds;
   float cfg = 0.0f;
@@ -106,7 +109,10 @@ struct MediaResolver {
   ScopedTempFiles* temps = nullptr;
   std::atomic<std::uint64_t>* seq = nullptr;
   bool allow_local_paths = false;
+  std::vector<parse::ModelRoot> model_roots;
 
+  std::filesystem::path find_asset_id(std::string_view param, std::string_view id, std::string_view folder) const;
+  std::string resolve_asset_id(std::string_view param, std::string_view id, std::string_view folder) const;
   std::string resolve_prompt(std::string_view param, std::string_view value, bool strict_at_reject = false) const;
   std::string resolve_media(std::string_view param, std::string_view value, std::string_view fallback_ext = ".png") const;
   std::string materialize_upload(std::string_view param, std::string_view bytes, std::string_view filename,
@@ -171,7 +177,6 @@ bool has_prompt_source(std::span<const std::string> opts, const engine::Family* 
 bool has_option_key(std::span<const std::string> opts, std::string_view key);
 std::string find_option_value(std::span<const std::string> opts, std::string_view key);
 
-void validate_model_id(std::string_view requested);
 void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_view value, SpecPolicy policy,
                       const engine::Family* family = nullptr, const MediaResolver* resolver = nullptr,
                       bool trusted_upload_path = false, std::string_view error_param = {});

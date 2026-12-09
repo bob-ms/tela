@@ -895,6 +895,8 @@ const engine::Family& family() {
   static const engine::Family k_h3_family{
       .name = "h3",
       .probe = [](const Safetensors& st) -> std::optional<engine::ModelSpec> {
+        if (has_any_key(st, {"txtfusion.projector.weight", "model.diffusion_model.txtfusion.projector.weight"}))
+          return std::nullopt;
         if (!has_any_key(st, {"model.diffusion_model.blocks.0.attn.qkv_proj.weight",
                               "model.diffusion_model.blocks.0.attn.qkv_proj.q_weight",
                               "diffusion_model.blocks.0.attn.qkv_proj.weight",

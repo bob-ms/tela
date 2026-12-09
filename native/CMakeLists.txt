@@ -345,6 +345,15 @@ if(_h3_cg_dir)
 endif()
 h3_apply_warnings(h3_h3_pipeline)
 
+add_library(h3_krea_pipeline STATIC
+  src/models/krea/options.cpp
+  src/models/krea/pipeline.cpp
+)
+target_link_libraries(h3_krea_pipeline PUBLIC h3_engine_util)
+target_include_directories(h3_krea_pipeline SYSTEM PRIVATE third_party)
+target_compile_definitions(h3_krea_pipeline PRIVATE H3_STATIC)
+h3_apply_warnings(h3_krea_pipeline)
+
 add_library(h3_engine_core_obj OBJECT
   src/engine/engine.cpp
 )
@@ -358,7 +367,7 @@ target_compile_definitions(h3_engine_core PUBLIC H3_STATIC)
 h3_apply_warnings(h3_engine_core)
 
 add_library(h3_engine_deps INTERFACE)
-target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_engine_util)
+target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_krea_pipeline h3_engine_util)
 
 add_library(h3_engine STATIC $<TARGET_OBJECTS:h3_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(h3_engine PUBLIC h3_engine_deps)
@@ -408,6 +417,7 @@ if(UNIX AND NOT APPLE)
 endif()
 
 set(_h3_serve_sources
+  apps/tela/serve/image_inputs.cpp
   apps/tela/serve/jobs.cpp
   apps/tela/serve/routes.cpp
   apps/tela/serve/http.cpp
@@ -552,6 +562,8 @@ if(H3_TESTS)
   h3_add_test(cpu engine_request tests/cpu/engine_request.cpp h3_engine)
   h3_add_test(cpu engine_serve tests/cpu/engine_serve.cpp h3_engine httplib::httplib)
   target_sources(test_engine_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
+  h3_add_test(cpu krea_serve tests/cpu/krea_serve.cpp h3_engine httplib::httplib)
+  target_sources(test_krea_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp h3_engine_util)
   h3_add_test(cpu gpu_pick tests/cpu/gpu_pick.cpp h3_gpu h3_engine)
   h3_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels_linear_int4_hsvd.cpp h3_kernels)
