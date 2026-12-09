@@ -215,11 +215,17 @@ add_library(h3_common STATIC
   src/models/common/fit.cpp
   src/models/common/tile.cpp
   src/models/common/resample.cpp
+  src/models/common/torch_randn.cpp
 )
 target_link_libraries(h3_common PUBLIC h3_vram h3_nn h3_gpu h3_plan)
 target_include_directories(h3_common SYSTEM PRIVATE third_party)
 target_compile_definitions(h3_common PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 h3_apply_warnings(h3_common)
+if(MSVC)
+  set_source_files_properties(src/models/common/torch_randn.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
+else()
+  set_source_files_properties(src/models/common/torch_randn.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
 
 add_library(h3_engine_util STATIC
   src/engine/options.cpp
@@ -569,6 +575,7 @@ if(H3_TESTS)
   h3_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp h3_qwen3vl h3_engine)
+  h3_add_test(cpu torch_randn tests/cpu/torch_randn.cpp h3_common)
   h3_add_test(cpu vae_fit tests/cpu/vae_fit.cpp h3_video_vae)
   h3_add_test(cpu vae_image tests/cpu/vae_image.cpp h3_video_vae h3_engine)
   target_sources(test_vae_image PRIVATE apps/tela/render_spec.cpp)

@@ -219,12 +219,21 @@ error.
   Krea-owned function with a CPU test. The ReDiverse split is reproduced as ComfyUI does it, as two sampler passes
   with the seam's scaling and latent round trip, not a single loop with a LoRA window, unless a test proves the two
   equal.
-- **D6. Torch-identical noise.** A host `torch.randn` for the CPU generator (mt19937, torch's normal transform and
-  its 16-wide vectorised fill as built for AVX2). Acceptance: bitwise against torch on vert for the shapes gen
-  renders, else at most 1 ulp, recorded. Every parity test also accepts `noise=<file.safetensors>`, so none depends
-  on D6. Seed 0 is a seed: tela serve today replaces 0 with a random seed (`serve/http.cpp:142`) and gen sends 0
-  (`api/client/rest.ts:935`); stage 0 makes the seed optional in the request instead of overloading 0, with a
-  regression test.
+- **D6. Torch-identical noise.** [`torch_randn::fill`](../../native/src/models/common/torch_randn.h) fills a
+  contiguous float32 host buffer as one freshly seeded CPU `torch.randn` call. It uses mt19937 seeded with the
+  low 32 bits, double-precision Box–Muller below 16 elements, and the AVX2 build's 16-element layout and fused
+  polynomial math otherwise. The AVX2 arithmetic is reproduced in portable C++ with explicit FMA rounding;
+  a remainder consumes its uniforms before the overlapping last 16 elements are redrawn. Acceptance reached:
+  bitwise against vert's AVX2 torch 2.14.1+cu130, with full-tensor SHA-256 and edge bits checked across all five
+  seeds and seven shapes. To regenerate the fixtures on vert from the repository root:
+
+  ```bash
+  docker exec -e CUDA_VISIBLE_DEVICES= -e OMP_NUM_THREADS=1 bobms-comfyui /opt/venv/bin/python \
+    -c "$(<native/tests/cpu/dump_torch_randn.py)" > native/tests/cpu/torch_randn_fixtures.inc
+  ```
+
+  Every parity test also accepts `noise=<file.safetensors>`, so none depends on D6. Seed 0 is a seed: the CLI and
+  serve distinguish an explicitly supplied 0 from an absent seed, with a regression test.
 - **D7. LoRAs: fold the shared, branch the per-request.** Linears table: 28 blocks x 8 and 4 txtfusion blocks x 8
   as int8 linears, plus the bf16 top-level linears as shadow-fold targets; a KeyPolicy with the fixtures above.
   The identity-edit LoRA is folded once into a resident copy (regional and face pass share it); character,
