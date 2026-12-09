@@ -601,10 +601,10 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   }
   if (key == "seed") {
     const std::string low = ascii_lower(value);
-    if (low == "-1" || low == "random") { spec.seed = random_seed(); return; }
+    if (low == "-1" || low == "random") { spec.seed = random_seed(), spec.has_seed = true; return; }
     std::uint64_t v = 0;
     if (!read_integer(value, v)) throw BadRequest("'seed' must be a non-negative integer or -1", param);
-    spec.seed = v;
+    spec.seed = v, spec.has_seed = true;
     return;
   }
   if (key == "crf") {

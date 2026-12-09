@@ -140,7 +140,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   }
 
   const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
-                                        job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
+                                        job.width, job.height, job.frames, job.has_seed ? job.seed : random_seed(),
                                         job.prompt_neg, job.cfg);
   RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
   if (on_progress) h3_set_progress(st.engine, &relay_progress, &rctx);

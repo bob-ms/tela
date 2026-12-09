@@ -357,6 +357,19 @@ void test_serve_allow_local_paths_model_assets() {
   std::printf("serve --allow-local-paths model-asset options ok\n");
 }
 
+void test_seed_zero_is_a_seed() {
+  cli::RenderSpec zero;
+  cli::parse_spec_json(nlohmann::json::parse(R"({"prompt":"p","seed":0})"), zero, cli::SpecPolicy::local_fs);
+  require(zero.has_seed && zero.seed == 0, "an explicit seed 0 is kept, not replaced by a random seed");
+  cli::RenderSpec absent;
+  cli::parse_spec_json(nlohmann::json::parse(R"({"prompt":"p"})"), absent, cli::SpecPolicy::local_fs);
+  require(!absent.has_seed, "a request without a seed asks for a random one");
+  cli::RenderSpec random;
+  cli::parse_spec_json(nlohmann::json::parse(R"({"prompt":"p","seed":-1})"), random, cli::SpecPolicy::local_fs);
+  require(random.has_seed, "seed -1 is resolved to a concrete seed at parse time");
+  std::printf("seed 0 is a seed ok\n");
+}
+
 void test_facefix_remake_and_dwd_cfg_guards() {
   const std::uint8_t px[12]{};
   h3_inputs in{};
@@ -722,6 +735,7 @@ int main() {
     test_serve_default_preset_and_lora_order();
     test_serve_videos_canvas_mask();
     test_serve_allow_local_paths_model_assets();
+    test_seed_zero_is_a_seed();
     test_facefix_remake_and_dwd_cfg_guards();
     test_single_guide_plus_voice_audio_generate();
     test_remake_windowed_rope_and_token_estimator();

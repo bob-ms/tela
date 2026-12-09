@@ -198,7 +198,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (!cli.shots.empty() && !cli.batch_guides.empty()) usage("--shots cannot be combined with --guides");
   if (!cli.shots.empty() && !cli.request.empty()) usage("--shots cannot be combined with --request");
   if (cli.spec.frames > 0 && cli.spec.seconds) usage("--frames and --seconds cannot both be set");
-  if (cli.spec.seed == 0) cli.spec.seed = random_seed();
+  if (!cli.spec.has_seed) cli.spec.seed = random_seed(), cli.spec.has_seed = true;
   return cli;
 }
 

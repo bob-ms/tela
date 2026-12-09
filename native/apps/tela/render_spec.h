@@ -45,6 +45,7 @@ struct RenderSpec {
   std::optional<double> seconds;
   float cfg = 0.0f;
   std::uint64_t seed = 0;
+  bool has_seed = false;
   engine::VideoEncodeOptions video_encode{};
   bool has_crf = false;
 };
