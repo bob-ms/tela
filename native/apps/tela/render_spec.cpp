@@ -635,7 +635,8 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   if (!def) throw BadRequest("unknown option '" + key + "'", param, 400, "unknown_parameter");
   if (policy == SpecPolicy::http_upload) {
     const std::string low = ascii_lower(value);
-    if (def->http == engine::HttpPolicy::deny)
+    const bool trusted_model_asset = res.allow_local_paths && def->kind == engine::OptionKind::model_asset;
+    if (def->http == engine::HttpPolicy::deny && !trusted_model_asset)
       throw BadRequest("option '" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
     if (def->http == engine::HttpPolicy::bare_model_id && low != "none" && low != "off" &&
         !is_bare_asset_spec(value, def->repeatable))

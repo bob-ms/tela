@@ -654,6 +654,8 @@ curl -s -X POST http://127.0.0.1:8765/free
 
 `tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
 
+By default an HTTP request may not name a file on the server: media arrives as an upload or a data URL, and model-asset options such as `lora` and `video-vae-decode` are refused. `--allow-local-paths` is for a server whose every client may read the host's files (a private network, a sidecar): requests may then pass server paths for media and for model-asset options. Host-only options such as `device`, `preset` and `models` stay refused.
+
 ---
 
 ## Subcommands

@@ -330,6 +330,33 @@ void test_serve_videos_canvas_mask() {
   std::printf("P0-3 POST /v1/videos canvas+mask routing ok\n");
 }
 
+void test_serve_allow_local_paths_model_assets() {
+  const nlohmann::json body = nlohmann::json::parse(
+      R"({"prompt":"p","options":["lora=/loras/a b.safetensors:0.6"]})");
+  cli::MediaResolver strict;
+  cli::RenderSpec refused;
+  require(check::error_of([&] {
+            cli::parse_spec_json(body, refused, cli::SpecPolicy::http_upload, nullptr, &strict);
+          }).find("not allowed over HTTP") != std::string::npos,
+          "HTTP refuses a lora path by default");
+
+  cli::MediaResolver trusted;
+  trusted.allow_local_paths = true;
+  cli::RenderSpec accepted;
+  cli::parse_spec_json(body, accepted, cli::SpecPolicy::http_upload, nullptr, &trusted);
+  require(std::find(accepted.options.begin(), accepted.options.end(), "lora=/loras/a b.safetensors:0.6") !=
+              accepted.options.end(),
+          "--allow-local-paths lets a request name a lora by path");
+
+  const nlohmann::json host_only = nlohmann::json::parse(R"({"prompt":"p","options":["device=1"]})");
+  cli::RenderSpec still_refused;
+  require(check::error_of([&] {
+            cli::parse_spec_json(host_only, still_refused, cli::SpecPolicy::http_upload, nullptr, &trusted);
+          }).find("not allowed over HTTP") != std::string::npos,
+          "--allow-local-paths still refuses host-only options that are not model assets");
+  std::printf("serve --allow-local-paths model-asset options ok\n");
+}
+
 void test_facefix_remake_and_dwd_cfg_guards() {
   const std::uint8_t px[12]{};
   h3_inputs in{};
@@ -694,6 +721,7 @@ int main() {
     test_hybrid_keyframes_and_pins();
     test_serve_default_preset_and_lora_order();
     test_serve_videos_canvas_mask();
+    test_serve_allow_local_paths_model_assets();
     test_facefix_remake_and_dwd_cfg_guards();
     test_single_guide_plus_voice_audio_generate();
     test_remake_windowed_rope_and_token_estimator();
