@@ -46,6 +46,8 @@ struct Args {
   __nv_bfloat16* kv_out = nullptr;
 
   __nv_bfloat16* out = nullptr;
+  int kv_rows = 0;
+  long long kv_row_stride = 0, kv_head_stride = 0;
 
   Args& causal() noexcept {
     mask = Mask::causal;
