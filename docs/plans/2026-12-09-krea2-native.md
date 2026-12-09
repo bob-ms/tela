@@ -290,7 +290,7 @@ error.
   `profile_mem.py`, `ctest -L cpu` and `-L l0`, and H3's `test_model_cuda_graph` (bit-exact, CFG 1 and 2) for any
   shared kernel change. Krea canonical scenes (the scene at 2816x1584 seed 7, LF1 and LF2b at seeds 7 and 23, the
   face-pass inputs) are registered fork-locally in `docs/calibration/canonical_scenes.md`. vert has sm_89 and
-  sm_120 but no sm_86: the dual-GPU A/B rule needs Rob's exemption or a third card, asked before stage 2.
+  sm_120 but no sm_86: Rob has exempted the sm_86 half until slate's RTX 3080 is connected (Q1).
 
 ## Stages
 
@@ -391,7 +391,9 @@ so two sessions never edit `run-pictures.ts` at once. gen's S1 lease hardening i
 
 ## Open questions
 
-- Q1. sm_86 exemption from the dual-GPU A/B rule (vert has no sm_86 card). For Rob, before stage 2.
+- Q1. Answered 2026-12-09: Rob exempts the fork from the sm_86 half of the dual-GPU A/B rule for now (the fork
+  is for our own use). When the RTX 3080 (sm_86) is connected to slate, slate joins the A/B runs and the stage
+  gates already passed are re-run on it.
 - Q2. TE production weights: converted fp8 files or requantised bf16 originals (decided on stage-1 numbers).
 
 ## Review log
