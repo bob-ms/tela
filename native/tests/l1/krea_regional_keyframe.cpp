@@ -195,7 +195,8 @@ int main() {
   return test_gpu::run("krea_regional_keyframe", [] {
     const auto root = check::data("goldens/krea/stage2");
     const auto mode = h3::os::env_var("KREA_REGIONAL_MODE");
-    const bool routed = mode == "routed", profile = mode == "profile";
+    const bool routed = mode == "routed" || mode == "profile-routed";
+    const bool profile = mode == "profile" || mode == "profile-routed";
     const auto bar = forward_bar(root);
     const auto image = read(check::data("goldens/krea/stage0/bars/bars.json")).at("observed_spread").at("image");
     const krea_frame::FrameBar frame{image.at("psnr_db"), image.at("ssim")};

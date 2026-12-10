@@ -598,8 +598,9 @@ it includes backend differences as well as branch rounding, unlike the same-card
 measurement (0.02974798 / 0.99955750 / 0.7421875).
 
 `KREA_REGIONAL_MODE=routed` selects the two patched seed-7 oracles. `KREA_COMPARE_OUT` saves side-by-side
-frames, golden on the left. `KREA_REGIONAL_MODE=profile KREA_REGIONAL_CASE=k2-lf1-s7` runs a cold and a warm
-request in one process without image writes, suitable for two outer repetitions of `profile_mem.py`.
+frames, golden on the left. `KREA_REGIONAL_CASE=k2-lf1-s7` with `KREA_REGIONAL_MODE=profile` (routing off)
+or `profile-routed` (routing on) runs a cold and a warm request in one process without image writes,
+suitable for two outer repetitions of `profile_mem.py`.
 
 With routing **off**, the 4070 Ti SUPER passed all four deployed oracles (12 teacher-forced steps each):
 
@@ -654,6 +655,20 @@ seed-7 exact history is 139.45 s, without a controlled warm repeat.
 The same 24 GiB LF1 seed-7 profile passed the strict zero-write, zero-residual gate in both repetitions on the
 non-display 5090, at 18,794 MiB peak PID VRAM and 18,514 MiB peak RSS. This corroborates the leak check without
 replacing the 4070 timings or changing its nonzero whole-card readings.
+
+A separate routing-on profile used the same 4070, LF1 seed 7 and 24 GiB cap. Each process returned exactly
+matching cold/warm RGB8. Both repeats had zero disk writes and zero orphans.
+
+| Repeat | Cold / warm | Peak PID VRAM | Peak RSS | Whole-card residual |
+| --- | --- | --- | --- | --- |
+| 1 (PID 2317409) | 120.826 / 111.288 s | 13,934 MiB | 18,419.73 MB | 0.00 MiB |
+| 2 (PID 2342717) | 118.753 / 111.344 s | 13,934 MiB | 18,426.19 MB | +0.10 MiB |
+
+The before/after NVML process lists were identical in both repeats: PID 4058 `herdr-app` 157 MiB, PID 10720
+`sunshine` 215 MiB, and PID 2312097 `python` 210 MiB. Neither tela PID remained. Against routing off, peak
+PID VRAM was unchanged, peak RSS rose by about 9 MB, and both warm renders were slower. The strict whole-card
+check still failed in repeat 2; the +0.10 MiB reading also occurred in the no-CUDA control above. The limit
+remains 0.0 MiB. The profile checks resource usage and repeatability, not routed-oracle parity on this card.
 
 The regional RoPE L0 test passed synccheck and racecheck, and the changed CUDA object's hot-spill report was
 unchanged at zero. The full sanitizer run timed out in `test_kernels_attn_reblock_large` racecheck, after the Krea
