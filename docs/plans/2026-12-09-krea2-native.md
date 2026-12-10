@@ -336,6 +336,30 @@ error.
   face crop and mask boundary, mask IoU and soft-mask L1, box IoU) are fixed separately in stage 0 and never
   loosened (CODING_STYLE §6). Oracle variance never lowers the quality floor: Rob's eye on the stage's renders is
   the last gate before a gen default flips.
+- **Measured bars (frozen).** [`bars.py`](https://github.com/bob-ms/gen-comfy/blob/fe6d2c605398bbccc05e296850de22c1991aeb75/harness/krea-stage0/bars.py)
+  at gen-comfy fe6d2c6 ran on the leased 5090 and wrote `$TELA_MODELS/goldens/krea/stage0/bars/bars.json`
+  (SHA256 `182d53dc…b5ab46`) with per-case and per-layer rows; tests read the exact limits from it, not the
+  rounded figures here. Perturbations: P1 comfy_kitchen eager (8,960 eager INT8 linears), P2 stochastic-rounding
+  seed +1, P4 an FP32 reference (outside the spread), P5 5090 vs the 4070 goldens. P3 (TE fp8 compute off) does
+  not apply: stock conditioning already dequantises the FP8 weights and computes in FP32. Cells are max relative
+  L2 / min cosine / max abs.
+
+  | Component | Bar | Source |
+  |---|---|---|
+  | TE taps | 0.038824 / 0.999256 | P4, the upstream BF16 encoder file vs the FP8 file ComfyUI runs (see below) |
+  | Plain DiT forward | 0.058687 / 0.998277 / 1.35156 | P1 and P5 spread |
+  | LoRA'd DiT forward | 0.074232 / 0.997248 / 1.37305 | P2 spread |
+  | VAE encode, decode | no tela path further from FP32 than ComfyUI BF16 | P4; raw 5090 outputs kept in `bars/raw-vae/` |
+  | RGB8 frame | 15.8 dB / SSIM 0.664 | P1 spread |
+
+  The TE oracle is deterministic (P5 spread 1.2e-6), so its spread cannot be a bar for any implementation that
+  does not compute in FP32 from FP8-dequantised weights. The TE bar is instead the distance between Krea's two
+  published encoder weightings, run by stock ComfyUI: a tela TE no further from the oracle than the upstream
+  BF16 file is. D2 measured 0.0059 (BF16) and 0.0302 (INT8 ConvRot); INT8 is accepted for the TE only if the
+  DiT forward fed with its taps still meets the DiT bar, which D4 checks. The image bar is loose because 9-12
+  steps amplify any forward difference (R1): a frame bar of 15.8 dB catches a broken pipeline, not a subtly
+  wrong one, so end-to-end parity gates on the per-step DiT dumps and on Rob's eye.
+  The stock encoder taps for the 98-row K1 prompt are `bars/stock-te.safetensors` (F32 `[1,12,98,2560]`).
 - **Tests.** L1 goldens (`tests/l1/krea_*.cpp`) run on vert's acceptance runner with `H3_DATA` populated; a skip
   (77) is not a pass. CPU tests for host logic, L0 with FP64 oracles for kernels. Every stage also runs the repo
   gates: `style_scan --strict`, `perf_lint --strict`, `check_spills --strict-hot`, `racecheck.sh`,
