@@ -3,7 +3,10 @@
 #include "engine/image_edit.h"
 #include "engine/pipeline.h"
 #include "models/common/image_resize.h"
+#include "models/krea/config.h"
 #include "models/krea/dit.h"
+#include "models/krea/face.h"
+#include "models/krea/sampler.h"
 
 #include <cuda_bf16.h>
 
@@ -28,6 +31,9 @@ struct SceneRequest {
   std::filesystem::path noise;
   std::span<const Lora> loras;
   Lora first_step_lora;
+  int steps = Config::scene_steps;
+  sampler::Scheduler scheduler = sampler::Scheduler::beta;
+  bool rediverse = true;
 };
 
 struct RegionalRequest {
@@ -41,11 +47,13 @@ struct RegionalRequest {
 };
 
 struct FaceConditioning {
-  media::RgbView reference;
+  std::optional<media::RgbView> reference;
   std::string_view prompt;
   std::uint64_t seed;
   double denoise;
   std::span<const Lora> loras;
+  int steps = Config::regional_steps;
+  float ref_boost = face::k_subject_weight;
 };
 
 struct FacePatch {
@@ -58,6 +66,7 @@ struct FaceCrop {
   media::ImageSize upscale;
   std::span<const float> mask;
   FaceConditioning cond;
+  bool color_match = true;
 };
 
 struct SceneStep {

@@ -59,12 +59,13 @@ std::vector<float> flux(double mu) {
   return sigmas;
 }
 
-std::vector<float> simple(std::span<const float> table, int steps) {
+std::vector<float> simple(std::span<const float> table, int steps, int first_step) {
   validate(table, steps);
+  if (first_step < 0 || first_step >= steps) throw std::runtime_error("simple schedule requires an active step");
   const double stride = double(table.size()) / steps;
-  std::vector<float> sigmas(std::size_t(steps) + 1);
-  for (int i = 0; i < steps; ++i)
-    sigmas[std::size_t(i)] = table[table.size() - 1 - std::size_t(i * stride)];
+  std::vector<float> sigmas(std::size_t(steps - first_step) + 1);
+  for (int i = first_step; i < steps; ++i)
+    sigmas[std::size_t(i - first_step)] = table[table.size() - 1 - std::size_t(i * stride)];
   return sigmas;
 }
 

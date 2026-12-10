@@ -222,7 +222,7 @@ Grid grid(ForwardShape shape, const Conditioning& cond) {
     return p.rows();
   };
   const bool positioned = !cond.positions.empty();
-  H3_CHECK(positioned ? cond.references.size() == 2 : cond.references.size() <= 1,
+  H3_CHECK(positioned ? !cond.references.empty() && cond.references.size() <= 2 : cond.references.size() <= 1,
            "Krea DiT: invalid reference count");
   Grid result{{shape.height, shape.width}, shape.text_rows, 0, shape.text_rows};
   const int target_rows = rows(result.target);

@@ -116,6 +116,7 @@ struct Family {
   std::unique_ptr<Pipeline> (*create)() = nullptr;
   void (*quantize)(const Options& opts, const std::filesystem::path& out, cudaStream_t stream,
                    h3_progress_fn fn, void* ctx) = nullptr;
+  void (*validate_image)(const Options& opts, const Edits& edits) = nullptr;
 };
 
 std::span<const Family> families();

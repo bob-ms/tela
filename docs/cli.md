@@ -483,12 +483,21 @@ tela render \
 
 ### Scene
 
-Use the Sick Ollie INT8 ConvRot checkpoint with a single PNG output. The scene uses 9 Euler steps
-on the beta schedule with CFG 1. Set `--size` to dimensions divisible by 16; the default is 1632×1264.
-The default text encoder is `Huihui-Qwen3-VL-4B-Instruct-abliterated_bf16.safetensors`, discovered under
-`krea/` or `text_encoders/` in the model roots. Pass the converted `_int8_convrot.safetensors` file explicitly
-with `--text-encoder` to use less host memory and bandwidth; its taps can shift scene composition at the same
-seed. The decoder uses `vae/qwen_image_vae.safetensors`.
+Use the Sick Ollie INT8 ConvRot checkpoint with a single PNG output. The scene uses Euler at CFG 1.
+Set `--size` to dimensions divisible by 16; the default is 1632×1264. The decoder uses
+`vae/qwen_image_vae.safetensors`.
+
+| CLI flag | HTTP JSON field | Accepted | Default |
+|---|---|---|---|
+| `--steps` | `steps` | Integer 1–100 (2–100 with ReDiverse) | 9 |
+| `--scheduler` | `scheduler` | `simple` or `beta` | `beta` |
+| `--rediverse` | `rediverse` | CLI `on`/`off`; JSON boolean | On |
+| `--scene-text-encoder` | `scene_text_encoder` | `qwen3vl_4b` or `Huihui-Qwen3-VL-4B-Instruct-abliterated` | Huihui |
+
+The encoder selector loads the corresponding converted BF16 `.safetensors` from `krea/` or `text_encoders/`
+under the model roots. To use a converted `_int8_convrot.safetensors` instead, pass the file explicitly to
+`--text-encoder` on the CLI; do not combine that path with `--scene-text-encoder`. INT8 can shift composition
+at the same seed.
 
 ```bash
 tela render --checkpoint "$SICK_OLLIE_CHECKPOINT" --size 2816x1584 --seed 7 \
@@ -502,9 +511,10 @@ omitting the seed chooses a random one.
 
 For a server started with the Sick Ollie checkpoint, post `prompt`, `size`, `seed`, and `"async": true`
 to `/v1/images/generations`. Poll `/v1/images/{id}`, fetch `/content` when complete, then delete the
-job. Optional concept LoRAs (`--lora` or HTTP `lora`)
-apply across both passes. `loras/Krea 2/rediverse/krea-2-rediverse-comfy.safetensors` is required in a model
-root and applies only on the first step.
+job. These generation controls do not apply to edits. Optional concept LoRAs (`--lora` or HTTP `lora`)
+apply on every step. ReDiverse splits sampling after the first step and applies
+`loras/Krea 2/rediverse/krea-2-rediverse-comfy.safetensors` on that first step only. Turning it off disables
+both the split and that LoRA; the chosen schedule and other LoRAs still apply.
 
 ### Regional edit
 
@@ -528,6 +538,28 @@ regional LoRA strengths are multiplied by 1.1.
 
 Attention routing is off by default to match deployed ComfyUI; region LoRA masks still apply.
 Use `--routing on` (or `"routing": true` in the edit spec) to enable routing explicitly.
+
+### Supplied-mask face pass (HTTP)
+
+Post an async `/v1/images/edits` request with the completed keyframe at `image[0]` and one or two
+`characters` in left-to-right order. Each active character takes its `lora`, `strength`, `prompt`,
+its mask image index `mask`, and a `box` with pixel `x`, `y`, `w`, `h` describing that crop. Image
+indices are contiguous; each character mask and subject photo uses its own index.
+
+| Field in `characters[i]` | Accepted | Default |
+|---|---|---|
+| `denoise` | Number 0–1; 0 skips the character; an active schedule must fit a signed 32-bit step index | Required |
+| `steps` | Integer 1–100 on the simple schedule | 12 |
+| `identity_strength` | Number 0–2; 0 omits the identity-edit LoRA, not the character LoRA | 0.68 |
+| `face_reference` | Boolean; when true, `ref` names the subject photo | `true` |
+| `ref_boost` | Number 0–1000; factors below 0.0001 are floored like ComfyUI | 0.5 |
+| `color_match` | Boolean; Reinhard strength 1 after Lanczos downscaling, before masked paste | `true` |
+
+The subject photo is encoded for that request as both Qwen3-VL grounding and a DiT reference.
+Krea accepts no pre-encoded H3 RefPack. With `face_reference: false`, omit `ref`, `ref_boost`, and
+that photo. The original crop still supplies the initial latent and remains the sole image in
+both conditioning paths. Turning `color_match` off only bypasses Reinhard, not Lanczos or the
+masked paste. Unknown character fields and generation-only options on edits are rejected.
 
 ## RefMod, Storyboards & Localized Inpainting
 

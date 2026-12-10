@@ -153,7 +153,7 @@ void replay(krea::Scene& scene, const fs::path& dump, const krea::FaceCrop& patc
   constexpr int stride = h3::wan_vae::ImageVae::spatial_ratio;
   const auto up = read_as<float>(Safetensors(dump / "up.safetensors"), "image");
   const auto initial = read_as<float>(Safetensors(dump / "latent.safetensors"), "raw");
-  const auto fitted = krea::edit::fit(patch.cond.reference, patch.upscale);
+  const auto fitted = krea::edit::fit(patch.cond.reference.value(), patch.upscale);
   const Safetensors fit_dump(dump / "edit-forward.safetensors");
   const auto a = read_as<Bf16>(fit_dump, "normalised.0"), b = read_as<Bf16>(fit_dump, "normalised.1");
   const std::array refs{krea::Reference{patch.upscale.h / stride, patch.upscale.w / stride, a},
@@ -230,7 +230,7 @@ void render_case(krea::Scene& scene, const fs::path& path, std::string_view mode
                          krea::Lora{check::model("loras" / fs::path(face.at("lora").get<std::string>())),
                                     float(face.at("strength").get<double>() * krea::face::k_lora_scale)}};
   const auto prompt = face.at("prompt").get<std::string>();
-  const krea::FaceCrop patch{crop.box, crop.upscale, crop.mask, {{ref, ref8.size}, prompt,
+  const krea::FaceCrop patch{crop.box, crop.upscale, crop.mask, {h3::media::RgbView{ref, ref8.size}, prompt,
                              krea::face::k_seed, face.at("denoise").get<double>(), loras}};
   std::printf("%s %.*s\n", path.filename().string().c_str(), int(mode.size()), mode.data());
   if (forward_only || !forward_bars.envelope.is_null()) replay(scene, dir / "dump/face0", patch, forward_bars, stream);

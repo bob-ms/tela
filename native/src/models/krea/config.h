@@ -12,6 +12,7 @@ struct Config {
   static constexpr int latent_channels = 16;
   static constexpr int text_layers = 12;
   static constexpr int scene_steps = 9;
+  static constexpr int steps_max = 100;
   static constexpr int regional_steps = 12;
   static constexpr int regional_width = 2048;
   static constexpr int regional_height = 1152;

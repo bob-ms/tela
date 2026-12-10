@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/safetensors.h"
+#include "models/krea/options.h"
 #include "models/krea/pipeline.h"
 #include "serve.h"
 
@@ -268,6 +269,11 @@ void test_characters() {
             "slot order is independent of the order of reference inputs");
     if (s.refs.size() == 3) require(!first.mask, "mask and box may be omitted");
     else require(first.mask && first.mask->image == 3 && first.mask->box.w == 2, "mask and box are bound together");
+    require(!first.steps && !first.identity_strength && !first.ref_boost && first.color_match, "face tuning defaults to native settings");
+    if (s.prompt == "steps") require(second.steps == 8, "per-character steps are bound");
+    if (s.prompt == "identity") require(second.identity_strength == 0.25f, "identity strength is not character LoRA strength");
+    if (s.prompt == "boost") require(second.ref_boost == 1.5f, "subject reference weight is bound");
+    require(second.color_match == (s.prompt != "unmatched"), "colour match is on unless explicitly disabled");
   };
   cli::HttpServer server(f.krea_backend());
   server.start();
@@ -312,6 +318,62 @@ void test_characters() {
   f.reject(http, j, "characters[0].mask");
   j = face_request(); j.erase("image[0]");
   f.reject(http, j, "image[0]");
+  auto tuned = masked;
+  tuned["prompt"] = "steps";
+  tuned["characters"][1]["steps"] = 8;
+  f.accept(http, tuned, "\n\n\nABCD");
+  tuned = masked;
+  tuned["prompt"] = "identity";
+  tuned["characters"][1]["identity_strength"] = 0.25;
+  f.accept(http, tuned, "\n\n\nABCD");
+  tuned = masked;
+  tuned["prompt"] = "boost";
+  tuned["characters"][1]["ref_boost"] = 1.5;
+  f.accept(http, tuned, "\n\n\nABCD");
+  tuned = masked;
+  tuned["prompt"] = "unmatched";
+  tuned["characters"][1]["color_match"] = false;
+  f.accept(http, tuned, "\n\n\nABCD");
+  reject("/characters/1/steps", 0, "characters[1].steps");
+  reject("/characters/1/steps", 8.5, "characters[1].steps");
+  reject("/characters/1/steps", 101, "characters[1].steps");
+  reject("/characters/1/denoise", 1.e-20, "characters[1].denoise");
+  reject("/characters/1/identity_strength", -0.01, "characters[1].identity_strength");
+  reject("/characters/1/identity_strength", 2.01, "characters[1].identity_strength");
+  reject("/characters/1/ref_boost", -0.01, "characters[1].ref_boost");
+  reject("/characters/1/ref_boost", 1000.01, "characters[1].ref_boost");
+  reject("/characters/1/refpack", true, "characters[1].refpack");
+  reject("/characters/1/color_match", 1, "characters[1].color_match");
+  require(f.failures.empty(), f.failures);
+}
+
+void test_face_reference() {
+  RequestFixture f;
+  f.inspect = [](const cli::RenderSpec& spec) {
+    require(spec.edits.characters.at(0).ref.has_value() == (spec.refs.size() == 3),
+            "only an enabled face reference binds a subject image");
+  };
+  cli::HttpServer server(f.krea_backend());
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+  auto j = image_request();
+  j["characters"] = Json::array({{{"lora", k_lora}, {"strength", 1}, {"prompt", "face"}, {"denoise", 0.75},
+                                    {"mask", 1}, {"box", {{"x", 0}, {"y", 0}, {"w", 16}, {"h", 16}}}}});
+  f.reject(http, j, "characters[0].ref");
+  auto& ch = j["characters"][0];
+  ch["ref"] = 2;
+  ch["face_reference"] = true;
+  f.accept(http, j, "\n\n\nABC");
+  ch["face_reference"] = false;
+  f.reject(http, j, "characters[0].ref");
+  ch.erase("ref");
+  j.erase("image[2]");
+  f.accept(http, j, "\n\n\nAB");
+  ch["ref_boost"] = 2;
+  f.reject(http, j, "characters[0].ref_boost");
+  ch.erase("ref_boost");
+  ch["face_reference"] = "false";
+  f.reject(http, j, "characters[0].face_reference");
   require(f.failures.empty(), f.failures);
 }
 
@@ -340,7 +402,16 @@ void test_scene_options() {
   auto backend = f.krea_backend();
   f.inspect = [&](const cli::RenderSpec& spec) {
     if (spec.prompt == "zero") require(spec.has_seed && spec.seed == 0, "HTTP keeps explicit seed zero");
-    if (spec.prompt == "absent") require(!spec.has_seed, "HTTP keeps absent seed unset");
+    if (spec.prompt == "absent") {
+      require(!spec.has_seed && spec.options.empty(), "omitting levers keeps native defaults and leaves seed unset");
+    }
+    const std::vector<std::string_view> options(spec.options.begin(), spec.options.end());
+    const auto parsed = engine::parse(options);
+    const auto scene = models::krea::parse_scene(parsed);
+    if (spec.prompt == "steps") require(parsed.steps == 8, "scene steps are bound");
+    if (spec.prompt == "scheduler") require(scene.scheduler == models::krea::sampler::Scheduler::simple, "simple scheduler is bound");
+    if (spec.prompt == "single") require(parsed.steps == 1 && scene.rediverse == false, "single step without ReDiverse");
+    if (spec.prompt == "stock") require(scene.encoder == models::krea::SceneEncoder::stock, "stock text encoder is bound");
   };
   cli::HttpServer server(std::move(backend));
   server.start();
@@ -348,7 +419,36 @@ void test_scene_options() {
   f.accept(http, {{"prompt", "zero"}, {"seed", 0}}, "\n\n\n", k_generate);
   f.accept(http, {{"prompt", "absent"}}, "\n\n\n", k_generate);
   f.reject(http, {{"prompt", "p"}, {"noise", "captured.safetensors"}}, "noise", 400, k_generate);
-  f.reject(http, {{"prompt", "p"}, {"steps", 8}}, "steps", 400, k_generate);
+  f.accept(http, {{"prompt", "steps"}, {"steps", 8}}, "\n\n\n", k_generate);
+  f.accept(http, {{"prompt", "scheduler"}, {"scheduler", "simple"}}, "\n\n\n", k_generate);
+  f.accept(http, {{"prompt", "single"}, {"steps", 1}, {"rediverse", false}}, "\n\n\n", k_generate);
+  f.accept(http, {{"prompt", "stock"}, {"scene_text_encoder", "qwen3vl_4b"}}, "\n\n\n", k_generate);
+  f.reject(http, {{"prompt", "p"}, {"steps", 1}}, "steps", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"steps", -1}}, "steps", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"steps", 101}}, "steps", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"steps", "8"}}, "steps", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"quality", "high"}}, "quality", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"frames", 2}}, "frames", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"seconds", 1}}, "seconds", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"size", "2mp"}}, "megapixels", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"cfg", 2}}, "cfg", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"prompt_neg", "negative"}}, "prompt_neg", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"scheduler", "karras"}}, "scheduler", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"rediverse", nullptr}}, "rediverse", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"scene_text_encoder", "/model.safetensors"}}, "scene-text-encoder", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"unknown", nullptr}}, "unknown", 400, k_generate);
+  auto face = face_request();
+  face["rediverse"] = false;
+  f.reject(http, face, "rediverse");
+  face.erase("rediverse");
+  face["scheduler"] = "simple";
+  f.reject(http, face, "scheduler");
+  face.erase("scheduler");
+  face["scene_text_encoder"] = "qwen3vl_4b";
+  f.reject(http, face, "scene-text-encoder");
+  face.erase("scene_text_encoder");
+  face["steps"] = 13;
+  f.reject(http, face, "steps");
   require(f.failures.empty(), f.failures);
 }
 
@@ -423,5 +523,6 @@ int main() {
   const int characters = check::run("krea_serve characters", test_characters);
   const int jobs = check::run("krea_serve jobs", test_image_cancellation_and_failure);
   const int scene = check::run("krea_serve scene options", test_scene_options);
-  return assets || regions || routing || characters || jobs || scene;
+  const int reference = check::run("krea_serve face reference", test_face_reference);
+  return assets || regions || routing || characters || jobs || scene || reference;
 }

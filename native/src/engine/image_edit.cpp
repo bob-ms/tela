@@ -56,6 +56,11 @@ struct Fields {
     return x;
   }
 
+  bool boolean() const {
+    if (!value.is_boolean()) invalid(path, "must be a boolean");
+    return value.get<bool>();
+  }
+
   int integer(int min) const {
     if (!value.is_number_integer() || value < min || value > std::numeric_limits<int>::max())
       invalid(path, "must be a representable integer >= " + std::to_string(min));
@@ -79,14 +84,25 @@ Region region(const Fields& slot) {
 }
 
 Character character(const Fields& slot, std::size_t images, std::set<std::size_t>& used) {
-  slot.object({"lora", "strength", "prompt", "denoise", "ref", "mask", "box"});
+  slot.object({"lora", "strength", "prompt", "denoise", "ref", "mask", "box",
+               "steps", "identity_strength", "ref_boost", "color_match", "face_reference"});
   const auto image_index = [&](const Fields& field) {
     const auto index = std::size_t(field.integer(1));
     if (index >= images) invalid(field.path, "does not name an input image");
     if (!used.insert(index).second) invalid(field.path, "reuses an input index");
     return index;
   };
-  Character ch{look(slot), slot.at("denoise").number(1), image_index(slot.at("ref")), {}};
+  Character ch{look(slot), slot.at("denoise").number(1), {}, {}};
+  const bool face_reference = !slot.value.contains("face_reference") || slot.at("face_reference").boolean();
+  if (face_reference) ch.ref = image_index(slot.at("ref"));
+  else if (slot.value.contains("ref")) invalid(slot.name("ref"), "requires face_reference");
+  if (slot.value.contains("steps")) ch.steps = slot.at("steps").integer(1);
+  if (slot.value.contains("identity_strength")) ch.identity_strength = float(slot.at("identity_strength").number(2));
+  if (slot.value.contains("ref_boost")) {
+    if (!face_reference) invalid(slot.name("ref_boost"), "requires face_reference");
+    ch.ref_boost = float(slot.at("ref_boost").number(1000));
+  }
+  if (slot.value.contains("color_match")) ch.color_match = slot.at("color_match").boolean();
   const bool has_mask = slot.value.contains("mask"), has_box = slot.value.contains("box");
   if (has_mask != has_box) invalid(slot.name(has_mask ? "box" : "mask"), "is required with the other mask field");
   if (has_mask) {
@@ -124,9 +140,8 @@ Edits parse_edits(const nlohmann::json& fields, int width, std::size_t images) {
   }
   if (fields.contains("routing")) {
     const auto routing = request.at("routing");
-    if (!routing.value.is_boolean()) invalid(routing.path, "must be a boolean");
+    result.routing = routing.boolean();
     if (result.regions.empty()) invalid(routing.path, "requires regions");
-    result.routing = routing.value.get<bool>();
   }
   return result;
 }

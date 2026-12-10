@@ -10,8 +10,8 @@
 | `POST /free` | sync | Park/unload VRAM without stopping the server (~0.5 s restore) |
 | `GET /v1/models` | sync | List installed `.safetensors` checkpoints in active model roots |
 | `GET /v1/models/{id}` | sync | Inspect a single installed checkpoint card |
-| `POST /v1/images/generations` | sync | Image generation (`response_format`: `b64_json` or `url` → `GET /v1/images/{id}/content`) |
-| `POST /v1/images/edits` | sync | Reference-conditioned edit or masked inpaint (multipart or JSON) |
+| `POST /v1/images/generations` | sync or async | Image generation (`response_format`: `b64_json` or `url` → `GET /v1/images/{id}/content`) |
+| `POST /v1/images/edits` | sync or async | Reference-conditioned edit or masked inpaint (multipart or JSON) |
 | `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); returns `{"id":"vid_...","status":"queued",...}` |
 | `GET /v1/videos/{id}` | sync | Poll async video job (`queued` \| `in_progress` \| `completed` \| `failed`, `progress` `0..100`) |
 | `GET /v1/videos/{id}/content` | sync | Download completed `video/mp4` |
@@ -63,6 +63,15 @@ curl -fsS -X POST http://127.0.0.1:8765/v1/images/edits \
   -F "size=1216x1664" \
   -F "seed=42"
 ```
+
+### Krea 2 async stills
+
+Send `"async": true`, poll `GET /v1/images/{id}`, fetch `/content` on completion, then `DELETE /v1/images/{id}`.
+Sick Ollie generations accept `steps`, `scheduler`, `rediverse`, and `scene_text_encoder`. Krea face edits
+accept `denoise`, `steps`, `identity_strength`, `face_reference`, `ref_boost`, and `color_match` inside each
+`characters` entry, not as generation options. `face_reference: false` omits the subject photo; it is not an
+H3 RefPack switch. See [Krea 2 keyframes](../../../docs/cli.md#krea-2-keyframes) for ranges, defaults, and
+indexed image and mask fields.
 
 ### 4. Async video lifecycle (`/v1/videos`)
 

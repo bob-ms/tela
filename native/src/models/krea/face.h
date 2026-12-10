@@ -23,7 +23,8 @@ struct Geometry {
 };
 
 struct Pass {
-  std::size_t slot, ref;
+  std::size_t slot;
+  std::optional<std::size_t> ref;
   std::uint64_t seed;
   double denoise;
   bool operator==(const Pass&) const = default;

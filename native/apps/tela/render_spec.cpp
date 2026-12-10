@@ -607,6 +607,9 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     (key == "width" ? spec.width : spec.height) = v;
     return;
   }
+  if (policy == SpecPolicy::http_upload && family && std::string_view(family->name) == "krea" &&
+      (key == "frames" || key == "seconds" || key == "crf" || key == "pix-fmt"))
+    throw BadRequest("'" + param + "' is not supported for Krea stills", param);
   if (key == "frames") {
     int v = 0;
     if (!read_integer(value, v) || v < 0) throw BadRequest("'frames' must be a non-negative integer", param);
@@ -710,8 +713,12 @@ bool parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
                      const MediaResolver* resolver, bool require_prompt) {
   if (!j.is_object()) throw BadRequest("JSON body must be an object");
   bool has_prompt = false;
+  const bool strict = policy == SpecPolicy::http_upload && family && std::string_view(family->name) == "krea";
   for (const auto& [raw_key, val] : j.items()) {
-    if (val.is_null()) continue;
+    if (val.is_null()) {
+      if (strict) throw BadRequest("'" + raw_key + "' must not be null", raw_key);
+      continue;
+    }
     const std::string norm = normalize_key(raw_key);
     if (norm == "prompt") {
       if (!val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
@@ -746,8 +753,13 @@ bool parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
       }
       continue;
     }
+    if (strict && def && def->kind == engine::OptionKind::integer && !val.is_number_integer())
+      throw BadRequest("'" + raw_key + "' must be an integer", raw_key);
+    if (strict && def && def->kind == engine::OptionKind::flag && !val.is_boolean())
+      throw BadRequest("'" + raw_key + "' must be a boolean", raw_key);
     const bool must_be_string =
-        norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
+        (strict && def && def->kind == engine::OptionKind::text) || norm == "prompt" || norm == "prompt-neg" ||
+        norm == "model" || norm == "out" || norm == "pix-fmt" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
@@ -781,7 +793,7 @@ void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* f
   }
 }
 
-void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family) {
+void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family, const engine::Edits* edits) {
   std::vector<std::string_view> views(opts.begin(), opts.end());
   try {
     const engine::Options parsed = engine::parse(views);
@@ -789,7 +801,11 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
     if (!target && !parsed.checkpoint.empty()) {
       if (const auto probed = probe_cached(parsed.checkpoint); probed && probed->family) target = probed->family;
     }
-    if (target && target->validate) { target->validate(parsed); return; }
+    if (target && target->validate) {
+      target->validate(parsed);
+      if (edits && target->validate_image) target->validate_image(parsed, *edits);
+      return;
+    }
     std::exception_ptr first_err;
     bool ran_any = false;
     for (const engine::Family& f : engine::families()) {

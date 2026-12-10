@@ -55,10 +55,15 @@ fs::path find_encoder(std::string_view name, std::span<const parse::ModelRoot> r
   return path.empty() ? parse::find_first_file(roots, "text_encoders", std::span(&name, 1)) : path;
 }
 
-SceneAssets assets(const engine::Options& opts, std::span<const parse::ModelRoot> roots) {
+SceneAssets assets(const engine::Options& opts, std::span<const parse::ModelRoot> roots, SceneEncoder encoder) {
   const auto text = opts.text_encoder.empty() ? fs::path{} :
       parse::resolve_model(opts.text_encoder, "text_encoders", roots, "text encoder", false);
-  return {opts.checkpoint, text.empty() ? find_encoder(k_scene_encoder, roots) : text, tokenizer_path(opts.tokenizer, roots),
+  constexpr std::string_view k_stock_encoder = "qwen3vl_4b_bf16.safetensors";
+  const auto filename = encoder == SceneEncoder::stock ? k_stock_encoder : k_scene_encoder;
+  const auto scene = text.empty() ? find_encoder(filename, roots) : text;
+  if (encoder == SceneEncoder::stock && scene.empty())
+    throw engine::ValidationError("Krea scene encoder is unavailable: " + std::string(filename), "scene-text-encoder");
+  return {opts.checkpoint, scene, tokenizer_path(opts.tokenizer, roots),
           parse::resolve_model("qwen_image_vae.safetensors", "vae", roots, "image VAE", false),
           opts.device, opts.vram_budget_bytes, text.empty() ? find_encoder(k_grounded_encoder, roots) : text};
 }
@@ -75,7 +80,7 @@ fs::path resolve_lora(fs::path path, std::span<const parse::ModelRoot> roots) {
 
 struct KeyframeOptions {
   SceneAssets assets;
-  std::filesystem::path noise;
+  SceneOptions scene;
   std::vector<Lora> loras;
   Lora first_step_lora, identity;
   std::vector<parse::ModelRoot> roots;
@@ -83,13 +88,14 @@ struct KeyframeOptions {
 };
 
 KeyframeOptions keyframe_options(const engine::Options& opts) {
-  validate(opts);
   const auto roots = parse::model_search_roots(opts.has_explicit_models ? opts.models : fs::path{});
   std::vector<Lora> loras;
   loras.reserve(opts.loras.size());
   for (const auto& file : opts.loras) loras.push_back({resolve_lora(file.path, roots), file.strength});
-  return {assets(opts, roots), scene_noise(opts), std::move(loras),
-          {parse::find_first_file(roots, "loras", std::span(&k_rediverse, 1)), 1.f},
+  auto scene = parse_scene(opts);
+  auto files = assets(opts, roots, scene.encoder.value_or(SceneEncoder::huihui));
+  const auto first = scene.rediverse.value_or(true) ? parse::find_first_file(roots, "loras", std::span(&k_rediverse, 1)) : fs::path{};
+  return {std::move(files), std::move(scene), std::move(loras), {first, 1.f},
           {parse::find_first_file(roots, "loras", std::span(&k_identity, 1)), Config::identity_strength}, roots, opts.steps};
 }
 
@@ -105,16 +111,22 @@ class KreaPipeline final : public engine::Pipeline {
   engine::RenderResult render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) override {
     H3_CHECK(!in.guide && !in.sheet && !in.audio && !in.sheet_count && !in.guide_count && !in.audio_ref_count,
              "Krea scene edits and references are not supported yet");
-    check_inputs(in, Config::scene_steps);
-    H3_CHECK(!options_.first_step_lora.path.empty(), "Krea scenes require " + std::string(k_rediverse) + " under loras/");
+    check_inputs(in);
+    const auto& scene = options_.scene;
+    const bool rediverse = scene.rediverse.value_or(true);
+    H3_CHECK(!rediverse || !options_.first_step_lora.path.empty(),
+             "Krea ReDiverse requires " + std::string(k_rediverse) + " under loras/");
     const bool default_size = in.width == 0 && in.height == 0;
     const SceneRequest request{default_size ? Config::scene_width : in.width, default_size ? Config::scene_height : in.height,
-                               in.seed, in.prompt ? in.prompt : "", options_.noise, options_.loras, options_.first_step_lora};
+                               in.seed, in.prompt ? in.prompt : "", scene.noise, options_.loras, options_.first_step_lora,
+                               options_.steps ? options_.steps : Config::scene_steps,
+                               scene.scheduler.value_or(sampler::Scheduler::beta), rediverse};
     return scene_->render(request, stream, {cancel_, fn, ctx});
   }
   engine::RenderResult render_edit(const h3_inputs& in, const engine::Edits& edits, cudaStream_t stream,
                                    h3_progress_fn fn, void* ctx) override {
-    check_inputs(in, Config::regional_steps);
+    check_inputs(in);
+    validate_edit(options_.scene, options_.steps, !options_.loras.empty(), edits);
     if (!edits.characters.empty()) return render_faces(in, edits, stream, {cancel_, fn, ctx});
     H3_CHECK(!edits.regions.empty(), "Krea regional edits require regions");
     H3_CHECK(in.sheet_count == 1 && in.sheets && in.sheets[0].rgb,
@@ -125,7 +137,7 @@ class KreaPipeline final : public engine::Pipeline {
         region.look.lora = resolve_lora(fs::path(region.look.lora), options_.roots).string();
     const bool default_size = in.width == 0 && in.height == 0;
     const RegionalRequest request{default_size ? Config::regional_width : in.width,
-        default_size ? Config::regional_height : in.height, in.seed, in.sheets[0], resolved, options_.noise,
+        default_size ? Config::regional_height : in.height, in.seed, in.sheets[0], resolved, options_.scene.noise,
         options_.loras, options_.identity};
     return scene_->render(request, stream, {cancel_, fn, ctx});
   }
@@ -151,12 +163,11 @@ class KreaPipeline final : public engine::Pipeline {
     return scene_->render({in.sheets, std::size_t(in.sheet_count)}, characters, options_.identity, stream, progress);
   }
 
-  void check_inputs(const h3_inputs& in, int steps) const {
+  void check_inputs(const h3_inputs& in) const {
     H3_CHECK(scene_, "Krea pipeline is not configured");
     H3_CHECK(!in.request && !in.guide && !in.audio && !in.guide_count && !in.audio_ref_count &&
                  in.frames >= 0 && in.frames <= 1, "Krea renders one still frame");
     H3_CHECK(in.cfg_scale <= 1.f && (!in.prompt_neg || !*in.prompt_neg), "Krea does not support negative guidance");
-    H3_CHECK(options_.steps == 0 || options_.steps == steps, std::format("Krea render requires {} steps", steps));
   }
 
   KeyframeOptions options_{};
@@ -174,6 +185,7 @@ const engine::Family& family() {
       .validate = &validate,
       .find_default_ckpt = &find_default_ckpt,
       .create = []() -> std::unique_ptr<engine::Pipeline> { return std::make_unique<KreaPipeline>(); },
+      .validate_image = &validate_image,
   };
   return k_family;
 }

@@ -59,7 +59,8 @@ Fitted fit(media::RgbView input, ImageSize target) {
 }
 
 Layout layout(ImageSize target, ImageSize source, ImageSize reference, int text_rows, bool reference_beside) {
-  const auto t = patch_grid(target), a = patch_grid(source), b = patch_grid(reference);
+  const auto t = patch_grid(target), a = patch_grid(source);
+  const auto b = reference == ImageSize{} ? ImageSize{} : patch_grid(reference);
   if (text_rows < 0 || a.h > t.h || a.w > t.w || b.h > t.h || b.w > t.w)
     throw std::runtime_error("Krea edit: reference grids do not fit target");
   const std::int64_t a_end = text_rows + std::int64_t(a.h) * a.w;

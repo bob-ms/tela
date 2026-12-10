@@ -121,6 +121,10 @@ constexpr const char* k_openai_ignored_image_keys[] = {
     "quality", "background", "style", "user", "partial_images", "input_fidelity", "moderation",
 };
 
+bool is_krea(const engine::Family* family) noexcept {
+  return family && std::string_view(family->name) == "krea";
+}
+
 bool is_openai_ignored_image_key(std::string_view key) noexcept {
   for (const char* k : k_openai_ignored_image_keys) {
     if (key == k) return true;
@@ -400,7 +404,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     family = resolve_verified_model(s, spec, resolver, req.form.get_field("model"));
     for (const auto& [k, field] : req.form.fields) {
       const std::string norm = ascii_lower(k);
-      if (norm == "model" || is_openai_ignored_image_key(norm)) continue;
+      if (norm == "model" || (!is_krea(family) && is_openai_ignored_image_key(norm))) continue;
       if (norm == "prompt") { apply_spec_field(spec, "prompt", field.content, SpecPolicy::http_upload, family, &resolver); has_prompt = true; }
       else if (norm == "size") size_val = field.content;
       else if (norm == "width") width_val = field.content;
@@ -408,7 +412,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       else if (norm == "n") { int n = 0; if (!read_integer(field.content, n) || n != 1) throw BadRequest("only n=1 is supported", "n"); }
       else if (norm == "response_format") response_format = ascii_lower(field.content);
       else if (norm == "output_format") output_format = ascii_lower(field.content);
-      else if (norm == "output_compression") { int c = 0; if (!read_integer(field.content, c) || c < 0 || c > 100) throw BadRequest("'output_compression' must be in 0..100", "output_compression"); }
+      else if (norm == "output_compression" && !is_krea(family)) { int c = 0; if (!read_integer(field.content, c) || c < 0 || c > 100) throw BadRequest("'output_compression' must be in 0..100", "output_compression"); }
       else if (norm == "stream") { if (parse::toggle("stream", ascii_lower(field.content))) throw BadRequest("stream=true is not supported", "stream"); }
       else if (norm == "async") is_async = parse::toggle("async", ascii_lower(field.content));
       else if (norm == "image" || norm == "image[]" || norm == "images") spec.refs.push_back(resolver.resolve_media("image", field.content, ".png"));
@@ -448,7 +452,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       if (!j["stream"].is_boolean() || j["stream"].get<bool>()) throw BadRequest("stream=true is not supported", "stream");
       j.erase("stream");
     }
-    if (j.contains("output_compression") && !j["output_compression"].is_null()) {
+    if (!is_krea(family) && j.contains("output_compression") && !j["output_compression"].is_null()) {
       if (!j["output_compression"].is_number_integer() || j["output_compression"].get<int>() < 0 || j["output_compression"].get<int>() > 100)
         throw BadRequest("'output_compression' must be in 0..100", "output_compression");
       j.erase("output_compression");
@@ -460,7 +464,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     }
     take_str("response_format", response_format);
     take_str("output_format", output_format);
-    for (const char* k : k_openai_ignored_image_keys) j.erase(k);
+    if (!is_krea(family)) for (const char* k : k_openai_ignored_image_keys) j.erase(k);
     inputs.take_json(j, resolver);
     if (is_edit) {
       for (const char* field : {"image", "images"}) {
@@ -486,7 +490,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
   }
   family = option_checkpoint_family(spec, family);
-  const bool accepts_krea_fields = is_edit && family && std::string_view(family->name) == "krea";
+  const bool accepts_krea_fields = is_edit && is_krea(family);
   inputs.bind(spec, resolver, accepts_krea_fields, !mask_path.empty());
   if (!has_prompt && spec.edits.regions.empty() && !has_prompt_source(spec.options, family))
     throw BadRequest(req.is_multipart_form_data() ? "missing required field 'prompt'" :
@@ -502,7 +506,11 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   if (is_edit) wire_edit_canvas_and_mask(s, spec, mask_path, temps, family);
   spec.frames = 1;
   validate_spec_geometry(spec);
-  preflight_validate_options(spec.options, family);
+  if (is_krea(family)) {
+    if (spec.cfg > 1.f) throw BadRequest("Krea does not support CFG above 1", "cfg");
+    if (!spec.prompt_neg.empty()) throw BadRequest("Krea does not support negative prompts", "prompt_neg");
+  }
+  preflight_validate_options(spec.options, family, &spec.edits);
 
   const std::string img_id = next_id(s, "img");
   const std::string ext = (output_format == "jpeg") ? ".jpg" : (output_format == "webp" ? ".webp" : ".png");

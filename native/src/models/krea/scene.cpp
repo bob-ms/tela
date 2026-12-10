@@ -18,6 +18,7 @@
 #include <array>
 #include <chrono>
 #include <limits>
+#include <numeric>
 
 namespace h3::models::krea {
 namespace {
@@ -107,6 +108,7 @@ struct Sampling {
   std::span<const float> positions{}, initial{};
   double denoise = 1.;
   float last_ref_weight = 1.f;
+  bool rediverse = false;
 };
 
 Residency sample(Dit& dit, const Sampling& req, Canvas size, std::vector<float>& latent,
@@ -169,7 +171,7 @@ Residency sample(Dit& dit, const Sampling& req, Canvas size, std::vector<float>&
     std::ranges::copy(replay.first_exit, latent.begin());
     sampler::to_vae(latent, size.channel_elems());
     sampler::sample(latent, size.channel_elems(), {}, std::span(sigmas).subspan(1), evaluate);
-  } else if (req.scheduler == sampler::Scheduler::beta) {
+  } else if (req.rediverse) {
     sampler::sample_rediverse(latent, size.channel_elems(), path_noise, sigmas, evaluate, evaluate);
   } else {
     sampler::sample(latent, size.channel_elems(), path_noise, sigmas, evaluate);
@@ -380,7 +382,7 @@ engine::RenderResult Scene::State::finish(Canvas size, const Sampling& req, cons
 }
 
 engine::RenderResult Scene::render(const SceneRequest& req, cudaStream_t stream, SceneProgress progress, const SceneReplay& replay) {
-  const auto size = canvas(req.width, req.height, Config::scene_steps);
+  const auto size = canvas(req.width, req.height, req.steps);
   H3_CHECK(!req.prompt.empty(), "Krea scene requires a prompt");
   auto& state = *state_;
   gpu::DeviceGuard guard(state.assets.device);
@@ -397,9 +399,10 @@ engine::RenderResult Scene::render(const SceneRequest& req, cudaStream_t stream,
     text = native_text;
     drain.dismiss();
   }
-  const auto first = replay.first_exit.empty() && !req.first_step_lora.path.empty() ? std::span(&req.first_step_lora, 1) :
-                     std::span<const Lora>{};
-  return state.finish(size, {req.seed, req.noise, sampler::Scheduler::beta, {req.loras, first}, text},
+  const auto first = req.rediverse && replay.first_exit.empty() && !req.first_step_lora.path.empty()
+      ? std::span(&req.first_step_lora, 1) : std::span<const Lora>{};
+  return state.finish(size, {.seed = req.seed, .noise = req.noise, .scheduler = req.scheduler,
+                             .loras = {req.loras, first}, .text = text, .rediverse = req.rediverse},
                       replay, progress, stream, start);
 }
 
@@ -457,7 +460,7 @@ engine::RenderResult Scene::render(const FacePatch& req, cudaStream_t stream, Sc
   const auto& cond = req.cond;
   H3_CHECK(cond.denoise > 0. && cond.denoise <= 1., "Krea face patch requires active denoise");
   H3_CHECK(!cond.prompt.empty(), "Krea face patch requires a prompt");
-  const auto size = canvas(req.source.size.w, req.source.size.h, Config::regional_steps);
+  const auto size = canvas(req.source.size.w, req.source.size.h, cond.steps);
   auto& state = *state_;
   gpu::DeviceGuard guard(state.assets.device);
   const auto start = Clock::now();
@@ -465,13 +468,14 @@ engine::RenderResult Scene::render(const FacePatch& req, cudaStream_t stream, Sc
   if (state.dit) state.dit->release_request();
   std::vector<Bf16> native_text;
   auto text = replay.conditioning;
+  const std::size_t ref_count = cond.reference ? 2 : 1;
   if (text.empty()) {
     auto& encoder = state.open_encoder(true);
     EncoderScratch scratch{encoder};
     gpu::StreamSyncGuard drain(stream);
     perf::Range range("encode");
-    const std::array images{req.source, cond.reference};
-    native_text = pack_taps(encode(encoder, cond.prompt, images, face::k_grounding_px, stream).taps);
+    const std::array images{req.source, cond.reference.value_or(media::RgbView{})};
+    native_text = pack_taps(encode(encoder, cond.prompt, std::span(images).first(ref_count), face::k_grounding_px, stream).taps);
     text = native_text;
     drain.dismiss();
   }
@@ -483,24 +487,29 @@ engine::RenderResult Scene::render(const FacePatch& req, cudaStream_t stream, Sc
     native_initial = encode_image(vae, size, req.source.pixels, stream);
     initial = native_initial;
   }
-  const auto fitted = edit::fit(cond.reference, req.source.size);
-  const auto ref_size = canvas(fitted.size.w, fitted.size.h, size.steps);
+  const auto fitted = cond.reference ? edit::fit(*cond.reference, req.source.size) : edit::Fitted{};
+  const auto ref_size = cond.reference ? canvas(fitted.size.w, fitted.size.h, size.steps) : Canvas{};
   std::vector<Bf16> source, reference;
-  std::array<Reference, 2> native_refs;
+  std::array<Reference, 2> native_refs{};
   auto refs = replay.positioned_references;
   if (refs.empty()) {
     const auto fitted_source = edit::fit(req.source, req.source.size);
     source = reference_latent(encode_image(vae, size, fitted_source.pixels, stream), size);
-    reference = reference_latent(encode_image(vae, ref_size, fitted.pixels, stream), ref_size);
-    native_refs = {Reference{size.lat_h(), size.lat_w(), source}, Reference{ref_size.lat_h(), ref_size.lat_w(), reference}};
-    refs = native_refs;
+    native_refs[0] = {size.lat_h(), size.lat_w(), source};
+    if (cond.reference) {
+      reference = reference_latent(encode_image(vae, ref_size, fitted.pixels, stream), ref_size);
+      native_refs[1] = {ref_size.lat_h(), ref_size.lat_w(), reference};
+    }
+    refs = std::span(native_refs).first(ref_count);
   }
-  H3_CHECK(refs.size() == 2 && refs[0].height == size.lat_h() && refs[0].width == size.lat_w() &&
-               refs[1].height == ref_size.lat_h() && refs[1].width == ref_size.lat_w(), "Krea face: invalid reference grids");
+  H3_CHECK(refs.size() == ref_count && refs[0].height == size.lat_h() && refs[0].width == size.lat_w() &&
+               (!cond.reference || (refs[1].height == ref_size.lat_h() && refs[1].width == ref_size.lat_w())),
+           "Krea face: invalid reference grids");
   const auto layout = edit::layout(req.source.size, req.source.size, fitted.size, int(text.size() / k_tap_width), true);
   const std::filesystem::path seed_noise;
+  const float weight = cond.reference ? std::max(cond.ref_boost, 1.e-4f) : 1.f;
   return state.finish(size, {cond.seed, seed_noise, sampler::Scheduler::simple, {cond.loras, {}}, text, refs, {},
-                              layout.positions, initial, cond.denoise, face::k_subject_weight}, replay, progress, stream, start);
+                              layout.positions, initial, cond.denoise, weight}, replay, progress, stream, start);
 }
 
 namespace {
@@ -542,7 +551,8 @@ engine::RenderResult Scene::render(media::Rgb8View frame, std::span<const FaceCr
     result.frames.assign(frame.pixels.begin(), frame.pixels.end());
     return result;
   }
-  const int total = int(crops.size()) * Config::regional_steps;
+  const int total = std::accumulate(crops.begin(), crops.end(), 0,
+                                    [](int steps, const FaceCrop& crop) { return steps + crop.cond.steps; });
   result.step_ms.reserve(total);
   auto composite = unit_rgb(frame.pixels);
   for (const auto& pass : crops) {
@@ -554,9 +564,9 @@ engine::RenderResult Scene::render(media::Rgb8View frame, std::span<const FaceCr
     FaceProgress relay{progress, int(result.step_ms.size()), total};
     const SceneProgress patch_progress{progress.cancel, progress.notify ? relay_face_progress : nullptr, &relay};
     auto patch = render(FacePatch{{pixels, pass.upscale}, pass.cond}, stream, patch_progress);
-    const auto down = unit_rgb(media::resize_lanczos({patch.frames, pass.upscale}, size));
-    const auto matched = face::reinhard({unit_rgb(crop), size}, {down, size});
-    face::paste(composite, frame.size, {matched, size}, pass.box, pass.mask);
+    auto down = unit_rgb(media::resize_lanczos({patch.frames, pass.upscale}, size));
+    if (pass.color_match) down = face::reinhard({unit_rgb(crop), size}, {down, size});
+    face::paste(composite, frame.size, {down, size}, pass.box, pass.mask);
     result.encode_ms += patch.encode_ms;
     result.sample_ms += patch.sample_ms;
     result.decode_ms += patch.decode_ms;
@@ -582,23 +592,33 @@ engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span
   std::vector<FaceCrop> crops;
   crops.reserve(passes.size());
   for (const auto& pass : passes) {
-    H3_CHECK(!identity.path.empty(), "Krea face pass requires an identity-edit LoRA");
     const auto& ch = characters[pass.slot];
     H3_CHECK(ch.mask && ch.mask->image > 0 && ch.mask->image < images.size(), "Krea face pass requires a supplied crop mask");
-    H3_CHECK(pass.ref > 0 && pass.ref < images.size(), "Krea face pass requires a reference image");
     const auto mask = picture(images[ch.mask->image]);
-    const auto ref = picture(images[pass.ref]);
     const auto box = ch.mask->box;
     H3_CHECK((mask.size == media::ImageSize{box.h, box.w}), "Krea face: mask size must match its crop box");
     H3_CHECK(box.x >= 0 && box.y >= 0 && box.x <= frame.size.w - mask.size.w && box.y <= frame.size.h - mask.size.h,
              "Krea face: crop box extends beyond the keyframe");
     auto& data = storage[crops.size()];
-    data = {unit_rgb(ref.pixels), std::vector<float>(mask.pixels.size() / k_rgb_channels), {identity}};
+    data.mask.resize(mask.pixels.size() / k_rgb_channels);
     for (std::size_t i = 0; i < data.mask.size(); ++i) data.mask[i] = float(mask.pixels[i * k_rgb_channels]) / 255.f;
+    std::optional<media::RgbView> reference;
+    if (pass.ref) {
+      H3_CHECK(*pass.ref > 0 && *pass.ref < images.size(), "Krea face pass requires a reference image");
+      const auto ref = picture(images[*pass.ref]);
+      data.reference = unit_rgb(ref.pixels);
+      reference = media::RgbView{data.reference, ref.size};
+    }
+    if (const float strength = ch.identity_strength.value_or(identity.strength); strength != 0.f) {
+      H3_CHECK(!identity.path.empty(), "Krea face pass requires an identity-edit LoRA");
+      data.loras.push_back({identity.path, strength});
+    }
     if (ch.look.strength != 0. && ch.look.lora != "None")
       data.loras.push_back({ch.look.lora, float(ch.look.strength * face::k_lora_scale)});
     crops.push_back({box, face::upscale(box), data.mask,
-                     {{data.reference, ref.size}, ch.look.prompt, pass.seed, pass.denoise, data.loras}});
+                     {reference, ch.look.prompt, pass.seed, pass.denoise, data.loras,
+                      ch.steps.value_or(Config::regional_steps), ch.ref_boost.value_or(face::k_subject_weight)},
+                     ch.color_match});
   }
   return render(frame, crops, stream, progress);
 }

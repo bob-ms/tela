@@ -72,7 +72,8 @@ std::vector<float> schedule(Scheduler kind, int steps, double denoise) {
   if (expanded > std::numeric_limits<int>::max()) throw std::runtime_error("Krea denoise schedule is too long");
   const int total = int(expanded);
   static const auto table = model::schedule::flux(k_flux_mu);
-  auto sigmas = kind == Scheduler::simple ? model::schedule::simple(table, total) : model::schedule::beta(table, total);
+  if (kind == Scheduler::simple) return model::schedule::simple(table, total, total - steps);
+  auto sigmas = model::schedule::beta(table, total);
   const auto keep = std::size_t(steps) + 1;
   if (sigmas.size() > keep) sigmas.erase(sigmas.begin(), sigmas.end() - std::ptrdiff_t(keep));
   return sigmas;
