@@ -31,7 +31,13 @@ vert's 16 cores also run gen, ComfyUI, the router and live agents. Run every nat
 Rob's live renders come first. gen, ComfyUI and the tela tenants serve live renders on the 5090 and the 4070. Every dev GPU run (capture, bench, profile, GPU test) goes through `scripts/gpu_dev_lease.sh --card 5090|4070 --client <name> [--max <seconds>] -- <command...>` (`tela-gpu-dev` on vert's PATH), never a bare `gpu-lease-run`:
 
 - **10 minutes per hold at most.** `--max` defaults to 600 and cannot go higher. The command is killed at the limit and the lease is released. `docker exec` does not forward signals, so also put `timeout` at most `--max` inside the container.
-- **Never take a card a gen step is waiting for.** The script reads gpu-lease's state (`curl -s --noproxy '*' http://127.0.0.1:8190/v1/cards`). It waits while the card has a lease waiter, its ComfyUI has queued or running work, or another manual lease holds it, because manual leases share a card and two dev jobs on it can exhaust VRAM. A refused ask goes back to waiting.
+- **Dev work waits; Rob's live renders don't.** The script applies the same gate as gen's classifier (gen e010b96) and waits while any of these holds:
+  - gen has an unfinished picture step for the card (queued, submitted or running) in a picture that moved in the last 2 h, read from gen's `picture_steps`;
+  - gen last submitted or finished a step on the card less than 10 minutes ago, so the gaps inside a picture stay gen's;
+  - gpu-lease (`curl -s --noproxy '*' http://127.0.0.1:8190/v1/cards`) shows a waiter, another manual lease (manual leases share a card, and two dev jobs on it can exhaust VRAM), queued or running ComfyUI work, or a running tela tenant.
+
+  It checks the gate again once the lease is granted. If gen moved in the meantime, it gives the card straight back and waits again.
+- **Harnesses never run inside a production container** (`bobms-comfyui`, `bobms-comfyui-4070`, the tela tenants). Run them in their own `docker run --rm` container from the same image, with model and node mounts read-only.
 - **Long work runs in resumable chunks.** Split a long capture or bench into pieces, one per case, mode or character. Call the script once per chunk, so the card is released between holds and waiting work goes first.
 - Never interrupt another session's GPU job or Rob's own runs, such as `qwen4u-4070-tune`.
 
