@@ -412,8 +412,8 @@ error.
   gates: `style_scan --strict`, `perf_lint --strict`, `check_spills --strict-hot`, `racecheck.sh`,
   `profile_mem.py`, `ctest -L cpu` and `-L l0`, and H3's `test_model_cuda_graph` (bit-exact, CFG 1 and 2) for any
   shared kernel change. Krea canonical scenes K1-K4 (the scene at 2816x1584 seed 7, LF1 and LF2b at seeds 7 and
-  23, the face-pass inputs) are registered fork-locally in `docs/calibration/canonical_scenes.md`. vert has sm_89 and
-  sm_120 but no sm_86: Rob has exempted the sm_86 half until slate's RTX 3080 is connected (Q1).
+  23, the face-pass inputs) are registered fork-locally in `docs/calibration/canonical_scenes.md`. slate's RTX
+  3080 (sm_86) joins vert's sm_89 and sm_120 acceptance runs; see Q1 for its Stage 0 and Stage 1 results.
 
 ## Stages
 
@@ -622,9 +622,34 @@ so two sessions never edit `run-pictures.ts` at once. gen's S1 lease hardening i
 
 ## Open questions
 
-- Q1. Answered 2026-12-09: Rob exempts the fork from the sm_86 half of the dual-GPU A/B rule for now (the fork
-  is for our own use). When the RTX 3080 (sm_86) is connected to slate, slate joins the A/B runs and the stage
-  gates already passed are re-run on it.
+- Q1. The sm_86 exemption ended. slate joined on 2026-12-10 (RTX 3080, 10 GiB VRAM, 13 GiB RAM). The first
+  run used `df57a44`, CUDA 12.8.1 and an sm_86-only build. Rerun that runner's checkout with
+  `hc run --bg --outlive-parent --name tela-slate-accept --on slate -- timeout 3600 /home/rob/tela-slate-acceptance/accept all`.
+  The INT8 budget probe measured 9,652 MiB free after context, 6.63 GB/s pinned upload on PCIe 4.0 ×4, and
+  226–228 INT8 TOPS; the probe's FP8 GEMM is unsupported on sm_86.
+
+  - Style and perf lint passed. CPU: 60/62 passed, including registry and D6 `torch_randn`; the two O_DIRECT
+    page-cache tests failed. L0: 39/43 passed, including Krea kernels and H3 CUDA graph at CFG 1 and 2
+    (`max_abs_diff=0`). Two Blackwell-only tests were unsupported. The heap spill page-cache assertion failed.
+    Full `kernels_norm` doesn't fit on slate: its three large BF16 buffers alone need 12.32 GiB;
+    `--fast` passed both sanitizers. Overall synccheck/racecheck: 48 passed, four Blackwell-only invocations
+    unsupported, zero hazards in the runs that completed. Strict spill scan failed with five sm_86 hot records
+    and six allowlisted cold records (none in Krea), separate from the vert counts.
+  - The Wan 2.2 guard failed against the frozen sm_89 golden at the first encoded float. The pre-port guard
+    (`9559d84`) failed there on slate too, and its sm_86 capture matched all 12 tensors from the current sm_86
+    build bit for bit. Both pre-port and current builds passed against the frozen golden on the 4070. No golden
+    was replaced; the cross-architecture Wan 2.2 oracle decision is open.
+  - D2 text taps passed: relative L2 / cosine / max abs were 0.005814 / 0.999983 / 1.37280 (BF16) and
+    0.031237 / 0.999524 / 11.94641 (INT8), versus 0.038824 / 0.999256 / 13.51611. D3 VAE encode and all
+    four decode cases passed against FP32; tiled decode was bit-identical to untiled. Encode relative L2 was
+    0.003954 untiled and 0.003963 tiled against Comfy BF16's 0.005720. D5 replay was bit-exact across all four
+    scenes, both passes and the seam.
+  - D4 (both sizes), D7 (all ten cases, including b3rt0 and Mercy), Stage 1 rest and full K1 (both sizes),
+    and the ten-request profile don't fit on slate. Host cgroup OOM happened before scoring; the profile died
+    before its first request finished at 9,363 MB sampled RSS and 628 MiB sampled PID VRAM under a 9 GiB
+    container cap. DiT stages all 28 blocks on the host (11.3 GiB for block storage alone, before scratch and
+    LoRAs). The BF16 encoder already fell back to mmap. More host RAM or mmap-backed DiT staging is needed
+    before judging these gates on the 3080. The DiT and RGB bars are unchanged; there are no slate RGB scores.
 - Q2. Resolved for Stage 1: BF16 converted from the Comfy FP8 scene encoder is the default. INT8 ConvRot is opt-in.
 
 ## Review log
