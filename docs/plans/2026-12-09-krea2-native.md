@@ -976,6 +976,26 @@ No backend default was changed by this investigation.
   `app.py:53-61`), priority 40, not preemptible, stopped on eviction after its in-flight jobs; README row.
 - Released with infra's `bin/deploy`, live when m3 has succeeded too.
 
+### Tenant images, 2026-12-10
+
+`tela-5090` runs `bobms-tela:0892fe0` (infra `5661c609`, vert 13:13Z), the Stage 3 image, promoted from
+`46b420a`. `tela-4070` runs `bobms-tela:f0a7545` with `mem_limit` 28g (infra `7bf9df6a`, `114ad876`).
+Gen's Krea default stays ComfyUI (infra `48f57e1a`) until Rob approves native, and `KREA_NATIVE_5090` stays off.
+
+The 5090 H3 parity check between `46b420a` and `0892fe0` found no regression. FFmpeg video PSNR over matched
+73-frame clips, given as old/old, new/new and old/new:
+
+| Case | old/old | new/new | old/new (mean) |
+|---|---|---|---|
+| Gen repro, 3+3 repeats | 37.92–41.36 (39.17) | 37.75–41.38 (39.08) | 36.05–40.82 (39.12) |
+| Canonical 1489 Crush | 29.39 | 29.05 | 27.98–28.91 (28.37) |
+| Canonical 1490 Night Car | 34.72 | 34.62 | 34.90–35.33 (35.11) |
+| Canonical 42 Cara | 31.26 | 31.51 | 31.67–32.74 (32.16) |
+
+No `native/src/models/h3` file changed between the two commits. Crush's cross pairs fall slightly below its
+two within-build points. With two runs a side that is inconclusive, and the other two scenes run higher across builds.
+The clips are in gen under `lab/h3-parity`.
+
 ## gen moves (bob-ms/gen)
 
 - **Lease cost decides the order.** A grant evicts every other resident tenant (`gpu-lease/lease.py:510-556`), tela
