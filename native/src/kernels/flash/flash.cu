@@ -373,7 +373,36 @@ constexpr int smem_bytes_for =
 template <int D, int warps>
 constexpr int min_ctas_for = (D == 64) ? 2 : ((D == 72 && warps == 8) ? 1 : (warps == 4 ? 2 : 1));
 
-template <int D, int warps, bool is_causal, class T, bool gated = false>
+__device__ __forceinline__ float route_logit(TokenRoute q, TokenRoute k, float score) {
+  const bool foreign = k.owner != 0 && q.owner != k.owner;
+  if (foreign && ((q.kind == TokenKind::text && k.kind != TokenKind::ref) ||
+                  (q.kind == TokenKind::target && k.kind == TokenKind::text))) return -INFINITY;
+  constexpr float k_alpha_bf16 = 5.3125f;
+  const bool box_span = (q.kind == TokenKind::text && k.kind == TokenKind::target) ||
+                        (q.kind == TokenKind::target && k.kind == TokenKind::text);
+  return box_span && (q.attraction & k.attraction) ? score + k_alpha_bf16 * k_alpha_bf16 : score;
+}
+
+__device__ __forceinline__ void route_tile(const Routing& route, int q0, int q_limit, int k0,
+                                            int k_limit, int t4, float (&s)[8][4]) {
+  const TokenRoute q_a = q0 < q_limit ? route.queries[q0] : TokenRoute{};
+  const TokenRoute q_b = q0 + 8 < q_limit ? route.queries[q0 + 8] : TokenRoute{};
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) {
+    const int c0 = k0 + nt * 8 + 2 * t4;
+    if (c0 < k_limit) {
+      const TokenRoute k = route.keys[c0];
+      s[nt][0] = route_logit(q_a, k, s[nt][0]);
+      s[nt][2] = route_logit(q_b, k, s[nt][2]);
+    }
+    if (c0 + 1 < k_limit) {
+      const TokenRoute k = route.keys[c0 + 1];
+      s[nt][1] = route_logit(q_a, k, s[nt][1]);
+      s[nt][3] = route_logit(q_b, k, s[nt][3]);
+    }
+  }
+}
+template <int D, int warps, bool is_causal, class T, bool gated = false, bool routed = false>
 __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_kernel(Args a, int max_tiles) {
   using Tr = Traits<T>;
   using Vec2 = typename Tr::Vec2;
@@ -561,6 +590,10 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       mask_tail(k0, kv_len, s);
     }
     if (a.key_bias != nullptr) add_bias(prefix_rows + k0, prefix_rows + kv_len, s);
+    if constexpr (routed) {
+      route_tile(a.routing, seg_begin + q_local0 + warp * 16 + gid, seg_end,
+                 seg_begin + k0, seg_begin + kv_len, t4, s);
+    }
   };
 
   if constexpr (stages > 0) {
@@ -663,16 +696,16 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   }
 }
 
-template <int D, int warps, bool is_causal, class T, bool gated = false>
+template <int D, int warps, bool is_causal, class T, bool gated = false, bool routed = false>
 void launch_attend(const Args& a, cudaStream_t stream) {
   constexpr int bytes = smem_bytes_for<D, warps>;
-  if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, T, gated>, true>(bytes);
+  if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, T, gated, routed>, true>(bytes);
   constexpr int Br = warps * 16;
   const int segs = (a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1;
   const int max_tiles = (a.rows + segs * (Br - 1)) / Br;
   if (max_tiles <= 0) return;
   const dim3 grid(max_tiles, a.q_heads);
-  attend_kernel<D, warps, is_causal, T, gated><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
+  attend_kernel<D, warps, is_causal, T, gated, routed><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -691,6 +724,10 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
   // D<=72 uses 8 warps (Br=128) when 2 CTAs fit in SMEM; D=128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM at 0 spills.
   if constexpr (D == 128) {
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      if (a.routing.queries) {
+        if (a.sigmoid_gate) return launch_attend<D, 4, false, T, true, true>(a, stream);
+        return launch_attend<D, 4, false, T, false, true>(a, stream);
+      }
       if (a.sigmoid_gate) return launch_attend<D, 4, false, T, true>(a, stream);
     }
     if (a.mask == Mask::causal) launch_attend<128, 4, true, T>(a, stream);
@@ -746,6 +783,10 @@ void attend(const Args& args, cudaStream_t stream) {
            "flash::attend: Norm::rms_weight_f32 requires float q and k weights");
   H3_CHECK(!args.sigmoid_gate || (args.dtype == Dtype::bf16 && args.head_dim == 128 && args.mask == Mask::full),
            "flash::attend: sigmoid gating requires full BF16 attention with head_dim 128");
+  H3_CHECK(bool(args.routing.queries) == bool(args.routing.keys), "flash::attend: routing requires query and key descriptors");
+  H3_CHECK(!args.routing.queries || (args.mask == Mask::full && args.dtype == Dtype::bf16 && args.head_dim == 128 &&
+                                    args.prefix_rows == 0),
+           "flash::attend: routing requires full BF16 attention with head_dim 128 and no prefix");
   H3_CHECK(args.kv_row_stride >= 0 && args.kv_head_stride >= 0, "flash::attend: negative kv stride");
   Args normalized = args;
   if (normalized.kv_rows <= 0) normalized.kv_rows = normalized.rows;

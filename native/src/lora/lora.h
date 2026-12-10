@@ -66,6 +66,7 @@ struct Factors {
   float strength = 1.f;
   const float* dora_scale = nullptr;
   bool dora_input_axis = false;
+  const float* row_scale = nullptr;
 
   struct Lora {
     const __nv_bfloat16* a;
@@ -235,7 +236,7 @@ inline bool can_branch_down(std::span<const Factors> factors, int full_out_rows 
     if (f.scale == 0.f) continue;
     if (f.kind != AdapterKind::lora || f.dora_scale != nullptr) return false;
     if (f.lora.rank <= 0) continue;
-    if (f.row_offset != 0) return false;
+    if (f.row_offset != 0 || f.row_scale) return false;
     if (full_out_rows > 0 && f.out_rows != full_out_rows) return false;
   }
   return true;

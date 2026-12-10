@@ -439,10 +439,90 @@ void test_ref_lora(const fs::path& dir, cudaStream_t stream, int& cases) {
   }
 }
 
+void test_row_lora(int rows, int rank, int width, bool gated, bool repeat_mean) {
+  constexpr int cols = 8;
+  const bool tensor_core = rank % 8 == 0;
+  const std::vector<bf16> x(rows * cols, bf16(0.5f)), a(rank * cols, bf16(0.125f));
+  std::vector<bf16> b(width * rank), base(rows * width, bf16(-0.375f));
+  for (int i = 0; i < width * rank; ++i) b[i] = bf16(float(i % 11 + 1) / 32.f);
+  std::vector<float> first(rows, 0.25f), second(rows, 0.f);
+  if (!repeat_mean) {
+    for (int r = 2; r < rows; ++r) {
+      if (r % 2 == 0) first[r] = float(r % 7) / 8.f;
+      else second[r] = float(r % 5) / 8.f;
+    }
+    first[0] = first[1] = 0.f;
+  }
+  const DeviceBuf<bf16> dx(x), da(a), db(b);
+  const DeviceBuf<float> d_first(first), d_second(second);
+  auto f = lora::Factors::make_lora(da.ptr, db.ptr, rank, width, 1.375f, 1.f, 1.375f);
+  f.row_scale = d_first.ptr;
+  auto g = f;
+  g.scale = -0.75f;
+  g.row_scale = d_second.ptr;
+  const std::array factors{f, g};
+  const DeviceBuf<float> gate(std::vector<float>(width, 0.625f));
+  const DeviceBuf<norm::Range> ranges(std::vector<norm::Range>{{0, rows, 0}});
+  const auto got = gated ? run_branch_gated(dx, base, rows, width, cols, factors, gate, ranges, linear::Input::plain, 0)
+                         : run_branch_plain(dx, base, rows, width, cols, factors, linear::Input::plain, 0);
+  const auto down = test_gpu::gemm_ref_f64(x.data(), a.data(), rows, rank, cols);
+  const std::vector<bf16> mid(down.begin(), down.end());
+  const auto up = test_gpu::gemm_ref_f64(mid.data(), b.data(), rows, width, rank);
+  for (int i = 0; i < rows * width; ++i) {
+    double want = float(base[i]);
+    for (const double scale : {double(f.scale * first[i / width]), double(g.scale * second[i / width])}) {
+      const double delta = scale * up[i];
+      if (gated) want += float(bf16(float(delta))) * 0.625;
+      else want += tensor_core ? float(bf16(float(delta))) : delta;
+      want = float(bf16(float(want)));
+    }
+    require(float(got[i]) == want, "LoRA row-scaled up epilogue at element " + std::to_string(i));
+  }
+}
+
+void test_row_kron(int r1, int c1, bool swap_halves, bool fused) {
+  constexpr int rows = 1541, r2 = 8, c2 = 8;
+  const int width = r1 * r2, cols = c1 * c2;
+  std::vector<bf16> x(rows * cols, bf16(0.125f)), base(rows * width, bf16(-0.3125f));
+  std::vector<bf16> w1(r1 * c1), w2(r2 * c2);
+  for (int i = 0; i < r1 * c1; ++i) w1[i] = bf16(float((i / c1) % 7 - 3) / 8.f);
+  for (int i = 0; i < r2 * c2; ++i) w2[i] = bf16(float(i % 9 + 1) / 32.f);
+  std::vector<float> mask(rows);
+  for (int r = 2; r < rows; ++r) mask[r] = float(r % 5) / 8.f;
+  const DeviceBuf<bf16> dx(x), d1(w1), d2(w2);
+  const DeviceBuf<float> d_mask(mask);
+  auto f = lora::Factors::make_kron(d1.ptr, d2.ptr, r1, c1, r2, c2, swap_halves, 1.375f, 1.f, 1.375f);
+  f.row_scale = d_mask.ptr;
+  const std::span factors(&f, 1);
+  const auto delta = lora_oracle::kron_delta(lora_oracle::bf16_to_f64(w1), r1, c1,
+                                             lora_oracle::bf16_to_f64(w2), r2, c2, swap_halves);
+  const auto up = test_gpu::gemm_ref_f64(x.data(), delta.data(), rows, width, cols);
+  for (int i = 0; i < rows * width; ++i)
+    base[i] = bf16(float(up[i] * (f.scale * mask[i / width]) - 0.3125));
+  const std::vector<bf16> initial(rows * width, bf16(-0.3125f));
+  if (!fused) {
+    const auto got = run_branch_plain(dx, initial, rows, width, cols, factors, linear::Input::plain, 0);
+    require(test_gpu::count_diffs(got, base) == 0, "LoKr row-scale before the BF16 store");
+    return;
+  }
+  const DeviceBuf<bf16> fc1(initial), out(std::size_t(rows) * (width / 2));
+  const DeviceBuf<std::byte> ws(lora::branch_scratch_bytes(factors, rows, cols, linear::Input::plain, false, width));
+  require(lora::try_branch_swiglu(factors, dx.ptr, rows, cols, fc1.ptr, out.ptr, ws.ptr, 0, width), "fused LoKr SwiGLU");
+  const auto want = test_gpu::swiglu_host(base.data(), rows, width / 2);
+  check_branch_parity(out.download(), want, "LoKr row-scale before fused SwiGLU", 4e-3);
+}
+
 }
 
 int main() {
-  return test_gpu::run("lora_branch_universal", [] {
+  const int fast = test_gpu::run("two exclusive LoRA branches on one base", [] { test_row_lora(131, 8, 16, false, false); });
+  const int gated = test_gpu::run("row-scaled LoRA gated residual", [] { test_row_lora(131, 8, 16, true, false); });
+  const int mean = test_gpu::run("LoRA with repeated short-sequence mean", [] { test_row_lora(12, 3, 16, false, true); });
+  const int wide = test_gpu::run("row-scaled wide LoRA fallback", [] { test_row_lora(13, 3, 2304, false, false); });
+  const int kron = test_gpu::run("row-scaled W1-first LoKr", [] { test_row_kron(2, 8, false, false); });
+  const int batched = test_gpu::run("row-scaled batched LoKr", [] { test_row_kron(32, 32, false, false); });
+  const int fused = test_gpu::run("row-scaled fused SwiGLU LoKr", [] { test_row_kron(2, 8, true, true); });
+  const int scalar = test_gpu::run("lora_branch_universal", [] {
     const check::ScratchDir scratch("lora_branch_universal");
     auto stream = gpu::Stream::create(false, true);
     int cases = 0;
@@ -454,4 +534,5 @@ int main() {
     require(cases == 22, "expected 22 GPU branch cases, ran " + std::to_string(cases));
     vram.check_clean("lora_branch_universal");
   });
+  return fast | gated | mean | wide | kron | batched | fused | scalar;
 }

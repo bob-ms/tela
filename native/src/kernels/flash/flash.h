@@ -25,6 +25,20 @@ enum class Dtype : std::uint8_t {
   fp16,
 };
 
+enum class TokenKind : std::uint8_t { text, ref, target };
+
+struct TokenRoute {
+  std::uint32_t attraction = 0;
+  std::uint16_t owner = 0;
+  TokenKind kind = TokenKind::ref;
+};
+static_assert(sizeof(TokenRoute) == 8);
+
+struct Routing {
+  const TokenRoute* queries = nullptr;
+  const TokenRoute* keys = nullptr;
+};
+
 struct Args {
   __nv_bfloat16* q = nullptr;
   __nv_bfloat16* k = nullptr;
@@ -57,6 +71,7 @@ struct Args {
   const float* q_norm_f32 = nullptr;
   const float* k_norm_f32 = nullptr;
   const __nv_bfloat16* sigmoid_gate = nullptr;
+  Routing routing{};
 
   Args& causal() noexcept {
     mask = Mask::causal;

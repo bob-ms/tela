@@ -171,6 +171,7 @@ std::uint64_t hash(const Factors& f) noexcept {
       std::uint64_t(std::bit_cast<std::uint32_t>(f.alpha_scale)));
   mix((std::uint64_t(std::bit_cast<std::uint32_t>(f.strength)) << 1) | std::uint64_t(f.dora_input_axis));
   mix_ptr(f.dora_scale);
+  if (f.row_scale) mix_ptr(f.row_scale);
   switch (f.kind) {
     case AdapterKind::lora:
       mix_ptr(f.lora.a);

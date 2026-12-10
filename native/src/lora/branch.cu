@@ -45,10 +45,10 @@ __device__ __forceinline__ void load_f8(const float* p, float (&v)[8]) {
   v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
 }
 
-template <bool TransW>
+template <bool TransW, class Out = __nv_bfloat16>
 __global__ void __launch_bounds__(256)
 small_gemm_bf16_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
-                       __nv_bfloat16* __restrict__ y, int m, int n, int k, std::int64_t ldx, std::int64_t ldy,
+                       Out* __restrict__ y, int m, int n, int k, std::int64_t ldx, std::int64_t ldy,
                        float alpha, float beta) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= std::size_t(m) * n) return;
@@ -62,9 +62,9 @@ small_gemm_bf16_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16*
     for (int i = 0; i < k; ++i) acc = fmaf(__bfloat162float(xr[i]), __bfloat162float(w[std::size_t(i) * n + col]), acc);
   }
   float val = alpha * acc;
-  __nv_bfloat16& dst = y[std::size_t(row) * ldy + col];
-  if (beta != 0.f) val += beta * __bfloat162float(dst);
-  dst = __float2bfloat16_rn(val);
+  Out& dst = y[std::size_t(row) * ldy + col];
+  if (beta != 0.f) val += beta * float(dst);
+  dst = Out(val);
 }
 
 struct DownArgs {
@@ -248,6 +248,17 @@ void launch_down_tc(const DownArgs& dargs, bool is_swiglu, cudaStream_t stream) 
   }
 }
 
+struct RowScale {
+  float scalar;
+  const float* rows = nullptr;
+
+  __device__ float at(int row) const { return rows ? scalar * rows[row] : scalar; }
+
+  static RowScale slice(const Factors& f, int begin) {
+    return {f.scale, f.row_scale ? f.row_scale + begin : nullptr};
+  }
+};
+
 struct UpArgs {
   const __nv_bfloat16* mid;
   const __nv_bfloat16* b[k_max_batched_factors];
@@ -259,12 +270,12 @@ struct UpArgs {
   int R_tot;
   int row_offset;
   int ldy;
-  float scale;
+  RowScale scale;
   __nv_bfloat16* y;
   linear::Gate gate;
 };
 
-template <bool Gated>
+template <bool Gated, bool RowScaled = false>
 __global__ void __launch_bounds__(256, 2)
 lora_up_epilogue_kernel(UpArgs args) {
   using namespace linear::int4::detail;
@@ -378,13 +389,16 @@ lora_up_epilogue_kernel(UpArgs args) {
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi) {
         const int r0 = row_base + mi * 16 + gid, r1 = r0 + 8;
+        const int g0 = bm + half_m * 64 + r0, g1 = g0 + 8;
+        const float s0 = RowScaled && g0 < args.M ? args.scale.at(g0) : args.scale.scalar;
+        const float s1 = RowScaled && g1 < args.M ? args.scale.at(g1) : args.scale.scalar;
 #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
           const int c = wn * 64 + ni * 8 + t4 * 2;
           *reinterpret_cast<__nv_bfloat162*>(smem.out + r0 * kOutLD + c) =
-              __floats2bfloat162_rn(acc[mi][ni][0] * args.scale, acc[mi][ni][1] * args.scale);
+              __floats2bfloat162_rn(acc[mi][ni][0] * s0, acc[mi][ni][1] * s0);
           *reinterpret_cast<__nv_bfloat162*>(smem.out + r1 * kOutLD + c) =
-              __floats2bfloat162_rn(acc[mi][ni][2] * args.scale, acc[mi][ni][3] * args.scale);
+              __floats2bfloat162_rn(acc[mi][ni][2] * s1, acc[mi][ni][3] * s1);
         }
       }
     }
@@ -465,7 +479,7 @@ template <int K>
 __global__ void __launch_bounds__(256)
 kron_swiglu(const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restrict__ w1,
             const uint4* __restrict__ fc1, uint4* __restrict__ out,
-            int rows, int cols, int c1, int r2, bool swap_halves, float scale) {
+            int rows, int cols, int c1, int r2, bool swap_halves, RowScale row_scale) {
   const int vecs = cols / k_vec;
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= std::size_t(rows) * vecs) return;
@@ -474,6 +488,7 @@ kron_swiglu(const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restri
   const auto* w = w1 + std::size_t(col / r2) * c1 + (swap_halves ? half_w : 0);
   const auto* x = mid + std::size_t(row) * c1 * r2 + col % r2;
   const std::size_t at = std::size_t(row) * (2 * vecs) + vcol;
+  const float scale = row_scale.at(row);
   float sum[2][k_vec]{};
   kron_dot8<K>(x, w, c1, r2, swap_halves ? -half_w : half_w, sum);
   float gate[k_vec], up[k_vec];
@@ -492,7 +507,7 @@ template <int Vec, int K = 0>
 __global__ void __launch_bounds__(256)
 kron_mix(const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restrict__ w1,
          __nv_bfloat16* __restrict__ y, int rows, int out_rows, int row_offset,
-         int ldy, int c1, int r2, int col_shift, float scale, bool accum) {
+         int ldy, int c1, int r2, int col_shift, RowScale row_scale, bool accum) {
   const int vecs = out_rows / Vec;
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= std::size_t(rows) * vecs) return;
@@ -514,7 +529,7 @@ kron_mix(const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restrict_
     else base[0] = __bfloat162float(*dst);
   }
 #pragma unroll
-  for (int j = 0; j < Vec; ++j) base[j] = fmaf(scale, sum[0][j], base[j]);
+  for (int j = 0; j < Vec; ++j) base[j] = fmaf(row_scale.at(row), sum[0][j], base[j]);
   if constexpr (Vec == k_vec) *reinterpret_cast<uint4*>(dst) = pack8_bf16(base);
   else *dst = __float2bfloat16_rn(base[0]);
 }
@@ -533,9 +548,9 @@ bool use_kron_batched(int r1, int c1, int inner, bool swap_halves) noexcept {
 }
 
 void apply_kron_w1(const __nv_bfloat16* x, const __nv_bfloat16* w1, __nv_bfloat16* y, int rows, int r1, int c1,
-                   int inner, int row_offset, int ldy, bool swap_halves, float scale, bool accum, void* blas_ws,
+                   int inner, int row_offset, int ldy, bool swap_halves, RowScale scale, bool accum, void* blas_ws,
                    cudaStream_t stream) {
-  if (use_kron_batched(r1, c1, inner, swap_halves)) {
+  if (!scale.rows && use_kron_batched(r1, c1, inner, swap_halves)) {
     __nv_bfloat16* dst_ptr = y + row_offset;
     const std::int64_t stride_w = std::int64_t(c1) * inner;
     const std::int64_t stride_y = std::int64_t(ldy);
@@ -549,7 +564,7 @@ void apply_kron_w1(const __nv_bfloat16* x, const __nv_bfloat16* w1, __nv_bfloat1
         .w = x, .x = w1, .y = dst_ptr, .m = r1, .n = inner, .k = c1,
         .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF, .compute = CUBLAS_COMPUTE_32F,
         .ldx = c1, .stride_x = 0, .ldy = inner, .stride_y = stride_y, .batches = rows,
-        .alpha = scale, .beta = accum ? 1.f : 0.f, .min_align = min_align,
+        .alpha = scale.scalar, .beta = accum ? 1.f : 0.f, .min_align = min_align,
         .workspace = blas_ws, .workspace_bytes = detail::k_blas_ws_bytes,
         .ldw = inner, .stride_w = stride_w, .trans_w = false, .trans_x = false,
     };
@@ -570,8 +585,39 @@ void apply_kron_w1(const __nv_bfloat16* x, const __nv_bfloat16* w1, __nv_bfloat1
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void scale_add(const float* __restrict__ product, __nv_bfloat16* __restrict__ y,
+                          int rows, int width, int ldy, RowScale scale, bool accum) {
+  const auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= std::size_t(rows) * width) return;
+  const int row = int(i / width);
+  auto& dst = y[std::size_t(row) * ldy + i % width];
+  dst = __float2bfloat16_rn(fmaf(scale.at(row), product[i], accum ? float(dst) : 0.f));
+}
+
+void apply_scaled_up(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y, int m, int n, int k,
+                      int rows, int ldy, RowScale scale, bool accum, float* product, void* ws, cudaStream_t stream) {
+  const bool aligned16 = k % 8 == 0 && n % 8 == 0 &&
+                         ((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(w)) & 15u) == 0;
+  const linear::DenseGemm g{
+      .w = w, .x = x, .y = product, .m = m, .n = n, .k = k,
+      .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_32F, .compute = CUBLAS_COMPUTE_32F,
+      .ldx = k, .ldy = n, .min_align = aligned16 ? 16u : 2u,
+      .workspace = ws, .workspace_bytes = detail::k_blas_ws_bytes, .ldw = k, .trans_w = true, .trans_x = false,
+  };
+  const auto elems = std::size_t(m) * n;
+  if (!linear::try_dense_gemm(g, stream)) {
+    perf::state().note("lora_scalar_gemm", "cublasLt heuristic missed; scalar small_gemm_bf16_kernel");
+    small_gemm_bf16_kernel<true, float><<<blocks_for(elems, 256), 256, 0, stream>>>(
+        x, w, product, m, n, k, k, n, 1.f, 0.f);
+    CUDA_CHECK(cudaGetLastError());
+  }
+  scale_add<<<blocks_for(elems, 256), 256, 0, stream>>>(product, y, rows, int(elems / rows), ldy, scale, accum);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void apply_kron(const Factors& f, const __nv_bfloat16* x, int rows, int cols, __nv_bfloat16* y, int ldy, bool accum,
-                __nv_bfloat16* mid, void* blas_ws, cudaStream_t stream, __nv_bfloat16* swiglu_out = nullptr) {
+                __nv_bfloat16* mid, RowScale scale, float* product, void* blas_ws, cudaStream_t stream,
+                __nv_bfloat16* swiglu_out = nullptr) {
   const auto& k = f.kron;
   if (!k.w1 || !k.w2 || k.c1 <= 0 || k.r2 <= 0 || k.c2 <= 0 || k.r1 <= 0 ||
       std::int64_t(k.c1) * k.c2 != cols || std::int64_t(k.r1) * k.r2 != f.out_rows ||
@@ -579,9 +625,12 @@ void apply_kron(const Factors& f, const __nv_bfloat16* x, int rows, int cols, __
     throw std::runtime_error("lora branch: invalid kron factor shape");
 
   if (can_kron_w1_first(f, ldy)) {
-    apply_kron_w1(x, k.w1, mid, rows, k.r1, k.c1, k.c2, 0, k.r1 * k.c2, k.swap_halves, 1.f, false, blas_ws, stream);
-    detail::bf16_gemm(mid, k.w2, y, rows * k.r1, k.r2, k.c2, k.c2, k.r2, f.scale, accum ? 1.f : 0.f, blas_ws,
-                      detail::k_blas_ws_bytes, stream);
+    apply_kron_w1(x, k.w1, mid, rows, k.r1, k.c1, k.c2, 0, k.r1 * k.c2, k.swap_halves, {1.f}, false, blas_ws, stream);
+    if (scale.rows)
+      apply_scaled_up(mid, k.w2, y, rows * k.r1, k.r2, k.c2, rows, ldy, scale, accum, product, blas_ws, stream);
+    else
+      detail::bf16_gemm(mid, k.w2, y, rows * k.r1, k.r2, k.c2, k.c2, k.r2, f.scale, accum ? 1.f : 0.f, blas_ws,
+                        detail::k_blas_ws_bytes, stream);
     if (swiglu_out) norm::swiglu_strip(y, 0, rows, ldy / 2, swiglu_out, stream);
     return;
   }
@@ -593,31 +642,36 @@ void apply_kron(const Factors& f, const __nv_bfloat16* x, int rows, int cols, __
     auto launch = [&]<int K>() {
       kron_swiglu<K><<<blocks_for(n, 256), 256, 0, stream>>>(
           mid, k.w1, reinterpret_cast<const uint4*>(y), reinterpret_cast<uint4*>(swiglu_out),
-          rows, ldy / 2, k.c1, k.r2, k.swap_halves, f.scale);
+          rows, ldy / 2, k.c1, k.r2, k.swap_halves, scale);
     };
     if (k.c1 == 8) launch.template operator()<8>();
     else launch.template operator()<0>();
     CUDA_CHECK(cudaGetLastError());
     return;
   }
-  apply_kron_w1(mid, k.w1, y, rows, k.r1, k.c1, k.r2, f.row_offset, ldy, k.swap_halves, f.scale, accum, blas_ws, stream);
+  apply_kron_w1(mid, k.w1, y, rows, k.r1, k.c1, k.r2, f.row_offset, ldy, k.swap_halves, scale, accum, blas_ws, stream);
   if (swiglu_out) norm::swiglu_strip(y, 0, rows, ldy / 2, swiglu_out, stream);
 }
 
 void apply_factor(const Factors& f, const __nv_bfloat16* x, int m, int cols, __nv_bfloat16* y, std::int64_t ldy,
-                  float beta, __nv_bfloat16* mid_buf, void* blas_ws, cudaStream_t stream) {
+                  float beta, __nv_bfloat16* mid_buf, RowScale scale, float* product, void* blas_ws,
+                  cudaStream_t stream) {
   if (f.out_rows <= 0) throw std::runtime_error("lora branch: factor out_rows must be positive");
   if (f.row_offset < 0 || std::int64_t(f.row_offset) + f.out_rows > ldy)
     throw std::out_of_range("lora branch: factor row slice exceeds output width");
   if (f.kind == AdapterKind::kron) {
-    apply_kron(f, x, m, cols, y, int(ldy), beta != 0.f, mid_buf, blas_ws, stream);
+    apply_kron(f, x, m, cols, y, int(ldy), beta != 0.f, mid_buf, scale, product, blas_ws, stream);
     return;
   }
   if (!f.lora.a || !f.lora.b) throw std::runtime_error("lora branch: null factor pointer");
   detail::bf16_gemm(x, f.lora.a, mid_buf, m, f.lora.rank, cols, cols, f.lora.rank, 1.f, 0.f, blas_ws,
                     detail::k_blas_ws_bytes, stream);
-  detail::bf16_gemm(mid_buf, f.lora.b, y + f.row_offset, m, f.out_rows, f.lora.rank, f.lora.rank, ldy, f.scale, beta,
-                    blas_ws, detail::k_blas_ws_bytes, stream);
+  if (scale.rows)
+    apply_scaled_up(mid_buf, f.lora.b, y + f.row_offset, m, f.out_rows, f.lora.rank, m, int(ldy), scale,
+                    beta != 0.f, product, blas_ws, stream);
+  else
+    detail::bf16_gemm(mid_buf, f.lora.b, y + f.row_offset, m, f.out_rows, f.lora.rank, f.lora.rank, ldy, f.scale, beta,
+                      blas_ws, detail::k_blas_ws_bytes, stream);
 }
 
 bool is_active(const Factors& f) noexcept {
@@ -670,6 +724,7 @@ struct BranchLayout {
   std::size_t per_row_elems = 0;
   std::size_t act_bytes = 0;
   std::size_t mid_bytes = 0;
+  std::size_t product_bytes = 0;
 };
 
 BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::Input input, bool gated, int out_cols) {
@@ -716,6 +771,16 @@ BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::
     return l;
   }
   if (has_kron) l.strip_limit = k_swiglu_strip;
+  int product_cols = 0;
+  for (const Factors& f : factors) {
+    if (is_active(f) && f.row_scale && (f.kind == AdapterKind::lora || can_kron_w1_first(f, l.ldy)))
+      product_cols = std::max(product_cols, f.out_rows);
+  }
+  if (product_cols > 0) {
+    const auto row_bytes = std::size_t(product_cols) * sizeof(float);
+    l.strip_limit = std::min(l.strip_limit, int(std::max(std::size_t(1), k_max_fast_mid_bytes / row_bytes)));
+    l.product_bytes = round_up(std::size_t(std::min(rows, l.strip_limit)) * row_bytes, detail::k_align);
+  }
   const bool is_swiglu = (input == linear::Input::swiglu);
   l.need_delta = gated;
   l.per_row_elems = (is_swiglu ? std::size_t(cols) : 0) + (l.need_delta ? std::size_t(l.ldy) : 0);
@@ -742,7 +807,9 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
       if (batch[i]->row_offset < 0 || std::int64_t(batch[i]->row_offset) + batch[i]->out_rows > l.ldy)
         throw std::out_of_range("lora branch: factor row slice exceeds output width");
       for (int j = 0; j < count; ++j)
-        if (batch[j]->row_offset == batch[i]->row_offset && batch[j]->out_rows == batch[i]->out_rows) ++group_size[i];
+        if (j == i || (!batch[i]->row_scale && !batch[j]->row_scale &&
+                       batch[j]->row_offset == batch[i]->row_offset && batch[j]->out_rows == batch[i]->out_rows))
+          ++group_size[i];
     }
 
     const int strip = fast_strip_rows(rows, batch_rank);
@@ -783,12 +850,13 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
         uargs.R_tot = batch_rank;
         uargs.row_offset = batch[i]->row_offset;
         uargs.ldy = l.ldy;
-        uargs.scale = (group_size[i] > 1) ? 1.f : batch[i]->scale;
+        uargs.scale = group_size[i] > 1 ? RowScale{1.f} : RowScale::slice(*batch[i], r0);
         uargs.y = y_r;
         if (gate) uargs.gate = step_gate;
         int gc = 0;
         for (int j = i; j < count; ++j) {
-          if (batch[j]->row_offset != uargs.row_offset || batch[j]->out_rows != uargs.N) continue;
+          if (j != i && (uargs.scale.rows || batch[j]->row_scale ||
+                         batch[j]->row_offset != uargs.row_offset || batch[j]->out_rows != uargs.N)) continue;
           done[j] = true;
           uargs.b[gc] = batch[j]->lora.b;
           uargs.rank[gc] = batch[j]->lora.rank;
@@ -798,8 +866,14 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
         uargs.count = gc;
         const dim3 ugrid(div_up(uargs.N, 128), div_up(m, 128), 1);
         const dim3 ublk(256, 1, 1);
-        if (gate) CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<true>, ugrid, ublk, 0, stream, pdl_on, uargs));
-        else CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<false>, ugrid, ublk, 0, stream, pdl_on, uargs));
+        auto launch = [&]<bool RowScaled>() {
+          if (gate)
+            CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<true, RowScaled>, ugrid, ublk, 0, stream, pdl_on, uargs));
+          else
+            CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<false, RowScaled>, ugrid, ublk, 0, stream, pdl_on, uargs));
+        };
+        if (uargs.scale.rows) launch.template operator()<true>();
+        else launch.template operator()<false>();
       }
     }
   });
@@ -822,7 +896,8 @@ void run_branch(std::span<const Factors> factors, linear::Input input, const __n
 
   auto* act = reinterpret_cast<__nv_bfloat16*>(base);
   auto* mid = reinterpret_cast<__nv_bfloat16*>(base + l.act_bytes);
-  void* blas_ws = base + l.act_bytes + l.mid_bytes;
+  auto* product = reinterpret_cast<float*>(base + l.act_bytes + l.mid_bytes);
+  void* blas_ws = base + l.act_bytes + l.mid_bytes + l.product_bytes;
   const int ldy = l.ldy;
   const int strip = l.per_row_elems > 0
                         ? std::min({rows, l.strip_limit, std::max(1, int(l.act_bytes / (l.per_row_elems * sizeof(__nv_bfloat16))))})
@@ -841,13 +916,14 @@ void run_branch(std::span<const Factors> factors, linear::Input input, const __n
     bool first = true;
     for (const Factors& f : factors) {
       if (!is_active(f)) continue;
+      const RowScale scale = RowScale::slice(f, r0);
       if (&f == swiglu_tail) {
         const std::size_t at = std::size_t(r0) * ldy;
-        apply_kron(f, in, m, cols, y + at, ldy, true, mid, blas_ws, stream, swiglu_out + at / 2);
+        apply_kron(f, in, m, cols, y + at, ldy, true, mid, scale, product, blas_ws, stream, swiglu_out + at / 2);
       } else if (l.need_delta) {
-        apply_factor(f, in, m, cols, delta, ldy, (l.any_sliced || !first) ? 1.f : 0.f, mid, blas_ws, stream);
+        apply_factor(f, in, m, cols, delta, ldy, (l.any_sliced || !first) ? 1.f : 0.f, mid, scale, product, blas_ws, stream);
       } else {
-        apply_factor(f, in, m, cols, y + std::size_t(r0) * std::size_t(ldy), ldy, 1.f, mid, blas_ws, stream);
+        apply_factor(f, in, m, cols, y + std::size_t(r0) * std::size_t(ldy), ldy, 1.f, mid, scale, product, blas_ws, stream);
       }
       first = false;
     }
@@ -894,7 +970,7 @@ std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int
                                  bool gated, int out_cols) {
   const BranchLayout l = plan(factors, rows, cols, input, gated, out_cols);
   if (l.mid_cols == 0) return 0;
-  return l.fast_tc ? l.mid_bytes : (l.act_bytes + l.mid_bytes + detail::k_blas_ws_bytes);
+  return l.fast_tc ? l.mid_bytes : (l.act_bytes + l.mid_bytes + l.product_bytes + detail::k_blas_ws_bytes);
 }
 
 std::size_t down_scratch_bytes(std::span<const Factors> factors, int rows) {
@@ -924,6 +1000,7 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
     if (f.kind != AdapterKind::lora || f.dora_scale != nullptr)
       throw std::invalid_argument("lora branch_down: only LoRA without DoRA is supported");
     if (f.lora.rank <= 0) continue;
+    if (f.row_scale) throw std::invalid_argument("lora branch_down: row scales require the branch up epilogue");
     if (f.row_offset != 0)
       throw std::invalid_argument("lora branch_down: sliced factor (row_offset != 0) is not supported");
     if (count >= max_out) throw std::runtime_error("lora branch_down: factor count exceeds limit");

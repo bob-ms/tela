@@ -275,18 +275,31 @@ error.
   measured against the P2 bar in stage 2. `Dit::prepare` takes `LoraSets {shared, first_only}` and budgets both
   sets once. The sampler selects `LoraPass::first` before the seam and `LoraPass::rest` after it; the timestep index
   is global across the two passes. ReDiverse belongs only in `first_only`.
-- **D8. Region LoRAs are masked branches.** `lora/branch` gains a per-row scale vector applied in the up
-  epilogue, for both LoRA and LoKr (`apply_kron` and the up epilogue take one scalar today,
-  `lora/branch.cu:251-265, 573-621`): on target rows the region's exclusive mask times its strength, zero on text
-  and refs; on txtfusion and other short sequences the mask's mean on every row. Placement and rounding match the
-  pre-nonlinearity points of the ordinary and fused branch paths (`branch.cu:809-855`). Two regions are two
-  branches on one base. H3's `test_model_cuda_graph` stays bit-exact.
-- **D9. Regional attention: two descriptors and a bias.** `kernels/flash` gains an optional per-token descriptor
-  (kind: text, ref, target; blocking owner; attraction membership bits) evaluated per tile, and the 2.494
-  pair bias. The unmasked dispatch stays unchanged (L0 timing gate). A dense reference materialises the mask for
-  tests, which cover owner-0 queries, overlaps and ties, masking before softmax, and same-shape box changes under
-  CUDA graph replay. The face pass's `ref_boost` uses flash's existing per-key bias over a query range
-  (`flash.h:47`, `flash.cu:505-520`).
+- **D8. Region LoRAs are masked branches.** `lora::Factors::row_scale` is an optional device float vector,
+  indexed by activation row, that multiplies the existing factor scale in the LoRA or LoKr up epilogue. Bind
+  zero on text and refs and the exclusive mask on target rows; on txtfusion and other short sequences repeat
+  the mask mean on every row. If the vector already includes region strength, leave only adapter alpha in
+  `Factors::scale`. Two regions are two factors on one base. The scale is applied before the path's BF16 store
+  and before residual gating or SwiGLU. Size scratch with the same row-scale presence used at launch: the
+  non-tensor-core LoRA and W1-first LoKr paths reserve a strip of FP32 products. Measure and execute with the
+  same factors and dimensions. Unmasked factors keep their scalar paths.
+  The L0 FP64 cases cover exclusive accumulation, gated residual, short-sequence mean, wide fallback and the
+  W1-first, batched and fused SwiGLU LoKr paths. H3 CFG 1 and 2 remain bit-exact in INT8, BF16 and W4A8 on sm_120.
+- **D9. Regional attention: two descriptors and a bias.** `flash::Args::routing` holds device query and key
+  `TokenRoute` arrays (one entry per row; self-attention can share the array). Each entry has a kind, a
+  blocking owner, and a bitset of attraction memberships. Owner 0 is globally visible as a **key**, but
+  owner-0 text/target queries still differ from nonzero owners on blocked pairs. Reference queries are
+  unblocked. Attraction applies once per visible box/span pair, not once per overlapping box, before
+  softmax; a fully blocked row returns zero. The 128-wide BF16 kernel adds the unscaled dot product of
+  CliffNodes' appended channels: `bf16(sqrt(2.5 / (1/sqrt(128)))) = 5.3125` on either side, so the added logit
+  after scaling is `5.3125²/sqrt(128) = 2.494554`. This needs neither wider Q/K buffers nor a dense mask.
+  Routing uses a separate tile specialization for full BF16 attention and composes with ranged per-key bias
+  (`ref_boost`). The dense L0 oracle covers owner 0, overlapping memberships with first-owner ties, masking
+  before softmax, fully blocked rows and tiles, and same-address descriptor updates on CUDA graph replay.
+  On sm_89 and sm_120 the dense oracle reached `rel_l2=0.001516` (max absolute error `9.562e-5`). Unmasked Krea Flash
+  at 19,509 rows, 48 Q / 12 KV heads, D=128 BF16 with sigmoid gate took 39.206 ms before and 39.188 ms after
+  on the RTX 5090 (median of three interleaved 30-launch CUDA event means per binary after five warmups).
+  Both regional kernel suites passed synccheck and racecheck on sm_89 and sm_120 with no new hot spills.
 - **D10. Face masks native, last.** `models/facemask/`: YOLOv8m detect and seg (letterbox, NMS, retina-mask
   restore) and Segformer (its processor config), converted from the pinned `.pt` and Transformers checkpoints by
   `tools/convert_facemask.py`, plus `face_masks.py`'s post-processing for both modes and its error text.
