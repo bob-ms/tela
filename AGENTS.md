@@ -41,6 +41,16 @@ Rob's live renders come first. gen, ComfyUI and the tela tenants serve live rend
 - **Long work runs in resumable chunks.** Split a long capture or bench into pieces, one per case, mode or character. Call the script once per chunk, so the card is released between holds and waiting work goes first.
 - Never interrupt another session's GPU job or Rob's own runs, such as `qwen4u-4070-tune`.
 
+## Renders Rob judges go into gen's library
+
+Rob judges image and video quality himself, and he sees only what is in gen's library. Every image or video rendered for evaluation (native/ComfyUI pairs, parity panels, A/Bs, diagnostics) goes there, never only into `/data/fast/tela/**` or a scratch directory:
+
+- **Through gen's pair route** when the render is a gen step: `api/scripts/compare-picture.ts` in bob-ms/gen renders both backends and prints a `/compare` wipe link.
+- **Otherwise into ComfyUI's output under `lab/<topic>/`** on vert (`/data/fast/comfyui/output/lab/<topic>/`, for example `lab/krea-parity/` or `lab/face-likeness/`), which gen's output watcher imports. Write only under `lab/`; never touch anything else in ComfyUI's output.
+- Report the gen links (gallery or `/compare`), not file paths.
+
+Raw tensors, goldens and oracle captures stay where they are.
+
 ## Pre-Merge Verification Gates
 
 ```bash
