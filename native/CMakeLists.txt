@@ -301,6 +301,7 @@ add_library(h3_wan_vae STATIC
   src/models/wan_vae/wan_vae_weights.cpp
   src/models/wan_vae/wan_vae_encode.cpp
   src/models/wan_vae/lightvae_decode.cpp
+  src/models/wan_vae/image.cpp
   src/models/wan_vae/kernels/conv.cu
   src/models/wan_vae/kernels/ops.cu
 )
@@ -548,6 +549,7 @@ if(H3_TESTS)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
   set_tests_properties(os_cgroup_mem_info PROPERTIES SKIP_RETURN_CODE 77)
   h3_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp h3_core)
+  h3_add_test(cpu wan_vae_layout tests/cpu/wan_vae_layout.cpp h3_wan_vae)
   h3_add_test(cpu engine_banner tests/cpu/engine_banner.cpp h3_engine_util)
   h3_add_test(cpu engine_cache tests/cpu/engine_cache.cpp h3_engine)
   h3_add_test(cpu engine_codecopsd tests/cpu/engine_codecopsd.cpp h3_engine)
@@ -689,4 +691,5 @@ if(H3_TESTS)
   h3_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu h3_video_vae)
   h3_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp h3_wan_vae)
   h3_add_test(l1 wan22_bit_exact tests/l1/wan22_bit_exact.cpp h3_wan_vae)
+  h3_add_test(l1 krea_vae tests/l1/krea_vae.cpp h3_wan_vae)
 endif()

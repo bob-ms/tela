@@ -16,6 +16,20 @@ struct FeatherSpec {
   int ov_right = 0;
 };
 
+struct ChwTile {
+  int full_h;
+  int full_w;
+  int tile_h;
+  int tile_w;
+  int channels;
+  FeatherSpec feather;
+};
+
+void gather_chw(const float* chw, __nv_bfloat16* hwc, const ChwTile& tile, bool rgb, cudaStream_t stream);
+void scatter_chw(const __nv_bfloat16* hwc, int row_width, int channels, float* chw, float* weights, const ChwTile& tile,
+                 cudaStream_t stream);
+void finish_rgb(float* rgb, std::size_t elems, cudaStream_t stream);
+
 void patchify2(const float* rgb_tchw, __nv_bfloat16* out_thwc, int frames, int full_h, int full_w, int y0, int x0,
                int tile_h, int tile_w, cudaStream_t stream);
 

@@ -1,4 +1,4 @@
-#include "models/wan_vae/wan_vae.h"
+#include "models/wan_vae/image.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -19,6 +19,39 @@ namespace {
 
 constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr int k_attn_q_tile = 512;
+
+constexpr std::array<float, 16> k_wan21_mean = {
+    -0.7571f, -0.7089f, -0.9113f, 0.1075f, -0.1745f, 0.9653f, -0.1517f, 1.5508f,
+    0.4134f, -0.0715f, 0.5517f, -0.3632f, -0.1922f, -0.9497f, 0.2503f, -0.2921f,
+};
+constexpr std::array<float, 16> k_wan21_std = {
+    2.8184f, 1.4541f, 2.3275f, 2.6558f, 1.2196f, 1.7708f, 2.6052f, 2.0743f,
+    3.2687f, 2.1526f, 2.8652f, 1.5579f, 1.6382f, 1.1253f, 2.8251f, 1.9160f,
+};
+constexpr int k_rgb_channels = 3;
+
+Config read_image_config(const Safetensors& st, Config cfg) {
+  cfg.layout = Layout::wan21;
+  if (cfg.has_encoder) {
+    const auto& in = st.at("encoder.conv1.weight").shape;
+    const auto& posterior = st.at("conv1.weight").shape;
+    H3_CHECK(in.size() == 5 && in[0] > 0 && posterior.size() == 5 && posterior[0] > 0 && posterior[0] % 2 == 0,
+             "Wan 2.1: invalid encoder tensor shapes");
+    cfg.enc_dim = int(in[0]);
+    cfg.z_dim = int(posterior[0] / 2);
+  }
+  if (cfg.has_decoder) {
+    const auto& head = st.at("decoder.head.0.gamma").shape;
+    const auto& latent = st.at("conv2.weight").shape;
+    H3_CHECK(head.size() == 4 && head[0] > 0 && latent.size() == 5 && latent[0] > 0,
+             "Wan 2.1: invalid decoder tensor shapes");
+    H3_CHECK(!cfg.has_encoder || latent[0] == cfg.z_dim, "Wan 2.1: encoder/decoder z_dim mismatch");
+    cfg.dec_dim = int(head[0]);
+    cfg.z_dim = int(latent[0]);
+  }
+  (void)cfg.latent_stats();
+  return cfg;
+}
 
 std::string resolve_dec_key(std::string_view suffix, bool is_student, bool use_ema) {
   if (!is_student) return std::string(suffix);
@@ -195,18 +228,12 @@ struct WeightPacker {
     conv(p + ".proj", c, c, 1, 1, 1, false, out.proj);
   }
 
-  void latent_stats(int z_dim, const float*& mean_out, const float*& std_out) {
-    const float* dev_m = bump.alloc<float>(std::size_t(z_dim));
-    const float* dev_s = bump.alloc<float>(std::size_t(z_dim));
-    mean_out = dev_m;
-    std_out = dev_s;
+  void latent_stats(LatentStats stats, const float*& mean_out, const float*& std_out) {
+    mean_out = bump.alloc<float>(stats.mean.size());
+    std_out = bump.alloc<float>(stats.std_dev.size());
     if (!host_base) return;
-    float* hm = host_ptr(dev_m);
-    float* hs = host_ptr(dev_s);
-    for (int i = 0; i < z_dim; ++i) {
-      hm[i] = (z_dim == k_default_z_dim) ? k_latent_mean[std::size_t(i)] : 0.0f;
-      hs[i] = (z_dim == k_default_z_dim) ? k_latent_std[std::size_t(i)] : 1.0f;
-    }
+    std::ranges::copy(stats.mean, host_ptr(mean_out));
+    std::ranges::copy(stats.std_dev, host_ptr(std_out));
   }
 };
 
@@ -240,7 +267,7 @@ void walk_encoder(WeightPacker& p, const Config& cfg, detail::EncoderWeights& w)
   p.norm("encoder.head.0.gamma", mid_c, true, w.head_norm);
   p.conv("encoder.head.2", cfg.z_dim * 2, mid_c, 3, 3, 3, true, w.conv_head);
   p.conv("conv1", cfg.z_dim * 2, cfg.z_dim * 2, 1, 1, 1, true, w.conv1);
-  p.latent_stats(cfg.z_dim, w.mean, w.std_dev);
+  p.latent_stats(cfg.latent_stats(), w.mean, w.std_dev);
 }
 
 void walk_decoder(WeightPacker& p, const Config& cfg, detail::DecoderWeights& w) {
@@ -274,7 +301,61 @@ void walk_decoder(WeightPacker& p, const Config& cfg, detail::DecoderWeights& w)
   const int head_c = cfg.dec_dim * cfg.dim_mult[0];
   p.norm("decoder.head.0.gamma", head_c, true, w.head_norm);
   p.conv("decoder.head.2", k_patch_channels, head_c, 3, 3, 3, true, w.conv_head);
-  p.latent_stats(cfg.z_dim, w.mean, w.std_dev);
+  p.latent_stats(cfg.latent_stats(), w.mean, w.std_dev);
+}
+
+void walk_image_encoder(WeightPacker& p, const Config& cfg, detail::EncoderWeights& w) {
+  p.conv("encoder.conv1", cfg.enc_dim, k_rgb_channels, 3, 3, 3, true, w.conv_in);
+  int in_c = cfg.enc_dim;
+  int index = 0;
+  for (std::size_t s = 0; s < w.stages.size(); ++s) {
+    auto& stage = w.stages[s];
+    const int out_c = cfg.enc_dim * cfg.dim_mult[s];
+    stage.blocks.resize(std::size_t(cfg.enc_res_blocks));
+    for (auto& block : stage.blocks) {
+      p.res_block("encoder.downsamples." + std::to_string(index++), in_c, out_c, block);
+      in_c = out_c;
+    }
+    stage.has_resample = s + 1 < w.stages.size();
+    if (stage.has_resample) {
+      p.conv("encoder.downsamples." + std::to_string(index++) + ".resample.1",
+             out_c, out_c, 1, 3, 3, false, stage.resample.spatial);
+    }
+  }
+  p.res_block("encoder.middle.0", in_c, in_c, w.mid0);
+  p.attn_block("encoder.middle.1", in_c, w.mid_attn);
+  p.res_block("encoder.middle.2", in_c, in_c, w.mid2);
+  p.norm("encoder.head.0.gamma", in_c, true, w.head_norm);
+  const int posterior_c = cfg.z_dim * 2;
+  p.conv("encoder.head.2", posterior_c, in_c, 3, 3, 3, true, w.conv_head);
+  p.conv("conv1", posterior_c, posterior_c, 1, 1, 1, true, w.conv1);
+}
+
+void walk_image_decoder(WeightPacker& p, const Config& cfg, detail::DecoderWeights& w) {
+  int in_c = cfg.dec_dim * cfg.dim_mult.back();
+  p.conv("conv2", cfg.z_dim, cfg.z_dim, 1, 1, 1, true, w.conv2);
+  p.conv("decoder.conv1", in_c, cfg.z_dim, 3, 3, 3, true, w.conv_in);
+  p.res_block("decoder.middle.0", in_c, in_c, w.mid0);
+  p.attn_block("decoder.middle.1", in_c, w.mid_attn);
+  p.res_block("decoder.middle.2", in_c, in_c, w.mid2);
+  int index = 0;
+  for (std::size_t s = 0; s < w.stages.size(); ++s) {
+    auto& stage = w.stages[s];
+    const int out_c = cfg.dec_dim * cfg.dim_mult[w.stages.size() - 1 - s];
+    stage.blocks.resize(std::size_t(cfg.dec_res_blocks));
+    for (auto& block : stage.blocks) {
+      p.res_block("decoder.upsamples." + std::to_string(index++), in_c, out_c, block);
+      in_c = out_c;
+    }
+    stage.has_resample = s + 1 < w.stages.size();
+    if (stage.has_resample) {
+      in_c = out_c / 2;
+      p.conv("decoder.upsamples." + std::to_string(index++) + ".resample.1",
+             in_c, out_c, 1, 3, 3, false, stage.resample.spatial);
+    }
+  }
+  p.norm("decoder.head.0.gamma", in_c, true, w.head_norm);
+  p.conv("decoder.head.2", k_rgb_channels, in_c, 3, 3, 3, true, w.conv_head);
 }
 
 void clear_slot_metadata(std::span<CacheSlot> slots) noexcept {
@@ -319,6 +400,13 @@ void pack_and_upload_weights(const Safetensors& st, Arena& arena, bool is_studen
 
 }
 
+LatentStats Config::latent_stats() const {
+  const LatentStats stats = layout == Layout::wan21 ? LatentStats{k_wan21_mean, k_wan21_std}
+                                                   : LatentStats{k_latent_mean, k_latent_std};
+  H3_CHECK(std::size_t(z_dim) == stats.mean.size(), "wan_vae: unsupported z_dim for checkpoint layout");
+  return stats;
+}
+
 Config Config::load(const Safetensors& st) {
   Config cfg{};
   cfg.has_encoder = st.has("encoder.conv1.weight");
@@ -336,6 +424,10 @@ Config Config::load(const Safetensors& st) {
     cfg.use_ema = false;
   }
   H3_CHECK(cfg.has_encoder || cfg.has_decoder, "wan_vae::Config::load: checkpoint has neither encoder nor decoder");
+  if (st.has("encoder.downsamples.0.residual.0.gamma") ||
+      (!cfg.is_student && st.has("decoder.upsamples.0.residual.0.gamma"))) {
+    return read_image_config(st, cfg);
+  }
 
   if (cfg.has_encoder) {
     const TensorView& c1 = st.at("encoder.conv1.weight");
@@ -393,6 +485,7 @@ Config Config::load(const Safetensors& st) {
           dk("decoder.upsamples." + std::to_string(s) + ".upsamples." + std::to_string(r) + ".time_conv.weight"));
     }
   }
+  (void)cfg.latent_stats();
   return cfg;
 }
 
@@ -484,21 +577,32 @@ std::span<CacheSlot> StreamState::tile_slots(int tile_idx) {
 
 namespace detail {
 
+void load_image_weights(const Safetensors& st, const Config& cfg, Arena& arena, EncoderWeights& enc,
+                        DecoderWeights& dec, cudaStream_t stream) {
+  H3_CHECK(cfg.layout == Layout::wan21 && cfg.has_encoder && cfg.has_decoder, "ImageVae: expected a Wan 2.1 checkpoint");
+  pack_and_upload_weights(st, arena, false, false, stream, [&](WeightPacker& p) {
+    walk_image_encoder(p, cfg, enc);
+    walk_image_decoder(p, cfg, dec);
+  });
+}
+
 void load_encoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, EncoderWeights& out,
                           cudaStream_t stream) {
+  H3_CHECK(cfg.layout == Layout::wan22, "Wan 2.1 checkpoints use ImageVae");
   H3_CHECK(cfg.has_encoder, "wan_vae: checkpoint does not contain encoder weights");
   pack_and_upload_weights(st, arena, false, false, stream, [&](WeightPacker& p) { walk_encoder(p, cfg, out); });
 }
 
 void load_decoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, DecoderWeights& out,
                           cudaStream_t stream) {
+  H3_CHECK(cfg.layout == Layout::wan22, "Wan 2.1 checkpoints use ImageVae");
   H3_CHECK(cfg.has_decoder, "wan_vae: checkpoint does not contain decoder weights");
   pack_and_upload_weights(st, arena, cfg.is_student, cfg.use_ema, stream,
                           [&](WeightPacker& p) { walk_decoder(p, cfg, out); });
 }
 
-TileGrid build_tile_grid(int height, int width, int tile_px, int overlap_px) {
-  H3_CHECK(tile_px >= k_spatial_ratio, "build_tile_grid: tile_px must be >= 16");
+TileGrid build_tile_grid(int height, int width, int tile_px, int overlap_px, int spatial_ratio) {
+  H3_CHECK(tile_px >= spatial_ratio, "build_tile_grid: tile size smaller than spatial ratio");
   if (height <= tile_px && width <= tile_px) {
     return {
         .ty = {.start = {0}, .length = {height}, .overlap = {}},
@@ -510,10 +614,10 @@ TileGrid build_tile_grid(int height, int width, int tile_px, int overlap_px) {
         .tiled = false,
     };
   }
-  const int eff_ov = std::max(0, std::min(overlap_px, tile_px - k_spatial_ratio));
+  const int eff_ov = std::max(0, std::min(overlap_px, tile_px - spatial_ratio));
   TileGrid g{};
-  g.ty = vae::split_tiles(height, eff_ov, tile_px, k_spatial_ratio);
-  g.tx = vae::split_tiles(width, eff_ov, tile_px, k_spatial_ratio);
+  g.ty = vae::split_tiles(height, eff_ov, tile_px, spatial_ratio);
+  g.tx = vae::split_tiles(width, eff_ov, tile_px, spatial_ratio);
   g.ny = int(g.ty.start.size());
   g.nx = int(g.tx.start.size());
   g.tile_h = g.ty.length[0];

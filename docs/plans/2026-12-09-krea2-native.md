@@ -205,7 +205,7 @@ error.
   Run `H3_DATA=/data/rocket/models ctest --test-dir
   <build> -V -R '^krea_te_taps$'` under the GPU lease to measure the 2816x1584 K1 taps for both Huihui outputs.
 - **D3. VAE: a Wan 2.1 graph.** Not a generalisation of the Wan 2.2 code: a 2.1 weight walker and forward
-  (flat upsample blocks that halve channels, `comfy/ldm/wan/vae.py:339`), encode and decode, tiled for 2048x1152
+  (flat upsample blocks that halve channels, `comfy/ldm/wan/vae.py:339`), encode and decode, tiled for 2816x1584
   and 2 MP crops, beside the 2.2 code in `models/wan_vae/`, sharing conv kernels. Stats are a table selected by
   the detected layout and an unknown `z_dim` throws (today it silently becomes 0/1, `wan_vae_weights.cpp:207-208`).
   Normalisation happens in exactly one place, the krea pipeline's VAE boundary, and every golden is labelled raw
@@ -317,6 +317,18 @@ error.
 - **Goldens.** Run on `bobms-comfyui-4070` under the lease, every run forced to recompute; stored on vert under
   `$TELA_MODELS/goldens/krea/<stage>/<case>/` with a manifest: inputs and dependency hashes, ComfyUI and node-pack
   commits, and the attention backend, quantisation, offload and VAE tiling modes actually used.
+  The scene's `dump/rest/sampler.safetensors:output` is in **normalised** sampler space: ComfyUI calls
+  `process_latent_out` after the sampler wrapper returns. For the raw VAE golden, apply `Wan21.process_out`
+  once in FP32 (`raw_decode_input`), then decode; the 16-channel result of VAE encode is the **raw** posterior
+  mean. The exact scene graph does not encode. Its separate encode oracle uses the 1632x1264 base case's
+  `exact-1/render.png` divided by 255. The [VAE oracle script](../../native/tests/l1/krea_vae_oracle.py) captures
+  these tensors in `stage0/vae/` on the leased 5090, independently of the four scene-generation runs. The same
+  script with `--dtype float32` writes the reference (TF32 disabled) in `stage0/vae/fp32/`; the L1 test compares both
+  native paths to FP32 and requires neither to exceed ComfyUI BF16's error against the same reference.
+  `ImageVae` takes and returns planar RGB in `[0,1]` and raw CHW latents. A tile size of zero measures or runs
+  untiled. Tiled decode keeps the full bottleneck attention and discards overlapping convolution halos, so it
+  does not change the context seen by attention or blend a tile's padded edge into the picture. The 112-pixel
+  halo covers the 104-pixel receptive radius of the three upsamplers, their residual blocks and the RGB head.
 - **Bars from perturbing the oracle**, never from two identical runs: comfy_kitchen eager vs cuda backend, a
   different stochastic-rounding seed, fp8 compute off for the TE, and an fp32 reference of each component. tela
   must sit within the oracle's own spread at each component and end to end. Component bars (TE taps, one DiT

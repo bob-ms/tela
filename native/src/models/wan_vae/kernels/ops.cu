@@ -30,6 +30,51 @@ __device__ __forceinline__ float ramp_weight(int pos, int len, int ov_lo, int ov
   return w;
 }
 
+__device__ __forceinline__ std::size_t chw_offset(const ChwTile& t, int y, int x, int ch) {
+  return (std::size_t(ch) * t.full_h + t.feather.y0 + y) * t.full_w + t.feather.x0 + x;
+}
+
+__global__ void gather_chw_kernel(const float* __restrict__ chw, __nv_bfloat16* __restrict__ hwc,
+                                  ChwTile tile, bool rgb, std::size_t total) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int pixel = int(i / tile.channels);
+  const int ch = int(i % tile.channels);
+  const float value = chw[chw_offset(tile, pixel / tile.tile_w, pixel % tile.tile_w, ch)];
+  hwc[i] = from_f32<__nv_bfloat16>(rgb ? 2.0f * value - 1.0f : value);
+}
+
+__global__ void scatter_chw_kernel(const __nv_bfloat16* __restrict__ hwc, int row_width, int channels, float* __restrict__ chw,
+                                   float* __restrict__ weights, ChwTile tile, std::size_t total) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int x = int(i % tile.tile_w);
+  const int y = int(i / tile.tile_w % tile.tile_h);
+  const int ch = int(i / (tile.tile_w * tile.tile_h));
+  const auto dst = chw_offset(tile, y, x, ch);
+  const float value = to_f32(hwc[(std::size_t(y) * row_width + x) * channels + ch]);
+  if (weights == nullptr) {
+    chw[dst] = value;
+  } else {
+    const float weight = ramp_weight(y, tile.tile_h, tile.feather.ov_top, tile.feather.ov_bottom) *
+                         ramp_weight(x, tile.tile_w, tile.feather.ov_left, tile.feather.ov_right);
+    chw[dst] += weight * value;
+    if (ch == 0) weights[dst] += weight;
+  }
+}
+
+__global__ void finish_rgb_kernel(float* rgb, std::size_t elems) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < elems) rgb[i] = fminf(fmaxf((rgb[i] + 1.0f) * 0.5f, 0.0f), 1.0f);
+}
+
+std::size_t tile_elems(const ChwTile& t) {
+  H3_CHECK(t.channels > 0 && t.tile_h > 0 && t.tile_w > 0 && t.feather.y0 >= 0 && t.feather.x0 >= 0 &&
+               t.tile_h <= t.full_h - t.feather.y0 && t.tile_w <= t.full_w - t.feather.x0,
+           "invalid CHW tile");
+  return std::size_t(t.tile_h) * t.tile_w * t.channels;
+}
+
 template <bool Accum>
 __device__ __forceinline__ void store_bf16x8_accum(uint4* dst, std::size_t idx, float (&v)[8]) {
   if constexpr (Accum) {
@@ -569,6 +614,28 @@ __global__ void denormalize_latent_kernel(const float* __restrict__ latent_cthw,
   dst_hwc[idx] = from_f32<__nv_bfloat16>(latent_cthw[src_idx] * std_dev[c] + mean[c]);
 }
 
+}
+
+void gather_chw(const float* chw, __nv_bfloat16* hwc, const ChwTile& tile, bool rgb, cudaStream_t stream) {
+  H3_CHECK(chw != nullptr && hwc != nullptr, "gather_chw: null I/O");
+  const auto elems = tile_elems(tile);
+  gather_chw_kernel<<<blocks_for(elems, k_block_threads), k_block_threads, 0, stream>>>(chw, hwc, tile, rgb, elems);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void scatter_chw(const __nv_bfloat16* hwc, int row_width, int channels, float* chw, float* weights, const ChwTile& tile,
+                 cudaStream_t stream) {
+  H3_CHECK(hwc != nullptr && chw != nullptr && row_width >= tile.tile_w && channels >= tile.channels, "scatter_chw: invalid I/O");
+  const auto elems = tile_elems(tile);
+  scatter_chw_kernel<<<blocks_for(elems, k_block_threads), k_block_threads, 0, stream>>>(
+      hwc, row_width, channels, chw, weights, tile, elems);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void finish_rgb(float* rgb, std::size_t elems, cudaStream_t stream) {
+  H3_CHECK(rgb != nullptr && elems > 0, "finish_rgb: invalid I/O");
+  finish_rgb_kernel<<<blocks_for(elems, k_block_threads), k_block_threads, 0, stream>>>(rgb, elems);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void patchify2(const float* rgb_tchw, __nv_bfloat16* out_thwc, int frames, int full_h, int full_w, int y0, int x0,

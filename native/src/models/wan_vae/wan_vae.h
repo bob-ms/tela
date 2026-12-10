@@ -44,7 +44,15 @@ inline constexpr std::array<float, 48> k_latent_std = {
      0.3971f,  1.0600f,  0.3943f,  0.5537f,  0.5444f,  0.4089f,  0.7468f,  0.7744f,
 };
 
+enum class Layout : std::uint8_t { wan22, wan21 };
+
+struct LatentStats {
+  std::span<const float> mean;
+  std::span<const float> std_dev;
+};
+
 struct Config {
+  Layout layout = Layout::wan22;
   int z_dim = k_default_z_dim;
   int enc_dim = 160;
   int dec_dim = 64;
@@ -59,6 +67,7 @@ struct Config {
   bool has_decoder = false;
 
   static Config load(const Safetensors& st);
+  LatentStats latent_stats() const;
 };
 
 static_assert(std::is_trivially_copyable_v<Config>);
@@ -207,7 +216,7 @@ void load_encoder_weights(const Safetensors& st, const Config& cfg, Arena& arena
 void load_decoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, DecoderWeights& out,
                           cudaStream_t stream);
 
-TileGrid build_tile_grid(int height, int width, int tile_px, int overlap_px);
+TileGrid build_tile_grid(int height, int width, int tile_px, int overlap_px, int spatial_ratio = k_spatial_ratio);
 ops::FeatherSpec feather_for_tile(const TileGrid& grid, int iy, int ix, int scale_div);
 
 std::vector<CacheSlot> carve_temp_slots(nn::Ctx& c, const Config& cfg, bool is_decoder, int tile_h, int tile_w);
