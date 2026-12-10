@@ -671,6 +671,61 @@ character box, `up_w/up_h`, soft mask, reference, LoRA, denoise, slot. gen-comfy
 pass after stage 4 and never passes masks to tela. Gate: per-crop and mask-boundary parity on the stage-2 keyframes, both mask
 modes, zero-denoise slots, whole-frame PSNR.
 
+#### Host and image components
+
+The crop, fit, position layout, colour transfer, paste, and slot plan are host-only. They run once per active
+character on the original 2016×1152 RGB8 keyframe and on crop images (up to 2 MP at the upscale cap), not per
+DiT step. The APIs add no CUDA launches, scratch, or transfers. Stage 1's VAE and D5's partial sampler remain
+separate, as do D11's `regional::cover` and the two grounding resizers.
+
+- `face::geometry` takes a raw `(x0, y0, x1, y1)` detection. It clamps before snapping crop extents, retains the
+  unsnapped origin, and can shrink an oversized crop to meet the cap. The rectangular `regional::crop` overload
+  uses the same RGB row copy as the Stage 2 side crop.
+- `media::resize_lanczos` reuses the VAE fit primitive's 22-bit Pillow weights and pass order. Upscale and
+  resize-back take packed RGB8. `edit::fit` takes unit-range float RGB and returns the source crop and fitted
+  pixels for VAE encode. Within the 8% band it crops to fill the target; outside it snaps the fit-inside size to
+  /16 and crops the source to that snapped grid before resizing. Torch's AVX2 cubic filter fuses the polynomial,
+  separately rounds products in complete groups of four taps after the first, then uses FMA for the remaining
+  taps. Clipping is after both axes. `edit::layout` gives exclusive row ranges and row-major
+  `(frame, y, x)` IDs for `[text | source | reference | target]`. The reference keeps its fractional vertical
+  offset when placed beside the target. The ranges are available for the later target-to-reference bias.
+- `face::reinhard` uses KJNodes' full-strength match, including the zero-channel substitution, the published LMS
+  matrices, population standard deviations and the final clamp. The native math is FP32; color-matcher 0.6.0's
+  NumPy internals are FP64 before KJNodes returns float32. `face::paste` accepts that float crop and a crop-local
+  soft mask. It replaces the destination rectangle in place: preserve float between slots and truncate to RGB8
+  only for the final image. `face::plan` walks gen's left-to-right input slots; a zero denoise does not change
+  the next seed (`7 + slot`) or reference binding, and an empty plan schedules no render.
+
+[`dump_krea_face.py`](../../native/tests/cpu/dump_krea_face.py) extracts and runs the deployed node definitions
+and packages the pixel oracles. ComfyUI's resize and composite sources match the pinned `4ff9e843` checkout.
+Regenerate the small checked-in CPU fixture from the repository root on vert:
+
+```bash
+tela-build-slot docker exec -i -e CUDA_VISIBLE_DEVICES= -e PYTHONPATH=/comfyui \
+  -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 bobms-comfyui /opt/venv/bin/python - \
+  < native/tests/cpu/dump_krea_face.py > native/tests/cpu/krea_face.safetensors
+```
+
+For a Stage 2 keyframe oracle, use the same `docker exec` options with
+`/opt/venv/bin/python -c "$(<native/tests/cpu/dump_krea_face.py)" --golden - < path/to/exact/render.png`.
+Pass the resulting safetensors paths to `test_krea_face` for replay. The Stage 2 cases use crop windows and
+synthetic edits/masks on the real pixels; they do not measure the face detector or the sampler. Compare the
+paste against the same float matched crop to isolate compositor rounding from colour-transfer rounding.
+
+Vert parity used Pillow 13.0.0, torch 2.14.1+cu130 on CPU and color-matcher 0.6.0. Six synthetic crops and eight
+windows on LF1/LF2b Stage 2 keyframes at seeds 7 and 23 passed:
+
+| Component | Result |
+|---|---|
+| Detection geometry and RGB crop | Exact crop coordinates, upscale sizes and RGB8 slice |
+| Lanczos | Bit-exact RGB8 in both directions, including vertical-first reduction |
+| Fit and layout | Exact crop and /16 size, FP32 fitted pixels, row ranges and fractional positions |
+| Reinhard | Max absolute error `1.54972076e-6` synthetic, `1.37090683e-6` on Stage 2 windows |
+| Soft composite | Exact RGB8 at each paste; overlapping masks replay in slot order |
+| Slot plan | Original slot, reference and `7 + slot` seed preserved; all-zero plans are empty |
+
+These are primitive checks, not end-to-end Stage 3 parity; the pipeline and its whole-frame PSNR gate are not wired here.
+
 ### Stage 4. Face masks (D10)
 
 Gate: box IoU, mask IoU and soft-mask L1 against `BobmsFaceMasks` on the stage-3 inputs and 20 library keyframes

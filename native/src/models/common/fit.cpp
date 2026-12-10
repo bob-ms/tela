@@ -1,8 +1,11 @@
 #include "models/common/fit.h"
 
+#include "models/common/image_resize.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -45,13 +48,16 @@ struct Taps {
 Taps make_taps(int in, int out) {
   const double scale = static_cast<double>(in) / out, filterscale = std::max(scale, 1.0), support = 3.0 * filterscale;
   Taps t;
-  t.size = static_cast<int>(std::ceil(support)) * 2 + 1;
+  const double taps = std::ceil(support) * 2 + 1;
+  if (taps * out * sizeof(double) > std::numeric_limits<int>::max())
+    throw std::runtime_error("Lanczos coefficient table too large");
+  t.size = int(taps);
   t.first.resize(out), t.count.resize(out), t.weight.assign(std::size_t(out) * t.size, 0);
   std::vector<double> k(t.size);
   for (int i = 0; i < out; ++i) {
     const double center = (i + 0.5) * scale, ss = 1.0 / filterscale;
-    const int lo = std::max(static_cast<int>(center - support + 0.5), 0);
-    const int n = std::min(static_cast<int>(center + support + 0.5), in) - lo;
+    const int lo = int(std::max(center - support + 0.5, 0.0));
+    const int n = int(std::min(center + support + 0.5, double(in))) - lo;
     double total = 0.0;
     for (int x = 0; x < n; ++x) total += k[x] = lanczos((x + lo - center + 0.5) * ss);
     for (int x = 0; x < n; ++x) {
@@ -102,7 +108,7 @@ struct LanczosPlan {
 LanczosPlan make_lanczos_plan(int width, int height, int w, int h) {
   LanczosPlan p;
   p.width = width, p.height = height, p.w = w, p.h = h;
-  p.rows_first = !(height - h > 0 && height - h > (width - w) * 2);
+  p.rows_first = !(height - h > 0 && height - h > std::int64_t(width - w) * 2);
   if (w != width) p.tx = make_taps(width, w);
   if (h != height) p.ty = make_taps(height, h);
   return p;
@@ -222,6 +228,18 @@ std::vector<std::uint8_t> fit_cover(const std::uint8_t* frames, int count, int w
 
 std::vector<std::uint8_t> fit_cover(const std::uint8_t* rgb, int width, int height, int w, int h) {
   return fit_cover(rgb, 1, width, height, w, h);
+}
+
+}
+
+namespace h3::media {
+
+std::vector<std::uint8_t> resize_lanczos(Rgb8View input, ImageSize size) {
+  if (input.pixels.size() != rgb_elements(input.size)) throw std::runtime_error("Lanczos expects packed RGB pixels");
+  std::vector<std::uint8_t> out(rgb_elements(size)), scratch;
+  const auto plan = vae::make_lanczos_plan(input.size.w, input.size.h, size.w, size.h);
+  vae::lanczos_into(input.pixels.data(), plan, out.data(), scratch, false);
+  return out;
 }
 
 }

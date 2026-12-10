@@ -48,5 +48,7 @@ Routing route(const engine::Edits& edits, const Caption& caption, Canvas canvas,
 
 std::vector<float> cover(std::span<const float> rgb, Canvas source, Canvas canvas);
 std::vector<std::uint8_t> crop(std::span<const std::uint8_t> rgb, Canvas canvas, int side_px);
+std::vector<std::uint8_t> crop(std::span<const std::uint8_t> rgb, Canvas canvas, engine::PixelBox rect);
+std::vector<float> crop(std::span<const float> rgb, Canvas canvas, engine::PixelBox rect);
 
 }
