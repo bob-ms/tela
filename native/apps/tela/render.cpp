@@ -1,6 +1,7 @@
 #include "cli.h"
 #include "core/log.h"
 #include "core/safetensors.h"
+#include "engine/image_edit_parse.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "h3/engine.h"
@@ -31,6 +32,7 @@ struct RenderCli {
   RefBundle refs;
   std::vector<fs::path> batch_guides;
   fs::path output;
+  fs::path regional;
   std::string request, name, shots;
   bool has_prompt = false;
   bool has_name = false;
@@ -46,6 +48,18 @@ struct ShotEntry {
   bool has_seed = false;
   bool has_cfg = false;
 };
+
+engine::Edits read_regional_spec(const fs::path& path, int width, std::optional<bool> routing) {
+  std::ifstream in(path);
+  if (!in) throw BadRequest("cannot open regional specification " + path.string(), "regional");
+  auto fields = nlohmann::json::parse(in, nullptr, false);
+  if (!fields.is_object()) throw BadRequest("regional specification must be a JSON object", "regional");
+  if (routing.has_value()) fields["routing"] = *routing;
+  auto edits = engine::parse_edits(fields, width, 1);
+  if (edits.regions.empty()) throw BadRequest("regional specification requires regions", "regions");
+  if (!edits.characters.empty()) throw BadRequest("face pass is not supported", "characters");
+  return edits;
+}
 
 int resolve_frames_for_fps(const RenderSpec& spec, double fps) {
   if (spec.frames > 0) return spec.frames;
@@ -114,6 +128,7 @@ std::vector<std::string> collect_asset_values(std::span<const std::string> opts,
 RenderCli parse_args(const std::vector<std::string>& args) {
   RenderCli cli;
   std::vector<fs::path> guide_lists;
+  std::optional<bool> routing;
   for (FlagCursor cur{args, 0, true}; !cur.done();) {
     auto [key, eq] = cur.next();
     std::string norm = ascii_lower(key);
@@ -154,6 +169,10 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.has_name = true;
     } else if (norm == "request") {
       cli.request = cur.need(key, eq);
+    } else if (norm == "regional") {
+      cli.regional = path_from_utf8(cur.need(key, eq));
+    } else if (norm == "routing") {
+      routing = parse::toggle(key, cur.opt(eq));
     } else if (norm == "preview-scale") {
       cli.preview_scale = parse_flag_float(key, cur.need(key, eq));
       if (cli.preview_scale < 0.5f || cli.preview_scale > 4.0f) usage("--preview-scale must be in [0.5, 4]");
@@ -197,6 +216,15 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (!cli.request.empty() && cli.output.empty()) usage("--request requires -o <latent.safetensors>");
   if (!cli.shots.empty() && !cli.batch_guides.empty()) usage("--shots cannot be combined with --guides");
   if (!cli.shots.empty() && !cli.request.empty()) usage("--shots cannot be combined with --request");
+  if (!cli.regional.empty()) {
+    if (!cli.request.empty() || !cli.shots.empty() || !cli.batch_guides.empty())
+      usage("--regional cannot be combined with --request, --shots or --guides");
+    if (cli.refs.sheets.size() != 1 || !cli.refs.guides.empty() || !cli.refs.audios.empty())
+      usage("--regional requires one scene image via --ref");
+    if (cli.spec.frames > 1 || cli.spec.seconds) usage("--regional renders one frame");
+    cli.spec.frames = 1;
+    cli.spec.edits = read_regional_spec(cli.regional, cli.spec.width, routing);
+  } else if (routing.has_value()) usage("--routing requires --regional");
   if (cli.spec.frames > 0 && cli.spec.seconds) usage("--frames and --seconds cannot both be set");
   if (!cli.spec.has_seed) cli.spec.seed = random_seed(), cli.spec.has_seed = true;
   return cli;
@@ -269,7 +297,7 @@ void run_dry_run(const RenderCli& cli) {
     shots = load_shots_json(cli.shots);
     validate_shot_media_upfront(shots);
   } else if (cli.request.empty()) {
-    if ((!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+    if (cli.spec.edits.empty() && (!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
       usage("--prompt is missing");
     for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
     validate_local_media_inputs(cli.spec);
@@ -328,6 +356,11 @@ void run_dry_run(const RenderCli& cli) {
       {"output", cli.output.string()},
       {"shots_count", shots.size()},
   };
+  if (!cli.regional.empty()) {
+    plan["regional"] = cli.regional.string();
+    plan["routing"] = cli.spec.edits.routing;
+    plan["crop"] = cli.spec.edits.crop;
+  }
   const std::string out = plan.dump(2) + "\n";
   std::fwrite(out.data(), 1, out.size(), stdout);
 }
@@ -349,9 +382,9 @@ struct Engine {
     for (const std::string& o : options) pairs.push_back(o.c_str());
     if (h3_set(handle, pairs.data(), int(pairs.size()))) throw std::runtime_error(h3_error(handle));
   }
-  h3_outputs render(const h3_inputs& inputs) const {
+  h3_outputs render(const h3_inputs& inputs, const engine::Edits& edits) const {
     h3_outputs outputs{};
-    if (h3_render(handle, &inputs, &outputs)) throw std::runtime_error(h3_error(handle));
+    if (engine::render(handle, &inputs, &outputs, &edits)) throw std::runtime_error(h3_error(handle));
     return outputs;
   }
 };
@@ -396,14 +429,15 @@ struct RelayDetach {
 h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const std::string& name, float preview_scale,
                            HudDetachGuard& open_guard, bool& had_preview,
                            const output_name::Spec* out_spec = nullptr,
-                           const output_name::Fields* preview_fields = nullptr) {
+                           const output_name::Fields* preview_fields = nullptr,
+                           const engine::Edits& edits = {}) {
   if (open_guard.hud) {
     had_preview = true;
     open_guard.hud->set_output_name(name);
     HudRelay relay{open_guard.hud.get(), out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
     if (out_spec && preview_fields) h3_set_progress(engine.handle, HudRelay::callback, &relay);
     const RelayDetach detach_relay{out_spec && preview_fields ? engine.handle : nullptr};
-    const h3_outputs out = engine.render(inputs);
+    const h3_outputs out = engine.render(inputs, edits);
     open_guard.finish();
     return out;
   }
@@ -417,7 +451,7 @@ h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const 
   }
   HudDetachGuard clip_guard{engine.handle, clip_hud};
   had_preview = clip_hud != nullptr;
-  return engine.render(inputs);
+  return engine.render(inputs, edits);
 }
 
 OwnedOutput copy_output(const h3_outputs& out) {
@@ -465,7 +499,7 @@ void run_request(const RenderCli& cli) {
 }
 
 void run_clips(const RenderCli& cli) {
-  if ((!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+  if (cli.spec.edits.empty() && (!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
     usage("--prompt is missing");
   for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
   validate_local_media_inputs(cli.spec);
@@ -558,7 +592,8 @@ void run_clips(const RenderCli& cli) {
                                             cli.spec.width, cli.spec.height, eff_frames, cli.spec.seed,
                                             cli.spec.prompt_neg, cli.spec.cfg);
       bool had_preview = false;
-      const h3_outputs out = render_with_hud(engine, inputs, hud_name, cli.preview_scale, detach, had_preview, &out_spec, &pre_fields);
+      const h3_outputs out = render_with_hud(engine, inputs, hud_name, cli.preview_scale, detach, had_preview,
+                                             &out_spec, &pre_fields, cli.spec.edits);
       h3_output_spec out_meta{};
       h3_get_output_spec(engine.handle, &out_meta);
       const double fps = out_meta.fps > 0.f ? double(out_meta.fps) : 24.0;

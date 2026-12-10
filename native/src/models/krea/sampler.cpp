@@ -87,6 +87,15 @@ void to_vae(std::span<float> latent, std::size_t channel_elems) {
   }
 }
 
+void to_model(std::span<float> latent, std::size_t channel_elems) {
+  if (channel_elems == 0 || latent.size() % channel_elems || latent.size() / channel_elems % Config::latent_channels)
+    throw std::runtime_error("Krea normalization requires contiguous Wan latents");
+  for (std::size_t i = 0; i < latent.size(); ++i) {
+    const auto channel = i / channel_elems % Config::latent_channels;
+    latent[i] = (latent[i] - k_wan_mean[channel]) / k_wan_std[channel];
+  }
+}
+
 void sample(std::span<float> latent, std::size_t channel_elems, std::span<const float> noise,
             std::span<const float> sigmas, const Evaluate& evaluate) {
   validate(latent, channel_elems, noise, sigmas);

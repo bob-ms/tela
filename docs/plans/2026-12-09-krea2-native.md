@@ -584,6 +584,82 @@ D3 encode, edit-mode sequence, the 4B vision tower and grounded encode, identity
 caption as host code, D8, D9, D11's bilinear cover-resize, gen's in-graph crop. Gate: goldens for LF1 and LF2b at
 seeds 7 and 23 at 2048x1152, an ablation with routing off, H3 graph and canonical gates.
 
+The deployed V12 `_get_topts` reads `args[4]`, but ComfyUI passes transformer options at `args[5]`.
+The exact and routing-off captures are pixel-identical in all four cases. The deployed parity gate uses
+native routing **off** with region LoRA masks still active. Native routing **on** is opt-in. Its diagnostic
+oracle patches the argument index for the harness only; it is not the deployment baseline.
+
+`krea_regional_keyframe` first supplies the saved reference latent, text, per-step BF16 input and timestep
+and scores each velocity against the all-case P1/P5 limits in `stage2/bars/regional-forward-spread.json`
+(0.064885995 relative L2, 0.997893065 cosine, 2.562067 max absolute error). It then renders from the saved
+noise with native VAE and grounded conditioning and scores the cropped RGB8 against the D-frame floor
+(15.8155024 dB, 0.663795766 SSIM). The LF1 seed-7 step-0 comparison to the 5090 folded oracle is diagnostic:
+it includes backend differences as well as branch rounding, unlike the same-card ComfyUI P2 rounding-only
+measurement (0.02974798 / 0.99955750 / 0.7421875).
+
+`KREA_REGIONAL_MODE=routed` selects the two patched seed-7 oracles. `KREA_COMPARE_OUT` saves side-by-side
+frames, golden on the left. `KREA_REGIONAL_MODE=profile KREA_REGIONAL_CASE=k2-lf1-s7` runs a cold and a warm
+request in one process without image writes, suitable for two outer repetitions of `profile_mem.py`.
+
+With routing **off**, the 4070 Ti SUPER passed all four deployed oracles (12 teacher-forced steps each):
+
+| Case | Worst relative L2 / min cosine / max abs | Final RGB PSNR / SSIM | ComfyUI exact execution |
+| --- | --- | --- | --- |
+| LF1 s7 | 0.04561444 / 0.99895953 / 1.0234375 | 20.96 dB / 0.79022 | 139.45 s |
+| LF2b s7 | 0.04070737 / 0.99917384 / 0.671875 | 25.90 dB / 0.90274 | 141.89 s |
+| LF1 s23 | 0.04706589 / 0.99889398 / 0.90112305 | 23.62 dB / 0.86528 | 141.19 s |
+| LF2b s23 | 0.03932294 / 0.99922669 / 0.78320312 | 23.87 dB / 0.82397 | 127.10 s |
+
+ComfyUI times are `execution_start` to `execution_success` from the four exact histories, not paired warm
+measurements. The native LF1 s7 step 0 vs the 5090 folded velocity measured 0.03216274 / 0.99948265 / 0.71875
+on the 4070 and 0.03333814 / 0.99944451 / 0.640625 on the 5090.
+
+With routing **off**, the 5090 also passed all four deployed oracles:
+
+| Case | Worst relative L2 / min cosine / max abs | Final RGB PSNR / SSIM |
+| --- | --- | --- |
+| LF1 s7 | 0.04712597 / 0.99888986 / 1.015625 | 24.01 dB / 0.83647 |
+| LF2b s7 | 0.04465698 / 0.99901016 / 0.66796875 | 26.80 dB / 0.91107 |
+| LF1 s23 | 0.04333720 / 0.99906160 / 0.796875 | 24.53 dB / 0.88869 |
+| LF2b s23 | 0.03770407 / 0.99928990 / 0.853515625 | 26.50 dB / 0.87782 |
+
+The side-by-sides (`/data/fast/tela/krea-compare/stage2/{4070,5090}/parity/`) retain the framing, pose, and
+lighting direction; small differences remain in faces and background detail.
+
+With routing **on**, the 5090 passed both patched oracles:
+
+| Case | Worst relative L2 / min cosine / max abs | Final RGB PSNR / SSIM |
+| --- | --- | --- |
+| LF1 s7 | 0.06029266 / 0.99818106 / 1.40625 | 20.63 dB / 0.78038 |
+| LF2b s7 | 0.04191071 / 0.99912485 / 1.4921875 | 29.09 dB / 0.94307 |
+
+The 5090 H3 CUDA-graph check was bit-exact at CFG 1 and 2 for INT8, BF16 and W4A8. The INT8/INT8 canonical
+Cara Bed Whisper smoke rendered 736×1312, 73 frames and audio before and after the change, with cold prompt
+caches on both sides. It is not a bit-exact end-to-end oracle: decoded video and audio hashes also differ
+between cold runs of the same baseline binary. Decoded video SSIM was 0.8874 before/after vs 0.8542 between
+those two baseline runs; the one-second comparison retained the same framing and lighting.
+
+The final CLI and isolated async `/v1/images/edits` returned byte-identical 2016×1152 PNGs for LF1 seed 7.
+Full K1 on the 5090 was byte-identical to the Stage 1 BF16-text PNG, and both K1 rest-pass oracle sizes passed.
+
+Under the 24 GiB host cap, the final 4070 LF1 seed-7 profile took 117.83/94.08 s and 101.40/93.54 s cold/warm.
+Peak PID VRAM was 13,934 MiB; peak RSS was 18,417 MiB. Cold and warm RGB8 matched exactly in each process,
+with zero writes and no orphans. The strict whole-card VRAM check did not pass: +0.4 MiB in repetition 1 and
+0.0 MiB in repetition 2. Two earlier profiles also had one zero and one +0.5 MiB reading on this display-attached
+card. A control using the same leased 4070, container, RAM cap and unmodified profiler, but only a 45 s host wait
+and no CUDA workload, measured +0.5 and +0.1 MiB in two of five repetitions with 0 MiB peak PID VRAM. The control
+reproduces the sensor variation without tela; the 0.0 MiB whole-card threshold was not changed. ComfyUI's LF1
+seed-7 exact history is 139.45 s, without a controlled warm repeat.
+
+The same 24 GiB LF1 seed-7 profile passed the strict zero-write, zero-residual gate in both repetitions on the
+non-display 5090, at 18,794 MiB peak PID VRAM and 18,514 MiB peak RSS. This corroborates the leak check without
+replacing the 4070 timings or changing its nonzero whole-card readings.
+
+The regional RoPE L0 test passed synccheck and racecheck, and the changed CUDA object's hot-spill report was
+unchanged at zero. The full sanitizer run timed out in `test_kernels_attn_reblock_large` racecheck, after the Krea
+check passed. CPU and L0 runs each had the two known failures (CPU O_DIRECT page cache; L0 heap O_DIRECT and
+sm_120 FP4). Strict style/perf lint and the final CLI/Krea CPU selection passed.
+
 Not flipped in gen yet: regional and face pass flip together (lease cost, below).
 
 ### Stage 3. Face pass, masks supplied

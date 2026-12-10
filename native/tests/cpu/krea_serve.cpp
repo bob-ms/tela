@@ -119,6 +119,8 @@ void test_asset_ids_and_indexed_images() {
   const std::string ckpt = (f.tmp.dir / "diffusion_models" / k_model).string();
   const std::string lora = (f.tmp.dir / "loras" / k_lora).string();
   f.accept(http, {{"prompt", "p"}, {"model", k_model}}, std::string(k_model) + "\n\n\n", k_generate);
+  f.accept(http, {{"PROMPT", "p"}, {"model", k_model}}, std::string(k_model) + "\n\n\n", k_generate);
+  f.reject(http, {{"PROMPT", nullptr}, {"model", k_model}}, "prompt", 400, k_generate);
   f.accept(http, {{"prompt", "p"}, {"checkpoint", k_model}, {"lora", std::string(k_lora) + ":0.6:branch"}},
            "\n" + ckpt + "\n" + lora + ":0.6:branch\n", k_generate);
   f.reject(http, {{"prompt", "p"}, {"model", "Krea 2/../x.safetensors"}}, "model", 400, k_generate);
@@ -229,6 +231,29 @@ void test_regions() {
                                                         {"size", "64x64", "", ""},
                                                         {"regions", j["regions"].dump(), "", ""},
                                                         {"crop", "31", "", ""}, {"prompt", "p", "", ""}}), "\n\n\nA");
+  require(f.failures.empty(), f.failures);
+}
+
+void test_regional_routing() {
+  RequestFixture f;
+  f.inspect = [](const cli::RenderSpec& spec) {
+    require(spec.edits.routing == spec.prompt.empty(), "routing is true only on the explicitly routed request");
+  };
+  cli::HttpServer server(f.krea_backend());
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+  auto j = region_request();
+  j.erase("prompt");
+  j["routing"] = true;
+  f.accept(http, j, "\n\n\nABC");
+  j["prompt"] = "p";
+  j["routing"] = false;
+  f.accept(http, j, "\n\n\nABC");
+  j.erase("routing");
+  f.accept(http, j, "\n\n\nABC");
+  j["routing"] = "true";
+  f.reject(http, j, "routing");
+  f.reject(http, {{"prompt", "p"}, {"routing", true}}, "routing", 400, k_generate);
   require(f.failures.empty(), f.failures);
 }
 
@@ -394,8 +419,9 @@ void test_image_cancellation_and_failure() {
 int main() {
   const int assets = check::run("krea_serve assets and images", test_asset_ids_and_indexed_images);
   const int regions = check::run("krea_serve regions", test_regions);
+  const int routing = check::run("krea_serve routing", test_regional_routing);
   const int characters = check::run("krea_serve characters", test_characters);
   const int jobs = check::run("krea_serve jobs", test_image_cancellation_and_failure);
   const int scene = check::run("krea_serve scene options", test_scene_options);
-  return assets || regions || characters || jobs || scene;
+  return assets || regions || routing || characters || jobs || scene;
 }

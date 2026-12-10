@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/krea/request.h"
+#include "engine/image_edit.h"
 
 #include <cstdint>
 #include <span>
@@ -42,9 +42,9 @@ struct Routing {
   std::vector<std::uint8_t> membership;
 };
 
-Caption compile(const text_encoder::Tokenizer& tokenizer, const Edits& edits);
-std::vector<RegionMask> masks(const Edits& edits, const Caption& caption, Canvas canvas, Grid grid);
-Routing route(const Edits& edits, const Caption& caption, Canvas canvas, Grid grid, Sequence sequence);
+Caption compile(const text_encoder::Tokenizer& tokenizer, const engine::Edits& edits);
+std::vector<RegionMask> masks(const engine::Edits& edits, const Caption& caption, Canvas canvas, Grid grid);
+Routing route(const engine::Edits& edits, const Caption& caption, Canvas canvas, Grid grid, Sequence sequence);
 
 std::vector<float> cover(std::span<const float> rgb, Canvas source, Canvas canvas);
 std::vector<std::uint8_t> crop(std::span<const std::uint8_t> rgb, Canvas canvas, int side_px);

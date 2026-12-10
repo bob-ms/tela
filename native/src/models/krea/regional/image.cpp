@@ -20,7 +20,7 @@ std::size_t rgb_size(Canvas canvas) {
 }
 
 template <class T>
-std::vector<T> slice(std::span<const T> rgb, Canvas source, PixelBox rect) {
+std::vector<T> slice(std::span<const T> rgb, Canvas source, engine::PixelBox rect) {
   if (rgb.size() != rgb_size(source)) throw std::runtime_error("Krea regional: expected packed RGB pixels");
   const auto stride = std::size_t(source.width) * vae::k_rgb_channels;
   const auto row = std::size_t(rect.w) * vae::k_rgb_channels;

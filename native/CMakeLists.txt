@@ -241,6 +241,7 @@ add_library(h3_engine_util STATIC
   src/engine/banner.cpp
   src/engine/media.cpp
   src/engine/inpaint.cpp
+  src/engine/image_edit.cpp
 )
 target_link_libraries(h3_engine_util PUBLIC h3_common)
 target_include_directories(h3_engine_util SYSTEM PRIVATE third_party)
@@ -694,6 +695,7 @@ if(H3_TESTS)
   h3_add_test(l1 krea_te_taps tests/l1/krea_te_taps.cpp h3_krea_pipeline)
   h3_add_test(l1 krea_te_grounded tests/l1/krea_te_grounded.cpp h3_krea_pipeline)
   h3_add_test(l1 krea_scene_rest tests/l1/krea_scene_rest.cpp h3_krea_pipeline)
+  h3_add_test(l1 krea_regional_keyframe tests/l1/krea_regional_keyframe.cpp h3_krea_pipeline)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
   h3_add_test(l1 krea_sampler_replay tests/l1/krea_sampler_replay.cpp h3_krea_pipeline)

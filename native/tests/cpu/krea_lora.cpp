@@ -84,6 +84,28 @@ void rejects_unmapped(const fs::path& file, const std::string& stem) {
   require(error.find("0 adapter tensors matched") != std::string::npos, "unsupported target must not bind: " + stem + " (" + error + ")");
 }
 
+void chunked_masks() {
+  using models::krea::LoraPass;
+  using namespace models::krea::adapters;
+  constexpr int chunk = models::krea::Config::forward_chunk_rows;
+  std::array<float, 2 * chunk + 1> first{}, second{};
+  Weights weights;
+  auto& layer = weights.layers.emplace_back();
+  const auto factor = lora::Factors::make_lora(nullptr, nullptr, 8, 16, 1.f, 1.f, 1.f);
+  layer.factors.assign(3, factor);
+  layer.factors[0].row_scale = first.data();
+  layer.factors[1].row_scale = second.data();
+  layer.shared = 2;
+  layer.slice_rows(int(first.size()));
+  const View rest{weights, LoraPass::rest}, initial{weights, LoraPass::first};
+  for (int start : {0, chunk, 2 * chunk}) {
+    const auto a = rest.branch(0, start), b = initial.branch(0, start);
+    require(a.size() == 2 && b.size() == 3 && a.data() == b.data(), "chunked pass window");
+    require(a[0].row_scale == first.data() + start && a[1].row_scale == second.data() + start &&
+                !b[2].row_scale, "chunk-local masks and unmasked factor");
+  }
+}
+
 void pass_window() {
   using models::krea::LoraPass;
   using models::krea::adapters::Layer;
@@ -119,5 +141,6 @@ int main() {
              {"blocks.0.attn.wq", 6144, 6144}, 8, Dtype::bf16, 4.f, 0.25f);
     decomposed_kron(file);
     pass_window();
+    chunked_masks();
   });
 }

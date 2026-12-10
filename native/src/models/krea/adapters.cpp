@@ -71,11 +71,21 @@ std::optional<lora::Alias> alias(const void*, std::string_view name) {
   return std::nullopt;
 }
 
-void append(std::vector<lora::Stack>& stacks, std::span<const Lora> files, std::span<const lora::Linear> linears) {
-  for (const auto& file : files) {
-    if (file.strength == 0.f) continue;
-    stacks.push_back(lora::open(std::array{lora::File{file.path, file.strength, k_apply}}, linears, policy()));
-  }
+struct Adapter {
+  lora::Stack stack;
+  const RegionLora* region;
+  std::array<std::size_t, 3> scale_offsets{};
+
+  Adapter(const Lora& file, std::span<const lora::Linear> linears, const RegionLora* mask = nullptr)
+      : stack(lora::open(std::array{lora::File{file.path, file.strength, k_apply}}, linears, policy())), region(mask) {}
+
+  auto scales() const { return std::array{region->joint, region->layerwise, region->refiner}; }
+};
+
+int mask_domain(std::string_view key) {
+  if (key.starts_with("txtfusion.layerwise_blocks.")) return 1;
+  if (key.starts_with("txtfusion.refiner_blocks.")) return 2;
+  return 0;
 }
 
 void plan_shadows(Plan& result, std::span<const lora::Linear> linears) {
@@ -101,31 +111,58 @@ void plan_shadows(Plan& result, std::span<const lora::Linear> linears) {
 
 }
 
+void Layer::slice_rows(int rows) {
+  constexpr int chunk = Config::forward_chunk_rows;
+  for (int begin = chunk; begin < rows; begin += chunk)
+    for (auto factor : factors) {
+      if (factor.row_scale) factor.row_scale += begin;
+      chunks.push_back(factor);
+    }
+}
+
 lora::KeyPolicy policy() noexcept { return {.alias = &alias, .use_metadata_alpha = false}; }
 
 Plan plan(std::span<const lora::Linear> linears, const LoraSets& sets, PinnedUploader& uploader) {
   Plan result;
-  if (sets.shared.empty() && sets.first_only.empty()) return result;
-  std::vector<lora::Stack> stacks;
-  append(stacks, sets.shared, linears);
+  std::vector<Adapter> stacks;
+  for (const auto& file : sets.shared)
+    if (file.strength != 0.f) stacks.emplace_back(file, linears);
+  for (const auto& region : sets.regions) {
+    auto& adapter = stacks.emplace_back(region.file, linears, &region);
+    const auto masks = adapter.scales();
+    for (std::size_t i = 0; i < masks.size(); ++i) {
+      adapter.scale_offsets[i] = result.scales.size();
+      result.scales.insert(result.scales.end(), masks[i].begin(), masks[i].end());
+    }
+  }
   const auto shared_count = stacks.size();
-  append(stacks, sets.first_only, linears);
+  for (const auto& file : sets.first_only)
+    if (file.strength != 0.f) stacks.emplace_back(file, linears);
+  if (stacks.empty()) return result;
   result.weights.layers.resize(linears.size());
+  result.layer_rows.resize(linears.size());
   std::size_t bytes = 0;
-  for (const auto& stack : stacks)
-    for (const auto& linear : linears) bytes += lora::factor_bytes(stack, k_apply, linear.key);
+  for (const auto& adapter : stacks)
+    for (const auto& linear : linears) bytes += lora::factor_bytes(adapter.stack, k_apply, linear.key);
   result.host.resize(bytes);
   std::size_t offset = 0;
   for (std::size_t i = 0; i < stacks.size(); ++i) {
     for (std::size_t slot = 0; slot < linears.size(); ++slot) {
       const auto& linear = linears[slot];
-      const auto& stack = stacks[i];
+      const auto& adapter = stacks[i];
+      const auto& stack = adapter.stack;
       H3_CHECK(!lora::has_bias_entries(stack, k_apply, linear.key), "Krea LoRA: full bias deltas are not supported");
       const auto size = lora::factor_bytes(stack, k_apply, linear.key);
       if (size == 0) continue;
       auto* dst = result.host.data() + offset;
-      const auto factors = lora::read_factors_host(stack, k_apply, linear.key, dst,
-                                                  reinterpret_cast<std::uintptr_t>(dst), &uploader);
+      auto factors = lora::read_factors_host(stack, k_apply, linear.key, dst,
+                                            reinterpret_cast<std::uintptr_t>(dst), &uploader);
+      if (adapter.region) {
+        H3_CHECK(linear.branch == lora::BranchKind::kernel, "Krea regional LoRA: cannot mask " + linear.key);
+        const auto domain = mask_domain(linear.key);
+        result.layer_rows[slot] = int(adapter.scales()[domain].size());
+        for (auto& factor : factors) factor.row_scale = result.scales.data() + adapter.scale_offsets[domain];
+      }
       offset += size;
       auto& layer = result.weights.layers[slot];
       layer.factors.insert(layer.factors.end(), factors.begin(), factors.end());
@@ -141,11 +178,23 @@ void Plan::upload(PinnedUploader& uploader, cudaStream_t stream) {
   if (host.empty()) return;
   weights.factors.resize(host.size());
   uploader.upload(weights.factors.at(0), host.data(), host.size(), stream);
+  if (!scales.empty()) {
+    const auto bytes = scales.size() * sizeof(float);
+    weights.scales.resize(bytes);
+    uploader.upload(weights.scales.at(0), scales.data(), bytes, stream);
+  }
   uploader.drain();
   const auto from = reinterpret_cast<std::uintptr_t>(host.data());
   const auto to = reinterpret_cast<std::uintptr_t>(weights.factors.at(0));
-  for (auto& layer : weights.layers)
-    for (auto& factor : layer.factors) factor = lora::rebase(factor, from, to);
+  for (std::size_t slot = 0; slot < weights.layers.size(); ++slot) {
+    auto& layer = weights.layers[slot];
+    for (auto& factor : layer.factors) {
+      factor = lora::rebase(factor, from, to);
+      if (factor.row_scale)
+        factor.row_scale = reinterpret_cast<const float*>(weights.scales.at(0)) + (factor.row_scale - scales.data());
+    }
+    layer.slice_rows(layer_rows[slot]);
+  }
   std::vector<std::byte>().swap(host);
 }
 
@@ -155,8 +204,13 @@ const void* View::codes(std::size_t slot, const void* base) const {
   return shadow && weights.shadows.capacity() > 0 ? weights.shadows.at(*shadow) : base;
 }
 
-std::span<const lora::Factors> View::branch(std::size_t slot) const {
-  return weights.layers.empty() ? std::span<const lora::Factors>{} : weights.layers[slot].for_pass(pass);
+std::span<const lora::Factors> View::branch(std::size_t slot, int row_begin) const {
+  if (weights.layers.empty()) return {};
+  const auto& layer = weights.layers[slot];
+  const auto factors = layer.for_pass(pass);
+  if (row_begin == 0 || layer.chunks.empty()) return factors;
+  const auto chunk = row_begin / Config::forward_chunk_rows - 1;
+  return std::span(layer.chunks).subspan(chunk * layer.factors.size(), factors.size());
 }
 
 void fold(const Weights& weights, std::size_t slot, const linear::Weight& base, std::byte* scratch,

@@ -150,7 +150,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   struct Detach { h3_engine* eng; ~Detach() { h3_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
 
   h3_outputs out{};
-  if (h3_render(st.engine, &inputs, &out)) throw std::runtime_error(h3_error(st.engine));
+  if (engine::render(st.engine, &inputs, &out, &job.edits)) throw std::runtime_error(h3_error(st.engine));
   h3_output_spec ospec{};
   h3_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();

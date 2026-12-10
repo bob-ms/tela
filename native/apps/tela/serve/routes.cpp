@@ -391,14 +391,13 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   RenderSpec spec;
   serve_detail::ImageInputs inputs;
   std::string response_format = "b64_json", output_format = "png", mask_path;
-  bool is_async = false;
+  bool is_async = false, has_prompt = false;
   const engine::Family* family = nullptr;
 
   std::optional<std::string> size_val, width_val, height_val;
   if (req.is_multipart_form_data()) {
     if (!is_edit) throw BadRequest("multipart/form-data is only supported on /v1/images/edits");
     family = resolve_verified_model(s, spec, resolver, req.form.get_field("model"));
-    bool has_prompt = false;
     for (const auto& [k, field] : req.form.fields) {
       const std::string norm = ascii_lower(k);
       if (norm == "model" || is_openai_ignored_image_key(norm)) continue;
@@ -418,8 +417,6 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       else if (!inputs.take_multipart(k, field.content, resolver))
         apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
     }
-    if (!has_prompt && !has_prompt_source(spec.options, family))
-      throw BadRequest("missing required field 'prompt'", "prompt");
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
     for (const auto& [k, f] : req.form.files) {
       const std::string norm = ascii_lower(k);
@@ -485,12 +482,15 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       }
     }
     extract_json_geometry(j, size_val, width_val, height_val);
-    parse_spec_json(j, spec, SpecPolicy::http_upload, family, &resolver, true);
+    has_prompt = parse_spec_json(j, spec, SpecPolicy::http_upload, family, &resolver, false);
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
   }
   family = option_checkpoint_family(spec, family);
   const bool accepts_krea_fields = is_edit && family && std::string_view(family->name) == "krea";
   inputs.bind(spec, resolver, accepts_krea_fields, !mask_path.empty());
+  if (!has_prompt && spec.edits.regions.empty() && !has_prompt_source(spec.options, family))
+    throw BadRequest(req.is_multipart_form_data() ? "missing required field 'prompt'" :
+                     "missing required string field 'prompt'", "prompt");
   if (is_edit && spec.refs.empty()) throw BadRequest("missing required 'image' input", "image");
 
   if (response_format != "b64_json" && response_format != "url")

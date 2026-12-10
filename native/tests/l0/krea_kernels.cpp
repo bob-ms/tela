@@ -9,24 +9,28 @@ namespace {
 
 using namespace h3::models::krea;
 
-void test_rope() {
+void test_rope(bool reference) {
   constexpr int text = 2, height = 3, width = 4, pairs = Config::head_dim / 2;
-  test_gpu::DeviceBuf<float2> table((text + height * width) * pairs);
+  constexpr int spatial = height * width;
+  const int ref_rows = reference ? spatial : 0, rows = text + ref_rows + spatial;
+  test_gpu::DeviceBuf<float2> table(rows * pairs);
   table.zero();
-  const test_gpu::DeviceBuf<float2> axes_on_device(kernels::rope_axes(height, width));
-  kernels::rope(table.ptr, axes_on_device.ptr, text, height, width, nullptr);
+  const test_gpu::DeviceBuf<float2> axes_on_device(kernels::rope_axes(height, width, reference));
+  kernels::rope(table.ptr, axes_on_device.ptr, text, height, width, nullptr, reference);
   const auto got = table.download();
   const std::array axes{32, 48, 48};
-  for (int token = 0; token < text + height * width; ++token) {
-    const int patch = token - text;
-    const std::array pos{0, patch < 0 ? 0 : patch / width, patch < 0 ? 0 : patch % width};
+  for (int token = 0; token < rows; ++token) {
+    const int image = token - text;
+    const bool ref = image >= 0 && image < ref_rows;
+    const int patch = ref ? image : image - ref_rows;
+    const std::array pos{int(ref), patch < 0 ? 0 : patch / width, patch < 0 ? 0 : patch % width};
     int col = 0;
     for (int axis = 0; axis < 3; ++axis) {
       for (int j = 0; j < axes[axis] / 2; ++j, ++col) {
         const double angle = pos[axis] * std::pow(1000., -2. * j / axes[axis]);
         const auto entry = got[token * pairs + col];
         check::require(std::abs(entry.x - std::cos(angle)) < 6e-8 && std::abs(entry.y - std::sin(angle)) < 6e-8,
-                       "RoPE uses the text origin and independent grid axes");
+                       "RoPE uses the text origin, reference time, and independent spatial axes");
       }
     }
   }
@@ -72,8 +76,9 @@ void test_patches() {
 }
 
 int main() {
-  const int rope = test_gpu::run("Krea 3-axis RoPE table", test_rope);
+  const int rope = test_gpu::run("Krea 3-axis RoPE table", [] { test_rope(false); });
+  const int edit_rope = test_gpu::run("Krea edit RoPE table", [] { test_rope(true); });
   const int time = test_gpu::run("Krea sinusoidal timestep", test_timestep);
   const int patches = test_gpu::run("Krea circular patchify and crop", test_patches);
-  return rope | time | patches;
+  return rope | edit_rope | time | patches;
 }

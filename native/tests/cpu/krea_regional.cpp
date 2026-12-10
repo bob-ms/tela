@@ -9,8 +9,8 @@
 namespace {
 
 namespace regional = h3::models::krea::regional;
-using h3::models::krea::Edits;
-using h3::models::krea::Region;
+using h3::engine::Edits;
+using h3::engine::Region;
 using h3::text_encoder::Tokenizer;
 
 template <class T>

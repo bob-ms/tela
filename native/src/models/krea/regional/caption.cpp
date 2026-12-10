@@ -28,12 +28,12 @@ std::string_view without_periods(std::string_view text) {
   return text.substr(0, text.find_last_not_of('.') + 1);
 }
 
-std::array<int, 4> builder_box(const RegionBox& box) {
+std::array<int, 4> builder_box(const engine::RegionBox& box) {
   const auto coord = [](double u) { return int(std::nearbyint(std::clamp(u, 0.0, 1.0) * k_bbox_scale)); };
   return {coord(box.y), coord(box.x), coord(box.y + box.h), coord(box.x + box.w)};
 }
 
-RegionBox decode_box(const RegionBox& box, const std::array<int, 4>& coords) {
+engine::RegionBox decode_box(const engine::RegionBox& box, const std::array<int, 4>& coords) {
   const auto [y0, x0, y1, x1] = coords;
   const double x = double(x0) / k_bbox_scale, y = double(y0) / k_bbox_scale;
   return {x, y, std::max(1.e-4, double(x1) / k_bbox_scale - x),
@@ -87,7 +87,7 @@ std::string interaction(const std::string& description, double tallest) {
   return text;
 }
 
-std::string subject(const Region& region, std::size_t slot) {
+std::string subject(const engine::Region& region, std::size_t slot) {
   auto text = trim(region.look.prompt);
   if (text.empty()) text = trim(region.box.desc);
   if (text.empty()) text = "person " + std::to_string(slot + 1);
@@ -112,7 +112,7 @@ void write_global(std::string& text, const std::string& high, double tallest) {
   text.append("Scene background: ").append(k_background).append(".");
 }
 
-void write_clause(std::string& text, const RegionBox& box, const std::string& label, bool couch) {
+void write_clause(std::string& text, const engine::RegionBox& box, const std::string& label, bool couch) {
   text.append("In the ").append(vertical(box.y + .5 * box.h)).append(" ")
       .append(horizontal(box.x + .5 * box.w)).append(", render ").append(without_periods(label));
   if (couch) text.append(" seated naturally on the couch");
@@ -122,17 +122,17 @@ void write_clause(std::string& text, const RegionBox& box, const std::string& la
 
 }
 
-Caption compile(const text_encoder::Tokenizer& tokenizer, const Edits& edits) {
+Caption compile(const text_encoder::Tokenizer& tokenizer, const engine::Edits& edits) {
   if (edits.regions.empty() || edits.regions.size() > 2) throw std::runtime_error("Krea regional: expected one or two slots");
   Caption out;
   Json builder;
   const auto high = trim(edits.description);
   if (!high.empty()) builder["high_level_description"] = edits.description;
   auto elements = Json::array();
-  std::array<RegionBox, 2> boxes;
+  std::array<engine::RegionBox, 2> boxes;
   double tallest = 0.0;
   for (std::size_t slot = 0; slot < edits.regions.size(); ++slot) {
-    const Region& region = edits.regions[slot];
+    const engine::Region& region = edits.regions[slot];
     const auto coords = builder_box(region.box);
     elements.push_back({{"type", "obj"}, {"bbox", coords}, {"desc", region.box.desc}});
     if (region.look.strength == 0.0 || region.look.lora.empty() || region.look.lora == "None") continue;

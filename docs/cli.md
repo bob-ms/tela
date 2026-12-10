@@ -479,7 +479,9 @@ tela render \
 
 ---
 
-## Krea 2 scenes
+## Krea 2 keyframes
+
+### Scene
 
 Use the Sick Ollie INT8 ConvRot checkpoint with a single PNG output. The scene uses 9 Euler steps
 on the beta schedule with CFG 1. Set `--size` to dimensions divisible by 16; the default is 1632×1264.
@@ -500,9 +502,32 @@ omitting the seed chooses a random one.
 
 For a server started with the Sick Ollie checkpoint, post `prompt`, `size`, `seed`, and `"async": true`
 to `/v1/images/generations`. Poll `/v1/images/{id}`, fetch `/content` when complete, then delete the
-job. Krea scene rendering does not implement image edits. Optional concept LoRAs (`--lora` or HTTP `lora`)
+job. Optional concept LoRAs (`--lora` or HTTP `lora`)
 apply across both passes. `loras/Krea 2/rediverse/krea-2-rediverse-comfy.safetensors` is required in a model
 root and applies only on the first step.
+
+### Regional edit
+
+Pass the scene image as the only `--ref` and use `--regional <file.json>` with a Sick Ollie checkpoint.
+The JSON file uses the same `description`, `regions`, `crop`, and `routing` fields as the HTTP edit below.
+The unified caption is built from `description` and the regions; no top-level `--prompt` is needed.
+For example, to recreate a frozen regional recipe, extract the edit fields from its `inputs.json`:
+
+```bash
+jq '.recipe | {description, regions: .characters, crop}' inputs.json > regional.json
+tela render --checkpoint "$SICK_OLLIE_CHECKPOINT" --ref scene.png --regional regional.json \
+  --size 2048x1152 --seed 7 -o regional.png
+```
+
+Regional edits use 12 Euler/simple steps at CFG 1. The default canvas is 2048×1152, and `crop: 16` on that
+canvas produces 2016×1152. A nonzero crop requires explicit dimensions. The grounded text encoder defaults
+to `qwen3vl_4b_grounded_bf16.safetensors` under `krea/` or `text_encoders/`; a supplied `--text-encoder` must
+include the vision tower. The scene is cover-resized before VAE and grounded encoding. The identity-edit LoRA
+`loras/Krea 2/krea2_identity_edit_v1_2.safetensors` is required and runs at 0.68. As in the deployed recipe,
+regional LoRA strengths are multiplied by 1.1.
+
+Attention routing is off by default to match deployed ComfyUI; region LoRA masks still apply.
+Use `--routing on` (or `"routing": true` in the edit spec) to enable routing explicitly.
 
 ## RefMod, Storyboards & Localized Inpainting
 
@@ -690,12 +715,14 @@ Media arrives as multipart uploads or base64 data URIs. Use `--allow-local-paths
 
 Images are synchronous unless the request sets `"async": true` (multipart: `-F 'async=true'`). `background` is the OpenAI background style and is still ignored. An async submission returns HTTP `202` with `{"id":"img_...","object":"image","status":"queued",...}`. Poll for `queued`, `in_progress`, `completed` or `failed`; failures carry `error.message`. Download `/content` after completion (`409` before completion or after failure). `DELETE` removes the job from polling and cancels work if still queued or running. A running job stays in the shared `/health` count until it exits. Async images use the video job queue and its existing capacity and retention limits.
 
-Pass indexed inputs as JSON keys `"image[0]"`, `"image[1]"`, … or multipart fields such as `-F 'image[0]=@scene.png'`. Supply contiguous indices starting at zero; field order does not matter. Do not mix indexed inputs and unindexed `image`/`refs` inputs. The fields below are only for `/v1/images/edits` with a Krea checkpoint. JSON takes arrays directly; multipart sends `regions` and `characters` as JSON array text and `description` and `crop` as scalar fields:
+Pass indexed inputs as JSON keys `"image[0]"`, `"image[1]"`, … or multipart fields such as `-F 'image[0]=@scene.png'`. Supply contiguous indices starting at zero; field order does not matter. Do not mix indexed inputs and unindexed `image`/`refs` inputs. The fields below are only for `/v1/images/edits` with a Krea checkpoint. In multipart, send `regions` and `characters` as JSON array text and `description`, `crop`, and `routing` as scalar fields:
 
-- `regions`: one or two `{lora, strength, prompt, box}` objects. `lora` is a LoRA asset ID, `strength` is in `[0,2]`, and `prompt` is non-empty. `box` has `x,y` in `[0,1]`, `w,h` in `(0,1]`, and non-empty `desc`. The box must fit the frame to within `1e-9`. Supply `image[0]` as the scene and a non-empty `description`. `crop` defaults to `0`; a nonzero crop requires an explicit output width (`size` or `width`/`height`). Crop is a non-negative integer with `2*crop < width`.
-- `characters`: one or two `{lora, strength, prompt, denoise, ref}` objects, in slot order, optionally with both `mask` and `box`. `lora`, `strength` and `prompt` follow the same rules as for regions; `denoise` is in `[0,1]`. `image[0]` is the keyframe; `ref` and `mask` name distinct existing indices greater than zero, with no reuse across slots. The pixel `box` has non-negative integer `x,y` and positive integer `w,h`.
+- `regions`: one or two `{lora, strength, prompt, box}` objects. `lora` is a LoRA asset ID, `strength` is in `[0,2]` (zero disables a slot), and `prompt` is non-empty. At least one slot must be active. `box` has `x,y` in `[0,1]`, `w,h` in `(0,1]`, and non-empty `desc`. The box must fit the frame to within `1e-9`. Supply the scene as `image[0]` and a non-empty `description`. The regional edit takes no other images or masks. The `description` replaces the top-level `prompt`.
+- `crop`: columns to remove from **each** side after decoding, default `0`. A nonzero crop requires explicit dimensions (`size` or `width`/`height`). Crop is a non-negative integer with `2*crop < width`.
+- `routing`: boolean, default `false`. Masks still apply when routing is off.
+- `characters`: reserved for face pass, which is not implemented yet.
 
-Unknown fields in the edit schema are refused. Invalid fields return HTTP `400` with an `error.param` such as `characters[1].denoise`. Krea checkpoint detection and request validation are available, but Krea rendering itself is not implemented yet.
+Unknown fields in the edit schema are refused. Validation errors return HTTP `400` with an `error.param` such as `regions[0].box.w`.
 
 ---
 

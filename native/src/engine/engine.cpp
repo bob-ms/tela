@@ -6,6 +6,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "engine/image_edit.h"
 #include "engine/media.h"
 #include "gpu/profile.h"
 
@@ -347,7 +348,7 @@ void set(h3_engine& e, const char* const* options, int count) {
   ram_guard.commit();
 }
 
-void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
+void render(h3_engine& e, const h3_inputs& in, h3_outputs& out, const Edits* edits) {
   if (!e.is_ready || !e.pipeline)
     throw std::runtime_error("the engine has no weights loaded: the last h3_set failed, set valid options again");
   CUDA_CHECK(cudaSetDevice(e.options.device));
@@ -365,7 +366,8 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
       eng.cancelled.store(false, std::memory_order_release);
     }
   } cancel_reset{e};
-  e.last_result = e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
+  e.last_result = edits && !edits->empty() ? e.pipeline->render_edit(in, *edits, e.stream, e.progress_fn, e.progress_ctx) :
+                                            e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
   e.last_meta = e.pipeline->meta();
   const ModelSpec ms = e.pipeline->spec();
   e.last_spec = {

@@ -32,7 +32,7 @@ using Input = nn::Tensor<const Bf16>;
 using Rms = nn::RmsNorm<Bf16, float>;
 using Format = linear::Format;
 constexpr int k_block_mods = 6;
-constexpr int k_chunk_rows = 1024;
+constexpr int k_chunk_rows = Config::forward_chunk_rows;
 constexpr int k_ring_slots = 2;
 
 struct Parameter {
@@ -59,11 +59,11 @@ struct Matrix {
             .bias = has_bias ? bias.get<Bf16>(base) : nullptr, .rows = rows, .cols = cols};
   }
 
-  nn::Linear bind(Bindings bindings) const {
+  nn::Linear bind(Bindings bindings, int row_begin = 0) const {
     auto w = weight(bindings.base);
     w.codes = const_cast<void*>(bindings.loras.codes(slot, w.codes));
     return {.w = w, .format = format,
-            .branch = format == Format::int8 ? bindings.loras.branch(slot) : std::span<const lora::Factors>{}};
+            .branch = format == Format::int8 ? bindings.loras.branch(slot, row_begin) : std::span<const lora::Factors>{}};
   }
 };
 
@@ -201,15 +201,18 @@ struct ConditioningWeights {
 struct Grid {
   ForwardShape shape;
   int patch_height, patch_width;
+  bool reference;
   int image_rows() const { return patch_height * patch_width; }
-  int rows() const { return shape.text_rows + image_rows(); }
+  int ref_rows() const { return reference ? image_rows() : 0; }
+  int target_begin() const { return shape.text_rows + ref_rows(); }
+  int rows() const { return target_begin() + image_rows(); }
 };
 
-Grid grid(ForwardShape shape) {
+Grid grid(ForwardShape shape, bool reference) {
   H3_CHECK(shape.height > 0 && shape.width > 0 && shape.text_rows > 0, "Krea DiT: invalid forward shape");
-  Grid result{shape, (shape.height - 1) / Config::patch + 1, (shape.width - 1) / Config::patch + 1};
+  Grid result{shape, (shape.height - 1) / Config::patch + 1, (shape.width - 1) / Config::patch + 1, reference};
   constexpr int k_rows_max = std::numeric_limits<int>::max() / Config::width;
-  H3_CHECK(std::int64_t(result.patch_height) * result.patch_width + shape.text_rows <= k_rows_max &&
+  H3_CHECK(std::int64_t(result.patch_height) * result.patch_width * (reference ? 2 : 1) + shape.text_rows <= k_rows_max &&
                shape.text_rows <= k_rows_max / Config::text_layers,
            "Krea DiT: too many tokens");
   return result;
@@ -219,6 +222,7 @@ struct AttentionLayout {
   const float2* rope = nullptr;
   const std::int32_t* segments = nullptr;
   int segment_count = 1;
+  flash::Routing routing{};
 };
 
 Act normalized(nn::Ctx& c, Input x, const float* weight, const Bf16* mod) {
@@ -261,25 +265,25 @@ void attend(nn::Ctx& c, Act h, const Block& b, Bindings bindings, AttentionLayou
                      .rows = h.rows, .q_heads = q.cols / Config::head_dim, .kv_heads = k.cols / Config::head_dim,
                      .head_dim = Config::head_dim, .rope = layout.rope, .rope_pairs = layout.rope ? Config::head_dim / 2 : 0,
                      .mask = flash::Mask::full, .segments = layout.segments, .segment_count = layout.segment_count,
-                     .out = attended.data, .kv_row_stride = k.cols, .adjacent_rope = true, .sigmoid_gate = gate.data};
+                     .out = attended.data, .kv_row_stride = k.cols, .adjacent_rope = true, .sigmoid_gate = gate.data,
+                     .routing = layout.routing};
     args.qk_norm(b.q_norm.get<float>(bindings.base), b.k_norm.get<float>(bindings.base), Config::norm_eps);
     nn::attend(c, args);
   }
-  const auto wo = b.wo.bind(bindings);
   for (int r = 0; r < h.rows; r += k_chunk_rows) {
     const int n = std::min(k_chunk_rows, h.rows - r);
     auto scratch = c.scope();
     auto update = c.alloc<Bf16>(n, h.cols);
-    wo.forward_coded(c, quantize(c, attended.slice(r, n)), update);
+    b.wo.bind(bindings, r).forward_coded(c, quantize(c, attended.slice(r, n)), update);
     residual(c, h.slice(r, n), update, mod);
   }
 }
 
 void feed_forward(nn::Ctx& c, Act h, const Block& b, Bindings bindings, const Bf16* mod) {
-  const auto gate = b.swiglu_gate.bind(bindings), up = b.up.bind(bindings), down = b.down.bind(bindings);
   for (int r = 0; r < h.rows; r += k_chunk_rows) {
     auto scratch = c.scope();
     const int n = std::min(k_chunk_rows, h.rows - r);
+    const auto gate = b.swiglu_gate.bind(bindings, r), up = b.up.bind(bindings, r), down = b.down.bind(bindings, r);
     const auto dst = h.slice(r, n);
     auto activated = c.alloc<Bf16>(n, gate.out_features());
     {
@@ -303,11 +307,12 @@ void copy(nn::Ctx& c, Act to, Input from) {
 }
 
 struct Prepared {
-  Act text, time, projected_time;
+  Act text, time, projected_time, reference;
 
   static Prepared allocate(nn::Ctx& c, const Grid& g, int steps) {
     return {c.alloc<Bf16>(g.shape.text_rows, Config::width), c.alloc<Bf16>(steps, Config::width),
-            c.alloc<Bf16>(steps, k_block_mods * Config::width)};
+            c.alloc<Bf16>(steps, k_block_mods * Config::width),
+            g.reference ? c.alloc<Bf16>(g.ref_rows(), Config::width) : Act{}};
   }
 };
 
@@ -316,7 +321,8 @@ void prepare_rope(nn::Ctx& c, float2* table, const Grid& g, std::span<const floa
   const auto buffer = c.alloc_ws(axes.size_bytes());
   if (c.is_measuring()) return;
   CUDA_CHECK(cudaMemcpyAsync(buffer.data, axes.data(), axes.size_bytes(), cudaMemcpyHostToDevice, c.stream));
-  kernels::rope(table, static_cast<const float2*>(buffer.data), g.shape.text_rows, g.patch_height, g.patch_width, c.stream);
+  kernels::rope(table, static_cast<const float2*>(buffer.data), g.shape.text_rows, g.patch_height, g.patch_width, c.stream,
+                g.reference);
 }
 
 void gelu(nn::Ctx& c, Act x) {
@@ -372,23 +378,38 @@ void prepare_text(nn::Ctx& c, const Prepared& prepared, const ConditioningWeight
   w.text_out.bind(bindings).forward(c, h, prepared.text);
 }
 
-Act project_input(nn::Ctx& c, const Grid& g, const Prepared& prepared, const ImageWeights& w, Bindings bindings,
-                  const Bf16* latent) {
-  auto h = c.alloc<Bf16>(g.rows(), Config::width);
+void project_patches(nn::Ctx& c, const Grid& g, const Matrix& first, Bindings bindings, const Bf16* latent, Act out) {
   auto scratch = c.scope();
   auto patches = c.alloc<Bf16>(g.image_rows(), Config::patch_dim);
   if (!c.is_measuring()) kernels::patchify(latent, patches.data, g.shape.height, g.shape.width, c.stream);
+  first.bind(bindings).forward(c, patches, out);
+}
+
+void prepare_reference(nn::Ctx& c, const Grid& g, const Prepared& prepared, const Matrix& first, Bindings bindings,
+                       std::span<const Bf16> reference) {
+  if (reference.empty()) return;
+  auto scope = c.scope();
+  const auto latent = c.alloc<Bf16>(1, int(reference.size()));
+  if (!c.is_measuring())
+    CUDA_CHECK(cudaMemcpyAsync(latent.data, reference.data(), reference.size_bytes(), cudaMemcpyHostToDevice, c.stream));
+  project_patches(c, g, first, bindings, latent.data, prepared.reference);
+}
+
+Act project_input(nn::Ctx& c, const Grid& g, const Prepared& prepared, const ImageWeights& w, Bindings bindings,
+                  const Bf16* latent) {
+  auto h = c.alloc<Bf16>(g.rows(), Config::width);
   copy(c, h.slice(0, g.shape.text_rows), prepared.text);
-  w.first.bind(bindings).forward(c, patches, h.slice(g.shape.text_rows, g.image_rows()));
+  if (g.reference) copy(c, h.slice(g.shape.text_rows, g.ref_rows()), prepared.reference);
+  project_patches(c, g, w.first, bindings, latent, h.slice(g.target_begin(), g.image_rows()));
   return h;
 }
 
-void transform(nn::Ctx& c, Act h, const Block& b, Bindings bindings, const float2* rope, Input tvec) {
+void transform(nn::Ctx& c, Act h, const Block& b, Bindings bindings, AttentionLayout layout, Input tvec) {
   auto scratch = c.scope();
   const auto mod = c.alloc<Bf16>(1, k_block_mods * Config::width);
   copy(c, mod, tvec);
   nn::add_inplace(c, mod, {b.mod.get<Bf16>(bindings.base), 1, mod.cols});
-  attend(c, h, b, bindings, {.rope = rope}, mod.data);
+  attend(c, h, b, bindings, layout, mod.data);
   feed_forward(c, h, b, bindings, mod.data ? mod.data + 3 * Config::width : nullptr);
 }
 
@@ -401,7 +422,7 @@ void project_output(nn::Ctx& c, Act h, const Grid& g, const ImageWeights& w, Bin
     copy(c, mod.slice(i, 1), time);
     nn::add_inplace(c, mod.slice(i, 1), {weights ? weights + i * Config::width : nullptr, 1, Config::width});
   }
-  const auto x = normalized(c, h.slice(g.shape.text_rows, g.image_rows()), w.norm.get<float>(bindings.base), mod.data);
+  const auto x = normalized(c, h.slice(g.target_begin(), g.image_rows()), w.norm.get<float>(bindings.base), mod.data);
   const auto out = w.last.bind(bindings)(c, x);
   if (!c.is_measuring()) kernels::unpatchify(out.data, velocity, g.shape.height, g.shape.width, c.stream);
 }
@@ -421,6 +442,7 @@ struct Request {
   Prepared rest{};
   std::optional<Prepared> first;
   float2* rope = nullptr;
+  const flash::TokenRoute* routes = nullptr;
   int resident = 0;
 
   const Prepared& conditioning(LoraPass pass) const { return pass == LoraPass::first && first ? *first : rest; }
@@ -446,17 +468,19 @@ Workspaces measure(const Grid& g, const Conditioning& cond, const ConditioningWe
   const auto p = Prepared::allocate(persistent, g, steps);
   if (split) Prepared::allocate(persistent, g, steps);
   persistent.alloc<float2>(g.rows(), Config::head_dim / 2);
+  if (!cond.routing.empty()) persistent.alloc<flash::TokenRoute>(1, g.rows());
   prepare_rope(prepare, nullptr, g, axes);
   for (const auto pass : {LoraPass::rest, LoraPass::first}) {
     const Bindings bindings{nullptr, {loras, pass}};
     if (pass == LoraPass::rest || split) {
       prepare_time(prepare, p, conditioning, bindings, cond.timesteps);
       prepare_text(prepare, p, conditioning, bindings, nullptr, segments);
+      prepare_reference(prepare, g, p, image.first, bindings, cond.reference);
     }
     auto scope = evaluate.scope();
     auto h = project_input(evaluate, g, p, image, bindings, nullptr);
     for (const auto& block : blocks)
-      transform(evaluate, h, block, bindings, nullptr, p.projected_time.slice(0, 1));
+      transform(evaluate, h, block, bindings, {}, p.projected_time.slice(0, 1));
     project_output(evaluate, h, g, image, bindings, p.time.slice(0, 1), nullptr);
   }
   return {persistent.total_bytes(), prepare.total_bytes(), evaluate.total_bytes(), split};
@@ -534,11 +558,19 @@ Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t
   auto& state = *state_;
   gpu::DeviceGuard guard(state.device);
   perf::Range range("krea_prepare");
-  const auto g = grid(shape);
+  const auto g = grid(shape, !cond.reference.empty());
+  H3_CHECK(cond.reference.empty() || cond.reference.size() == std::size_t(shape.height) * shape.width * Config::latent_channels,
+           "Krea DiT: invalid reference latent shape");
+  H3_CHECK(cond.routing.empty() || (g.reference && cond.routing.size() == std::size_t(g.rows())),
+           "Krea DiT: invalid routing shape");
+  for (const auto& region : sets.regions)
+    H3_CHECK(region.joint.size() == std::size_t(g.rows()) && region.refiner.size() == std::size_t(shape.text_rows) &&
+                 region.layerwise.size() == region.refiner.size() * Config::text_layers,
+             "Krea DiT: invalid regional LoRA mask shape");
   auto loras = adapters::plan(state.linears, sets, state.uploader);
   std::vector<std::int32_t> segments(shape.text_rows + 1);
   for (int i = 0; i <= shape.text_rows; ++i) segments[i] = i * Config::text_layers;
-  const auto axes = kernels::rope_axes(g.patch_height, g.patch_width);
+  const auto axes = kernels::rope_axes(g.patch_height, g.patch_width, g.reference);
   const int steps = static_cast<int>(cond.timesteps.size());
   const auto work = measure(g, cond, state.conditioning, state.image, state.blocks, loras.weights, segments, axes);
   const auto stage_bytes = state.staging.layout.bytes();
@@ -574,6 +606,11 @@ Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t
     temporary.resize(prep_bytes);
     gpu::StreamSyncGuard drain(stream);
     loras.upload(state.uploader, stream);
+    if (!cond.routing.empty()) {
+      auto* routes = inputs.alloc<flash::TokenRoute>(1, g.rows()).data;
+      CUDA_CHECK(cudaMemcpyAsync(routes, cond.routing.data(), cond.routing.size_bytes(), cudaMemcpyHostToDevice, stream));
+      next->routes = routes;
+    }
     next->loras = std::move(loras.weights);
     state.staging.upload(temporary.at(0), stream, state.uploader);
     auto c = nn::Ctx::over(temporary.at(stage_bytes), prep_bytes - stage_bytes, stream);
@@ -588,6 +625,7 @@ Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t
       const auto& prepared = next->conditioning(pass);
       prepare_time(c, prepared, state.conditioning, bindings, cond.timesteps);
       prepare_text(c, prepared, state.conditioning, bindings, cond.context, segments);
+      prepare_reference(c, g, prepared, state.image.first, {state.image_buffer.at(0), bindings.loras}, cond.reference);
     };
     prepare(LoraPass::rest);
     if (next->first) prepare(LoraPass::first);
@@ -607,6 +645,14 @@ Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t
   return {resident, resident == Config::blocks ? all_resident_bytes : keep + streamed_base};
 }
 
+void Dit::release_request() {
+  auto& state = *state_;
+  gpu::DeviceGuard guard(state.device);
+  if (!state.request) return;
+  gpu::sync_setup(state.request->stream);
+  state.request.reset();
+}
+
 void Dit::evaluate(const Bf16* latent, Bf16* velocity, int timestep_index, LoraPass pass) {
   const auto& state = *state_;
   H3_CHECK(state.request && latent && velocity && timestep_index >= 0 && timestep_index < state.request->rest.time.rows,
@@ -620,6 +666,7 @@ void Dit::evaluate(const Bf16* latent, Bf16* velocity, int timestep_index, LoraP
   const Bindings image{state.image_buffer.at(0), loras};
   auto h = project_input(c, run.grid, prepared, state.image, image, latent);
   const auto tvec = prepared.projected_time.slice(timestep_index, 1);
+  const AttentionLayout layout{.rope = run.rope, .routing = {run.routes, run.routes}};
   const auto* base = static_cast<const std::byte*>(state.heap.base());
   std::optional<Ring> ring;
   if (!run.streamed.copies.empty()) {
@@ -627,10 +674,10 @@ void Dit::evaluate(const Bf16* latent, Bf16* velocity, int timestep_index, LoraP
     ring->prefetch();
   }
   for (int i = 0; i < run.resident; ++i)
-    transform(c, h, state.blocks[i], {base + std::size_t(i) * state.block_bytes, loras}, run.rope, tvec);
+    transform(c, h, state.blocks[i], {base + std::size_t(i) * state.block_bytes, loras}, layout, tvec);
   for (int i = run.resident; i < Config::blocks; ++i) {
     auto lease = ring->lease(i - run.resident);
-    transform(c, h, state.blocks[i], {lease.ptr, loras}, run.rope, tvec);
+    transform(c, h, state.blocks[i], {lease.ptr, loras}, layout, tvec);
     lease.release();
   }
   project_output(c, h, run.grid, state.image, image, prepared.time.slice(timestep_index, 1), velocity);

@@ -24,6 +24,18 @@ int guarded(std::string& error, Call&& call) {
 
 }
 
+namespace h3::engine {
+
+int render(h3_engine* engine, const h3_inputs* in, h3_outputs* out, const Edits* edits) {
+  if (!engine) return guarded(open_error, [] { throw std::runtime_error("h3_render: no engine"); });
+  return guarded(engine->error, [&] {
+    if (!in || !out) throw std::runtime_error("h3_render: inputs and outputs must not be NULL");
+    detail::render(*engine, *in, *out, edits);
+  });
+}
+
+}
+
 extern "C" {
 
 uint32_t h3_abi_version(void) { return H3_ABI_VERSION; }
@@ -50,11 +62,7 @@ int h3_set(h3_engine* engine, const char* const* options, int count) {
 }
 
 int h3_render(h3_engine* engine, const h3_inputs* inputs, h3_outputs* outputs) {
-  if (!engine) return guarded(open_error, [] { throw std::runtime_error("h3_render: no engine"); });
-  return guarded(engine->error, [&] {
-    if (!inputs || !outputs) throw std::runtime_error("h3_render: inputs and outputs must not be NULL");
-    h3::engine::detail::render(*engine, *inputs, *outputs);
-  });
+  return h3::engine::render(engine, inputs, outputs, nullptr);
 }
 
 void h3_close(h3_engine* engine) { delete engine; }

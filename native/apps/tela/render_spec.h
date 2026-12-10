@@ -6,7 +6,7 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "h3/engine.h"
-#include "models/krea/request.h"
+#include "engine/image_edit.h"
 
 #include <nlohmann/json.hpp>
 
@@ -43,7 +43,7 @@ struct RenderSpec {
   std::string prompt, prompt_neg, model, size, out;
   std::filesystem::path resolved_model;
   std::vector<std::string> refs, options;
-  models::krea::Edits edits;
+  engine::Edits edits;
   int width = 0, height = 0, frames = 0;
   std::optional<double> seconds;
   float cfg = 0.0f;
@@ -180,7 +180,7 @@ std::string find_option_value(std::span<const std::string> opts, std::string_vie
 void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_view value, SpecPolicy policy,
                       const engine::Family* family = nullptr, const MediaResolver* resolver = nullptr,
                       bool trusted_upload_path = false, std::string_view error_param = {});
-void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy policy,
+bool parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy policy,
                      const engine::Family* family = nullptr, const MediaResolver* resolver = nullptr,
                      bool require_prompt = true);
 void validate_spec_geometry(const RenderSpec& spec);

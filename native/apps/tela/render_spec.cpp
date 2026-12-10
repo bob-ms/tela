@@ -706,7 +706,7 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   spec.options.push_back(key + "=" + std::string(value));
 }
 
-void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy policy, const engine::Family* family,
+bool parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy policy, const engine::Family* family,
                      const MediaResolver* resolver, bool require_prompt) {
   if (!j.is_object()) throw BadRequest("JSON body must be an object");
   bool has_prompt = false;
@@ -756,6 +756,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
   }
   if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family))
     throw BadRequest("missing required string field 'prompt'", "prompt");
+  return has_prompt;
 }
 
 void validate_spec_geometry(const RenderSpec& spec) {

@@ -8,8 +8,9 @@
 
 namespace h3::models::krea::kernels {
 
-std::vector<float2> rope_axes(int patch_rows, int patch_cols);
-void rope(float2* table, const float2* axes, int text_rows, int patch_rows, int patch_cols, cudaStream_t stream);
+std::vector<float2> rope_axes(int patch_rows, int patch_cols, bool reference = false);
+void rope(float2* table, const float2* axes, int text_rows, int patch_rows, int patch_cols, cudaStream_t stream,
+          bool reference = false);
 void timestep(const float* time, __nv_bfloat16* out, int count, cudaStream_t stream);
 void patchify(const __nv_bfloat16* image, __nv_bfloat16* tokens, int height, int width, cudaStream_t stream);
 void unpatchify(const __nv_bfloat16* tokens, __nv_bfloat16* image, int height, int width, cudaStream_t stream);

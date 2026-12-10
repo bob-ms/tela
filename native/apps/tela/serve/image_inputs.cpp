@@ -1,6 +1,6 @@
 #include "serve/image_inputs.h"
 
-#include "models/krea/options.h"
+#include "engine/image_edit_parse.h"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +8,7 @@
 namespace h3::cli::serve_detail {
 namespace {
 
-constexpr std::array k_edit_fields{"regions", "characters", "description", "crop"};
+constexpr std::array k_edit_fields{"regions", "characters", "description", "crop", "routing"};
 
 bool is_edit_field(std::string_view key) { return std::ranges::find(k_edit_fields, key) != k_edit_fields.end(); }
 
@@ -87,7 +87,7 @@ void ImageInputs::bind(RenderSpec& spec, const MediaResolver& resolver, bool acc
     spec.refs.push_back(std::move(path));
     ++index;
   }
-  spec.edits = models::krea::parse_edits(fields_, spec.width, images_.size());
+  spec.edits = engine::parse_edits(fields_, spec.width, images_.size());
   bind_loras(spec.edits.regions, resolver, "regions");
   bind_loras(spec.edits.characters, resolver, "characters");
 }

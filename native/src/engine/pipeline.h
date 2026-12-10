@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,7 @@
 namespace h3::engine {
 
 struct Options;
+struct Edits;
 
 enum class OptionKind : std::uint8_t { flag, integer, number, text, model_asset, media_input, host_path };
 enum class HttpPolicy : std::uint8_t { deny, allow, bare_model_id, asset_id, upload_only };
@@ -81,6 +83,8 @@ struct RenderResult {
   std::size_t peak_bytes = 0;
 };
 
+int render(h3_engine* engine, const h3_inputs* in, h3_outputs* out, const Edits* edits);
+
 struct Pipeline {
   virtual ~Pipeline() = default;
   virtual ModelSpec spec() const = 0;
@@ -88,6 +92,9 @@ struct Pipeline {
   virtual void configure(const Options& opts, const gpu::Profile& profile, cudaStream_t stream,
                          h3_progress_fn fn, void* ctx) = 0;
   virtual RenderResult render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) = 0;
+  virtual RenderResult render_edit(const h3_inputs&, const Edits&, cudaStream_t, h3_progress_fn, void*) {
+    throw std::runtime_error("this checkpoint does not support structured image edits");
+  }
   virtual void free_vram(cudaStream_t stream) = 0;
   virtual void release_vram(cudaStream_t stream) noexcept {
     try {

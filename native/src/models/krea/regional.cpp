@@ -23,14 +23,14 @@ int grid_size(Grid grid) {
   return grid.rows * grid.cols;
 }
 
-Rect pixel_box(const RegionBox& box, Canvas canvas) {
+Rect pixel_box(const engine::RegionBox& box, Canvas canvas) {
   const double x = std::nearbyint(box.x * canvas.width), y = std::nearbyint(box.y * canvas.height);
   const double x1 = x + std::nearbyint(box.w * canvas.width), y1 = y + std::nearbyint(box.h * canvas.height);
   if (std::max(x1, y1) <= 1.0) return {x, y, x1, y1};
   return {x / canvas.width, y / canvas.height, std::min(1.0, x1 / canvas.width), std::min(1.0, y1 / canvas.height)};
 }
 
-std::vector<Rect> boxes_for(const Edits& edits, const Caption& caption, Canvas canvas) {
+std::vector<Rect> boxes_for(const engine::Edits& edits, const Caption& caption, Canvas canvas) {
   if (canvas.width <= 0 || canvas.height <= 0) throw std::runtime_error("Krea regional: invalid canvas");
   if (caption.clauses.empty() || caption.clauses.size() > 2) {
     throw std::runtime_error("Krea regional: expected one or two active clauses");
@@ -81,7 +81,7 @@ void visit_box(int start, Grid grid, Rect box, auto mark) {
 
 }
 
-std::vector<RegionMask> masks(const Edits& edits, const Caption& caption, Canvas canvas, Grid grid) {
+std::vector<RegionMask> masks(const engine::Edits& edits, const Caption& caption, Canvas canvas, Grid grid) {
   const int size = grid_size(grid);
   const auto boxes = boxes_for(edits, caption, canvas);
   std::vector<RegionMask> out;
@@ -119,7 +119,7 @@ std::vector<float> RegionMask::scales(int rows) const {
   return out;
 }
 
-Routing route(const Edits& edits, const Caption& caption, Canvas canvas, Grid grid, Sequence sequence) {
+Routing route(const engine::Edits& edits, const Caption& caption, Canvas canvas, Grid grid, Sequence sequence) {
   const int target_rows = grid_size(grid);
   const auto [text, scene, offset] = sequence;
   const auto length = std::int64_t(text) + scene + target_rows;

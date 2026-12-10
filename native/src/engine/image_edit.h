@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::models::krea {
+namespace h3::engine {
 
 struct RegionBox {
   double x, y, w, h;
@@ -42,6 +42,9 @@ struct Edits {
   std::string description;
   int crop = 0;
   std::vector<Character> characters;
+  bool routing = false;
+
+  bool empty() const noexcept { return regions.empty() && description.empty() && crop == 0 && characters.empty() && !routing; }
 };
 
 }
