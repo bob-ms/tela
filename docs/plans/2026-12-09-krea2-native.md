@@ -129,13 +129,16 @@ mean. The 16 Wan 2.1 mean/std (`comfy/latent_formats.py:729-775`) apply between 
   activation quantiser; H3 keeps its FP32 rounding.
 - In ComfyUI every LoRA'd int8 linear is dequantised, folded, and requantised with `scale='recalculate'` and
   stochastic rounding seeded by `string_to_seed(key)` (`comfy/ops.py:365-368, 1683`; `model_patcher.py:2037`).
-  tela seeds by `lora::seed_of`. Bit parity of LoRA'd linears is unreachable by construction.
+  D7 never requantises the int8 base; bit parity of LoRA'd linears is unreachable by construction.
 - LoRA spellings on vert (fixtures for the KeyPolicy): ReDiverse and Mercy are native
-  `diffusion_model.blocks.N.*.lora_A/B` (Mercy also the 4 txtfusion blocks); b3rt0 v10 is LoKr with direct
-  `lokr_w1/w2` and a per-module `.alpha` (scale 1.0); the folder also holds kohya `lora_down` with alpha,
-  `lora_unet_` names, and diffusers `transformer_blocks`/`text_fusion` with decomposed LoKr (`lokr_w2_a`). The
-  alias table to copy is `krea2_regional_multilora.py:199-219`. ComfyUI's scale is `strength * alpha / rank`, alpha
-  = rank when absent (`comfy/weight_adapter/lora.py:249-283`).
+  `diffusion_model.blocks.N.*.lora_A/B` (Mercy and identity edit also target all 4 txtfusion blocks).
+  Krea2-realism-V2 and b3rt0 v10_000002500 are direct LoKr (`lokr_w1/w2`) with a per-module `.alpha`.
+  ComfyUI ignores alpha for direct LoKr because it has no decomposed rank, so the scale is the requested strength
+  (0.8 and 1.0). In decomposed LoKr, alpha divides by the inner rank. The folder also holds Kohya `lora_down`
+  with alpha and `lora_unet_` names, and Diffusers `transformer_blocks`/`text_fusion` with decomposed LoKr
+  (`lokr_w2_a`). CliffNodes' aliases are in `krea2_regional_multilora.py:203-228`, including the top-level aliases.
+  For ordinary LoRA, ComfyUI scales by `strength * alpha / rank` and uses alpha = rank when the per-module
+  tensor is absent (`comfy/weight_adapter/lora.py:249-283`). Safetensors training metadata is not a module alpha.
 - Identity-edit LoRA `krea2_identity_edit_v1_2` (1.8 GB) at 0.68 in both regional and face pass.
 
 ### Regional (`Krea2RegionalMultiLoRAV12`, CliffNodes)
@@ -263,12 +266,15 @@ error.
   Every parity test also accepts `noise=<file.safetensors>`, so none depends on D6. Seed 0 is a seed: the CLI and
   serve distinguish an explicitly supplied 0 from an absent seed, with a regression test.
 - **D7. LoRAs are branches on one base.** Linears table: 28 blocks x 8 and 4 txtfusion blocks x 8
-  as int8 linears, plus the bf16 top-level linears as shadow-fold targets; a KeyPolicy with the fixtures above.
+  as int8 linears, plus the bf16 top-level linears and `txtfusion.projector` as shadow-fold targets; a KeyPolicy
+  with the fixtures above.
   Every LoRA, the identity edit included, runs as a branch on the one int8 base: the stage-0 budget leaves no
   room for a second, folded 11.3 GiB copy on the 4070, and refolding or re-uploading it when a chain moves between
   the scene and regional costs at least 4.4 s each way over that card's link. The identity edit's r256 factors
   (1.70 GiB) cost about 7% more linear FLOPs at 19k tokens. Its stochastic-rounding gap to ComfyUI's fold is
-  measured against the P2 bar in stage 2. The ReDiverse step window is a branch attached for pass 1 only.
+  measured against the P2 bar in stage 2. `Dit::prepare` takes `LoraSets {shared, first_only}` and budgets both
+  sets once. The sampler selects `LoraPass::first` before the seam and `LoraPass::rest` after it; the timestep index
+  is global across the two passes. ReDiverse belongs only in `first_only`.
 - **D8. Region LoRAs are masked branches.** `lora/branch` gains a per-row scale vector applied in the up
   epilogue, for both LoRA and LoKr (`apply_kron` and the up epilogue take one scalar today,
   `lora/branch.cu:251-265, 573-621`): on target rows the region's exclusive mask times its strength, zero on text
@@ -352,7 +358,7 @@ error.
 
   | Component | Bar | Source |
   |---|---|---|
-  | TE taps | 0.038824 / 0.999256 | P4, the upstream BF16 encoder file vs the FP8 file ComfyUI runs (see below) |
+  | TE taps | 0.038824 / 0.999256 / 13.51611 | P4, the upstream BF16 encoder file vs the FP8 file ComfyUI runs (see below) |
   | Plain DiT forward | 0.058687 / 0.998277 / 1.35156 | P1 and P5 spread |
   | LoRA'd DiT forward | 0.074232 / 0.997248 / 1.37305 | P2 spread |
   | VAE encode, decode | no tela path further from FP32 than ComfyUI BF16 | P4; raw 5090 outputs kept in `bars/raw-vae/` |
@@ -361,7 +367,8 @@ error.
   The TE oracle is deterministic (P5 spread 1.2e-6), so its spread cannot be a bar for any implementation that
   does not compute in FP32 from FP8-dequantised weights. The TE bar is instead the distance between Krea's two
   published encoder weightings, run by stock ComfyUI: a tela TE no further from the oracle than the upstream
-  BF16 file is. D2 measured 0.0059 (BF16) and 0.0302 (INT8 ConvRot); INT8 is accepted for the TE only if the
+  BF16 file is. The test uses `metrics.P4.te_bf16_original.scene`, not `observed_spread.te` (P5). D2 measured
+  0.0059 (BF16) and 0.0302 (INT8 ConvRot); INT8 is accepted for the TE only if the
   DiT forward fed with its taps still meets the DiT bar, which D4 checks. The image bar is loose because 9-12
   steps amplify any forward difference (R1): a frame bar of 15.8 dB catches a broken pipeline, not a subtly
   wrong one, so end-to-end parity gates on the per-step DiT dumps and on Rob's eye.
@@ -436,8 +443,11 @@ Moving the card to an x16 slot would cut every stall and cold load by about four
 ### Stage 1. The scene (gen `generate` on `sickollie`)
 
 D2 (scene encoder), D3 decode, D4, D5 with the ReDiverse seam, D7 branches (ReDiverse, realism, Mercy, b3rt0).
-Gate: parity on the stage-0 goldens plus a b3rt0 golden, dumps on both sides of the seam; warm and cold timings
-on the 4070 beside ComfyUI-4070's for the same graph; memory bounded across ten requests with changing LoRAs.
+Gate: parity on the stage-0 goldens plus `stage1/b3rt0` (1.0) and `stage1/mercy` (1.4) forwards on the same K1
+2816x1584 seed-7 input, one character adapter at a time without ReDiverse, captured on the leased 5090 under
+stage 0's arithmetic flags and compared to the same frozen `dit_lora` bar. Dumps on both sides of the seam;
+warm and cold timings on the 4070 beside ComfyUI-4070's for the same graph; memory bounded across ten
+requests with changing LoRAs.
 
 Then: the 4070 tenant goes live (below); gen moves the scene step (one segment: it reads nothing else).
 

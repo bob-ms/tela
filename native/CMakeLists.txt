@@ -354,6 +354,7 @@ endif()
 h3_apply_warnings(h3_h3_pipeline)
 
 add_library(h3_krea_dit STATIC
+  src/models/krea/adapters.cpp
   src/models/krea/dit.cpp
   src/models/krea/quantization.cpp
   src/models/krea/kernels/dit.cu
@@ -583,6 +584,7 @@ if(H3_TESTS)
   h3_add_test(cpu engine_serve tests/cpu/engine_serve.cpp h3_engine httplib::httplib)
   target_sources(test_engine_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu krea_quantization tests/cpu/krea_quantization.cpp h3_krea_dit)
+  h3_add_test(cpu krea_lora tests/cpu/krea_lora.cpp h3_krea_dit)
   h3_add_test(cpu krea_serve tests/cpu/krea_serve.cpp h3_engine httplib::httplib)
   h3_add_test(cpu krea_sampler tests/cpu/krea_sampler.cpp h3_krea_pipeline)
   target_sources(test_krea_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
@@ -680,6 +682,7 @@ if(H3_TESTS)
   h3_add_test(l1 kernels_linear_int8_golden tests/l1/kernels_linear_int8_golden.cpp h3_kernels)
   h3_add_test(l1 kernels_norm_golden tests/l1/kernels_norm_golden.cpp h3_kernels)
   h3_add_test(l1 krea_dit_forward tests/l1/krea_dit_forward.cpp h3_krea_dit)
+  h3_add_test(l1 krea_dit_lora_forward tests/l1/krea_dit_lora_forward.cpp h3_krea_dit)
   h3_add_test(l1 krea_te_taps tests/l1/krea_te_taps.cpp h3_krea_pipeline)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)

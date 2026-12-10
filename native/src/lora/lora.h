@@ -46,6 +46,7 @@ struct Alias {
   std::string target_key;
   int row_offset = 0;
   bool swap_up_halves = false;
+  bool exact_rows = false;
 };
 
 struct KeyPolicy {
@@ -53,6 +54,7 @@ struct KeyPolicy {
   std::optional<Alias> (*alias)(const void* ctx, std::string_view raw_key) = nullptr;
   bool (*is_overlay)(const void* ctx, std::string_view tensor_name) = nullptr;
   bool (*is_external_adapter)(const void* ctx, std::string_view tensor_name) = nullptr;
+  bool use_metadata_alpha = true;
 };
 
 struct Factors {

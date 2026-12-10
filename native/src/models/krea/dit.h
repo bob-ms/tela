@@ -19,6 +19,17 @@ struct Conditioning {
   std::span<const float> timesteps;
 };
 
+struct Lora {
+  std::filesystem::path path;
+  float strength = 1.f;
+};
+
+enum class LoraPass { rest, first };
+
+struct LoraSets {
+  std::span<const Lora> shared, first_only;
+};
+
 struct Residency {
   int resident_blocks = 0;
   std::size_t peak_bytes = 0;
@@ -31,8 +42,10 @@ class Dit {
   Dit(const Dit&) = delete;
   Dit& operator=(const Dit&) = delete;
 
-  Residency prepare(ForwardShape shape, const Conditioning& cond, std::size_t vram_budget_bytes, cudaStream_t stream);
-  void evaluate(const __nv_bfloat16* latent, __nv_bfloat16* velocity, int step);
+  // Acquire both sets in prepare; crossing the seam only selects which factors to use.
+  Residency prepare(ForwardShape shape, const Conditioning& cond, std::size_t vram_budget_bytes, cudaStream_t stream,
+                    const LoraSets& loras = {});
+  void evaluate(const __nv_bfloat16* latent, __nv_bfloat16* velocity, int timestep_index, LoraPass pass = LoraPass::rest);
 
  private:
   struct State;

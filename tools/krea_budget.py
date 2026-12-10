@@ -27,7 +27,7 @@ LORAS = {
     "identity edit v1.2 (LoRA r256)": "loras/Krea 2/krea2_identity_edit_v1_2.safetensors",
     "ReDiverse (LoRA r32)": "loras/Krea 2/rediverse/krea-2-rediverse-comfy.safetensors",
     "realism V2 (LoKr)": "loras/Krea 2/style/Krea2-realism-V2.safetensors",
-    "b3rt0 v10 (LoKr)": "loras/Krea 2/character/b3rt0/b3rt0_lokr_v10_000003000.safetensors",
+    "b3rt0 v10 (LoKr)": "loras/Krea 2/character/b3rt0/b3rt0_lokr_v10_000002500.safetensors",
     "Mercy (LoRA)": "loras/Krea 2/character/mercy_OW_krea2_sickollie.safetensors",
 }
 

@@ -26,8 +26,7 @@ nlohmann::json te_bar(const fs::path& path) {
   if (!fs::exists(path)) return {};
   std::ifstream in(path);
   const auto report = nlohmann::json::parse(in);
-  if (!report.contains("observed_spread") || !report["observed_spread"].contains("te")) return {};
-  return report["observed_spread"]["te"];
+  return report.at("metrics").at("P4").at("te_bf16_original").at("scene");
 }
 
 bool measure(std::string_view mode, const fs::path& model, const h3::TensorView& oracle,

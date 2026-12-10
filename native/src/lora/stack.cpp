@@ -97,7 +97,7 @@ struct TargetMatch {
   const Linear* linear = nullptr;
   int row_offset = 0;
   bool swap_up_halves = false;
-  bool from_alias = false;
+  bool sliced_alias = false;
 };
 
 struct StemGroup {
@@ -141,8 +141,8 @@ struct PlannedItem {
   std::vector<const Entry*> entries;
 };
 
-void check_out_rows(const std::string& where, int actual, const Linear& lin, int row_offset, bool from_alias) {
-  if (from_alias) {
+void check_out_rows(const std::string& where, int actual, const Linear& lin, int row_offset, bool sliced_alias) {
+  if (sliced_alias) {
     if (row_offset < 0 || actual < 1 || std::int64_t(row_offset) + actual > lin.rows)
       throw std::runtime_error(where + "sliced rows " + std::to_string(actual) + " at row_offset " +
                                std::to_string(row_offset) + " exceeds [" + std::to_string(lin.rows) + ", " +
@@ -203,7 +203,7 @@ TargetMatch resolve_target(std::string_view raw_stem, const std::unordered_map<s
     if (!alias && canonical != raw_stem) alias = policy.alias(policy.ctx, raw_stem);
     if (alias)
       if (const Linear* lin = lookup_linear(by_key, alias->target_key))
-        return {lin, alias->row_offset, alias->swap_up_halves, true};
+        return {lin, alias->row_offset, alias->swap_up_halves, !alias->exact_rows};
   }
   return {};
 }
@@ -252,7 +252,7 @@ void parse_lora_entry(const std::string& where, const Safetensors& map, const St
     throw std::runtime_error(where + "lora_A is " + format_shape(va.shape) + ", expected [rank, " +
                              std::to_string(lin.cols) + "]");
   const int rank_in = int(va.shape[0]), rank_out = int(vb.shape[1]);
-  check_out_rows(where, int(vb.shape[0]), lin, g.target.row_offset, g.target.from_alias);
+  check_out_rows(where, int(vb.shape[0]), lin, g.target.row_offset, g.target.sliced_alias);
   if (g.has(KeyRole::lora_mid)) {
     const TensorView& vm = map.at(g.at(KeyRole::lora_mid));
     check_tucker_1x1(where, g.at(KeyRole::lora_mid), vm);
@@ -318,7 +318,7 @@ void parse_kron_entry(const std::string& where, const Safetensors& map, const St
     throw std::runtime_error(where + "LoKr input cols mismatch");
   const std::int64_t kron_rows = std::int64_t(e.r1) * e.r2;
   if (kron_rows <= 0 || kron_rows > lin.rows) throw std::runtime_error(where + "LoKr output rows exceed linear");
-  check_out_rows(where, int(kron_rows), lin, g.target.row_offset, g.target.from_alias);
+  check_out_rows(where, int(kron_rows), lin, g.target.row_offset, g.target.sliced_alias);
   if (e.swap_up_halves && (kron_rows % 2 != 0))
     throw std::runtime_error(where + "LoKr swap_up_halves requires even output rows");
   const double alpha_sc = (dim > 0 && tensor_alpha) ? (*tensor_alpha / double(dim)) : 1.0;
@@ -356,7 +356,7 @@ void parse_loha_entry(const std::string& where, const Safetensors& map, const St
       throw std::runtime_error(where + "LoHa shape mismatch");
     out_rows = int(w1a.shape[0]); e.loha_r1 = int(w1b.shape[0]); e.loha_r2 = int(w2b.shape[0]);
   }
-  check_out_rows(where, out_rows, lin, g.target.row_offset, g.target.from_alias);
+  check_out_rows(where, out_rows, lin, g.target.row_offset, g.target.sliced_alias);
   const double alpha_sc = tensor_alpha ? (*tensor_alpha / double(e.loha_r1)) : 1.0;
   e.kind = AdapterKind::loha;
   e.out_rows = out_rows;
@@ -579,7 +579,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     const File& file = files[file_idx];
     if (!std::isfinite(file.strength)) throw std::runtime_error(file.path.string() + ": non-finite LoRA strength");
     const Safetensors& map = stack.maps.emplace_back(file.path);
-    const std::optional<double> meta_alpha = detail::metadata_alpha(map, file.path);
+    const auto meta_alpha = policy.use_metadata_alpha ? detail::metadata_alpha(map, file.path) : std::nullopt;
     FileStats& st = stack.stats[file_idx];
     bool claimed_by_policy = false;
 
@@ -700,7 +700,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
           const TensorView& vd = map.at(g.at(KeyRole::diff));
           check_2d_dtype(where, g.at(KeyRole::diff), vd);
           if (vd.shape[1] != lin.cols) throw std::runtime_error(where + "diff cols mismatch");
-          check_out_rows(where, int(vd.shape[0]), lin, g.target.row_offset, g.target.from_alias);
+          check_out_rows(where, int(vd.shape[0]), lin, g.target.row_offset, g.target.sliced_alias);
           e.kind = AdapterKind::diff; e.out_rows = int(vd.shape[0]); e.scale = file.strength; e.t0 = g.at(KeyRole::diff);
         }
         if (g.has(KeyRole::dora_scale)) {
@@ -723,7 +723,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
           reject_branch_kernel("bias .diff_b");
           if (!is_adapter_dtype(vb.dtype) || vb.shape.size() != 1 || vb.shape[0] < 1)
             throw std::runtime_error(where + "diff_b '" + bn + "' must be 1-D float/FP8");
-          check_out_rows(where, int(vb.shape[0]), lin, g.target.row_offset, g.target.from_alias);
+          check_out_rows(where, int(vb.shape[0]), lin, g.target.row_offset, g.target.sliced_alias);
           if (g.target.swap_up_halves && (vb.shape[0] % 2 != 0))
             throw std::runtime_error(where + "diff_b swap_up_halves requires even length");
           stack.impl->bias_by_target[bare_target].push_back(
