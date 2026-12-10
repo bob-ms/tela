@@ -84,8 +84,12 @@ __device__ __forceinline__ void copy_head(T* dst, const T* src, int lane, T* dst
   }
 }
 
-template <int D, class T>
-__device__ __forceinline__ float rope_elem(const float* frow, const float2* s_rope, int p, int d) {
+__device__ __forceinline__ float rope_elem(const float* frow, const float2* s_rope, int p, int d, bool adjacent) {
+  if (adjacent && d < 2 * p) {
+    const float2 cs = s_rope[d / 2];
+    const float angle = (d & 1) ? cs.y : -cs.y;
+    return fmaf(frow[d ^ 1], angle, frow[d] * cs.x);
+  }
   if (d < p) {
     const float2 cs = s_rope[d];
     return fmaf(frow[d], cs.x, -(frow[d + p] * cs.y));
@@ -146,6 +150,7 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
   T* ptr = reinterpret_cast<T*>(is_q ? a.q : a.k) + std::size_t(r) * r_stride + std::size_t(h) * h_stride;
   T* kv_dst = (!is_q && a.kv_out != nullptr) ? (reinterpret_cast<T*>(a.kv_out) + (std::size_t(h) * a.kv_rows + r) * D) : nullptr;
 
+  const float* weights_f32 = is_q ? a.q_norm_f32 : a.k_norm_f32;
   if (!is_q && a.norm == Norm::none && !has_rope) {
     if (kv_dst != nullptr) copy_head<D, T>(kv_dst, ptr, lane);
     return;
@@ -169,6 +174,9 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
       const float2 wv = Tr::to_f2(reinterpret_cast<const Vec2*>(is_q ? a.q_norm : a.k_norm)[lane]);
       x0 = x0 * inv * wv.x;
       x1 = x1 * inv * wv.y;
+    } else if (a.norm == Norm::rms_weight_f32) {
+      x0 = Tr::to_f(Tr::from_f(x0 * inv * weights_f32[2 * lane]));
+      x1 = Tr::to_f(Tr::from_f(x1 * inv * weights_f32[2 * lane + 1]));
     }
     if (!has_rope) {
       const Vec2 out = Tr::from_f2(x0, x1);
@@ -180,8 +188,8 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
     fmem[warp][2 * lane + 1] = x1;
     __syncwarp();
     const int p = a.rope_pairs;
-    const Vec2 out = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 2 * lane),
-                                 rope_elem<D, T>(fmem[warp], s_rope, p, 2 * lane + 1));
+    const Vec2 out = Tr::from_f2(rope_elem(fmem[warp], s_rope, p, 2 * lane, a.adjacent_rope),
+                                 rope_elem(fmem[warp], s_rope, p, 2 * lane + 1, a.adjacent_rope));
     reinterpret_cast<Vec2*>(ptr)[lane] = out;
     if (kv_dst != nullptr) reinterpret_cast<Vec2*>(kv_dst)[lane] = out;
   } else if constexpr (D == 128) {
@@ -211,6 +219,12 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
       x1 = x1 * inv * wf0.y;
       x2 = x2 * inv * wf1.x;
       x3 = x3 * inv * wf1.y;
+    } else if (a.norm == Norm::rms_weight_f32) {
+      const float4 w = reinterpret_cast<const float4*>(weights_f32)[lane];
+      x0 = Tr::to_f(Tr::from_f(x0 * inv * w.x));
+      x1 = Tr::to_f(Tr::from_f(x1 * inv * w.y));
+      x2 = Tr::to_f(Tr::from_f(x2 * inv * w.z));
+      x3 = Tr::to_f(Tr::from_f(x3 * inv * w.w));
     }
     if (!has_rope) {
       uint2 out;
@@ -229,10 +243,10 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
     const int p = a.rope_pairs;
     uint2 out;
     auto* op = reinterpret_cast<Vec2*>(&out);
-    op[0] = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane),
-                        rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane + 1));
-    op[1] = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane + 2),
-                        rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane + 3));
+    op[0] = Tr::from_f2(rope_elem(fmem[warp], s_rope, p, 4 * lane, a.adjacent_rope),
+                        rope_elem(fmem[warp], s_rope, p, 4 * lane + 1, a.adjacent_rope));
+    op[1] = Tr::from_f2(rope_elem(fmem[warp], s_rope, p, 4 * lane + 2, a.adjacent_rope),
+                        rope_elem(fmem[warp], s_rope, p, 4 * lane + 3, a.adjacent_rope));
     reinterpret_cast<uint2*>(ptr)[lane] = out;
     if (kv_dst != nullptr) reinterpret_cast<uint2*>(kv_dst)[lane] = out;
   } else {
@@ -263,6 +277,7 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
         float x = vals[i];
         if (a.norm == Norm::rms) x *= inv;
         else if (a.norm == Norm::rms_weight) x = x * inv * Tr::to_f(w[d]);
+        else if (a.norm == Norm::rms_weight_f32) x = Tr::to_f(Tr::from_f(x * inv * weights_f32[d]));
         fmem[warp][d] = x;
       }
     }
@@ -270,11 +285,13 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
     if (has_rope) {
       const int p = a.rope_pairs;
       for (int j = lane; j < p; j += 32) {
+        const int lo = a.adjacent_rope ? 2 * j : j;
+        const int hi = a.adjacent_rope ? lo + 1 : j + p;
         const float2 cs = s_rope[j];
-        const float x1 = fmem[warp][j];
-        const float x2 = fmem[warp][j + p];
-        bmem[warp][j] = Tr::from_f(x1 * cs.x - x2 * cs.y);
-        bmem[warp][j + p] = Tr::from_f(x2 * cs.x + x1 * cs.y);
+        const float x1 = fmem[warp][lo];
+        const float x2 = fmem[warp][hi];
+        bmem[warp][lo] = Tr::from_f(x1 * cs.x - x2 * cs.y);
+        bmem[warp][hi] = Tr::from_f(x2 * cs.x + x1 * cs.y);
       }
       for (int d = 2 * p + lane; d < D; d += 32) bmem[warp][d] = Tr::from_f(fmem[warp][d]);
     } else {
@@ -356,7 +373,7 @@ constexpr int smem_bytes_for =
 template <int D, int warps>
 constexpr int min_ctas_for = (D == 64) ? 2 : ((D == 72 && warps == 8) ? 1 : (warps == 4 ? 2 : 1));
 
-template <int D, int warps, bool is_causal, class T>
+template <int D, int warps, bool is_causal, class T, bool gated = false>
 __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_kernel(Args a, int max_tiles) {
   using Tr = Traits<T>;
   using Vec2 = typename Tr::Vec2;
@@ -629,24 +646,33 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     if (ql >= seg_len) continue;
     const int qg = seg_begin + ql;
     const float inv = l[rr] > 0.f ? (1.f / l[rr]) : 0.f;
-    T* dst = o_ptr + std::size_t(qg) * (a.q_heads * D) + std::size_t(h) * D + 2 * t4;
+    const auto row_col = std::size_t(qg) * (a.q_heads * D) + std::size_t(h) * D + 2 * t4;
+    T* dst = o_ptr + row_col;
 #pragma unroll
     for (int nt = 0; nt < out_ntiles; ++nt) {
-      *reinterpret_cast<Vec2*>(dst + nt * 8) = Tr::from_f2(o[nt][2 * rr] * inv, o[nt][2 * rr + 1] * inv);
+      const auto value = Tr::from_f2(o[nt][2 * rr] * inv, o[nt][2 * rr + 1] * inv);
+      if constexpr (gated) {
+        const auto* gate = a.sigmoid_gate + row_col + nt * 8;
+        const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gate));
+        const auto s = __floats2bfloat162_rn(1.f / (1.f + expf(-g.x)), 1.f / (1.f + expf(-g.y)));
+        *reinterpret_cast<Vec2*>(dst + nt * 8) = __hmul2(value, s);
+      } else {
+        *reinterpret_cast<Vec2*>(dst + nt * 8) = value;
+      }
     }
   }
 }
 
-template <int D, int warps, bool is_causal, class T>
+template <int D, int warps, bool is_causal, class T, bool gated = false>
 void launch_attend(const Args& a, cudaStream_t stream) {
   constexpr int bytes = smem_bytes_for<D, warps>;
-  if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, T>, true>(bytes);
+  if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, T, gated>, true>(bytes);
   constexpr int Br = warps * 16;
   const int segs = (a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1;
   const int max_tiles = (a.rows + segs * (Br - 1)) / Br;
   if (max_tiles <= 0) return;
   const dim3 grid(max_tiles, a.q_heads);
-  attend_kernel<D, warps, is_causal, T><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
+  attend_kernel<D, warps, is_causal, T, gated><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -664,6 +690,9 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
 
   // D<=72 uses 8 warps (Br=128) when 2 CTAs fit in SMEM; D=128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM at 0 spills.
   if constexpr (D == 128) {
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      if (a.sigmoid_gate) return launch_attend<D, 4, false, T, true>(a, stream);
+    }
     if (a.mask == Mask::causal) launch_attend<128, 4, true, T>(a, stream);
     else launch_attend<128, 4, false, T>(a, stream);
     return;
@@ -713,6 +742,10 @@ void attend(const Args& args, cudaStream_t stream) {
   H3_CHECK(args.norm != Norm::rms_weight || (args.q_norm && args.k_norm),
            "flash::attend: Norm::rms_weight requires q_norm and k_norm");
   H3_CHECK(args.kv_rows >= 0, "flash::attend: negative kv_rows");
+  H3_CHECK(args.norm != Norm::rms_weight_f32 || (args.q_norm_f32 && args.k_norm_f32),
+           "flash::attend: Norm::rms_weight_f32 requires float q and k weights");
+  H3_CHECK(!args.sigmoid_gate || (args.dtype == Dtype::bf16 && args.head_dim == 128 && args.mask == Mask::full),
+           "flash::attend: sigmoid gating requires full BF16 attention with head_dim 128");
   H3_CHECK(args.kv_row_stride >= 0 && args.kv_head_stride >= 0, "flash::attend: negative kv stride");
   Args normalized = args;
   if (normalized.kv_rows <= 0) normalized.kv_rows = normalized.rows;

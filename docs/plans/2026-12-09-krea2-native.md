@@ -45,12 +45,13 @@ A stage that finds one of these wrong corrects this section in the same commit.
 ### DiT (`comfy/ldm/krea2/model.py`, `SingleStreamDiT`)
 
 - Detected by `txtfusion.projector.weight` (`comfy/model_detection.py:1077-1088`).
-- Single stream: 28 blocks over `[text ; refs ; image]`. Width 6144, 48 query heads and 12 KV heads of 128 (GQA
+- Single stream: 28 blocks over `[text ; image ; refs]`. Width 6144, 48 query heads and 12 KV heads of 128 (GQA
   4:1), SwiGLU hidden 16384, patch 2, 16 latent channels (`first` is Linear 64 -> 6144).
 - Block (`model.py:169-218`): `tvec = tproj(tmlp(t))` (6 x 6144) plus a per-block `mod.lin`, chunked into
   prescale, preshift, pregate, postscale, postshift, postgate.
   `x += pregate * Attn((1+prescale) RMSNorm(x) + preshift)`; `x += postgate * MLP((1+postscale) RMSNorm(x) +
-  postshift)`. Gates are raw.
+  postshift)`. Gates are raw. All Krea RMSNorms (`model.py:20-31`) use eps 1e-5, apply `1 + scale` in fp32,
+  then round to the activation dtype.
 - Attention (`model.py:62-106`): bias-free wq, wk, wv, wo and a per-token `gate` linear; per-head RMSNorm on q
   and k (eps 1e-5, weight `1 + scale` computed in fp32) before RoPE; output `wo(attn * sigmoid(gate(x)))`; scale
   `128^-0.5`.
@@ -59,11 +60,14 @@ A stage that finds one of these wrong corrects this section in the same commit.
   row, col) of the patch grid; reference i at axis-0 index i+1.
 - Timestep (`comfy/ldm/flux/layers.py:42-56`): 256-dim `[cos, sin]` of `1000 sigma exp(-ln(10000) k / 128)`;
   `tmlp` Linear 256->6144 (+bias), GELU-tanh, Linear; `tproj` GELU-tanh, Linear 6144->36864.
-- Text fusion (`model.py:130-166`): per token, the 12 tapped encoder states are a length-12 sequence through 2
-  layerwise blocks (20 heads of 128, SwiGLU 6912, no RoPE), a Linear 12->1 across layers, 2 refiner blocks over
-  the tokens, then RMSNorm(2560) -> Linear 2560->6144 -> GELU-tanh -> Linear.
-- Head (`model.py:221-231`): `(scale, shift)` from the raw `tmlp` output plus `last.lin`; `Linear 6144->64((1+scale)
-  RMSNorm(x) + shift)`.
+- Text fusion (`model.py:130-166`): unpack `[B, tokens, 12 * 2560]` to `[B, tokens, 12, 2560]`. The 12 tapped
+  states for each token form an independent sequence through 2 layerwise blocks (20 heads of 128, SwiGLU 6912,
+  no RoPE), then a Linear 12->1 across layers. Two refiner blocks attend over the text tokens, followed by
+  RMSNorm(2560) -> Linear 2560->6144 -> GELU-tanh -> Linear.
+- Head (`model.py:221-231`): `(scale, shift)` from the raw `tmlp` output plus `last.modulation.lin`;
+  `Linear 6144->64((1+scale) RMSNorm(x) + shift)`. Patchification circular-pads the right and bottom edges
+  to a multiple of 2 and the
+  unpatchified velocity is cropped back to the original latent size.
 - Output is the velocity: `x0 = x - sigma v` (CONST, `comfy/model_sampling.py:90-92`).
 
 ### Sampling
@@ -119,8 +123,10 @@ mean. The 16 Wan 2.1 mean/std (`comfy/latent_formats.py:729-775`) apply between 
   `model.diffusion_model.`): 256 linears int8 with F32 `weight_scale [rows,1]`, declared once in
   `__metadata__._quantization_metadata` (format_version 1.0, every entry `int8_tensorwise`, convrot, group 256),
   with no per-layer `.comfy_quant`. comfy_kitchen's Hadamard (`tensor/int8_utils.py:11-37`) is H4^⊗4/16, the same
-  matrix as tela's `convrot.cuh`, and both quantise activations per token: **the format is compatible; the loader
-  is new.**
+  matrix as tela's `convrot.cuh`. Both quantise activations per token, but Comfy's CUDA quantiser rounds the
+  rotated value, divisor and quotient to BF16 before rounding to INT8 (`int8_linear.cu`,
+  `quant_div_float_to_float`). It keeps the GEMM's row scale in FP32. Krea uses this rounding in tela's plain
+  activation quantiser; H3 keeps its FP32 rounding.
 - In ComfyUI every LoRA'd int8 linear is dequantised, folded, and requantised with `scale='recalculate'` and
   stochastic rounding seeded by `string_to_seed(key)` (`comfy/ops.py:365-368, 1683`; `model_patcher.py:2037`).
   tela seeds by `lora::seed_of`. Bit parity of LoRA'd linears is unreachable by construction.

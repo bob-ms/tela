@@ -126,6 +126,7 @@ struct CodedBuf {
 std::size_t coded_bytes(Input input, int rows, int cols);
 CodedBuf coded_at(void* memory, int rows, int cols);
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream);
+Coded quantize_bf16(const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream);
 Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory, cudaStream_t stream);
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);

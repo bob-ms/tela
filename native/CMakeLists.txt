@@ -353,13 +353,22 @@ if(_h3_cg_dir)
 endif()
 h3_apply_warnings(h3_h3_pipeline)
 
+add_library(h3_krea_dit STATIC
+  src/models/krea/dit.cpp
+  src/models/krea/quantization.cpp
+  src/models/krea/kernels/dit.cu
+)
+target_link_libraries(h3_krea_dit PUBLIC h3_nn h3_vram)
+target_include_directories(h3_krea_dit SYSTEM PRIVATE third_party)
+h3_apply_warnings(h3_krea_dit)
+
 add_library(h3_krea_pipeline STATIC
   src/models/krea/options.cpp
   src/models/krea/pipeline.cpp
   src/models/krea/sampler.cpp
   src/models/krea/text.cpp
 )
-target_link_libraries(h3_krea_pipeline PUBLIC h3_engine_util h3_qwen3vl)
+target_link_libraries(h3_krea_pipeline PUBLIC h3_engine_util h3_qwen3vl h3_krea_dit)
 target_include_directories(h3_krea_pipeline SYSTEM PRIVATE third_party)
 target_compile_definitions(h3_krea_pipeline PRIVATE H3_STATIC)
 h3_apply_warnings(h3_krea_pipeline)
@@ -573,6 +582,7 @@ if(H3_TESTS)
   h3_add_test(cpu engine_request tests/cpu/engine_request.cpp h3_engine)
   h3_add_test(cpu engine_serve tests/cpu/engine_serve.cpp h3_engine httplib::httplib)
   target_sources(test_engine_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
+  h3_add_test(cpu krea_quantization tests/cpu/krea_quantization.cpp h3_krea_dit)
   h3_add_test(cpu krea_serve tests/cpu/krea_serve.cpp h3_engine httplib::httplib)
   h3_add_test(cpu krea_sampler tests/cpu/krea_sampler.cpp h3_krea_pipeline)
   target_sources(test_krea_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
@@ -628,6 +638,8 @@ if(H3_TESTS)
   h3_add_test(l1 kernels_conv_convolve tests/l0/kernels_conv_convolve.cpp h3_kernels)
   h3_add_test(l0 kernels_conv_prepare tests/l0/kernels_conv_prepare.cpp h3_kernels)
   h3_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp h3_kernels h3_dit)
+  h3_add_test(l0 flash_adjacent tests/l0/flash_adjacent.cpp h3_kernels)
+  h3_add_test(l0 krea_kernels tests/l0/krea_kernels.cpp h3_krea_dit)
   h3_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp h3_kernels)
   h3_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp h3_kernels h3_dit)
   h3_add_test(l0 kernels_linear_bf16 tests/l0/kernels_linear_bf16.cu h3_kernels)
@@ -667,6 +679,7 @@ if(H3_TESTS)
   h3_add_test(l1 kernels_linear_bf16_golden tests/l1/kernels_linear_bf16_golden.cu h3_kernels)
   h3_add_test(l1 kernels_linear_int8_golden tests/l1/kernels_linear_int8_golden.cpp h3_kernels)
   h3_add_test(l1 kernels_norm_golden tests/l1/kernels_norm_golden.cpp h3_kernels)
+  h3_add_test(l1 krea_dit_forward tests/l1/krea_dit_forward.cpp h3_krea_dit)
   h3_add_test(l1 krea_te_taps tests/l1/krea_te_taps.cpp h3_krea_pipeline)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)

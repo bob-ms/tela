@@ -1,0 +1,544 @@
+#include "models/krea/dit.h"
+
+#include "core/arena.h"
+#include "core/check.h"
+#include "core/heap.h"
+#include "core/perf.h"
+#include "kernels/norm/norm.h"
+#include "models/common/vram.h"
+#include "models/krea/config.h"
+#include "models/krea/kernels/dit.h"
+#include "models/krea/quantization.h"
+#include "nn/flash.h"
+#include "nn/linear.h"
+#include "nn/norm.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <format>
+#include <limits>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace h3::models::krea {
+namespace {
+
+using Bf16 = __nv_bfloat16;
+using Act = nn::Tensor<Bf16>;
+using Input = nn::Tensor<const Bf16>;
+using Rms = nn::RmsNorm<Bf16, float>;
+using Format = linear::Format;
+constexpr int k_block_mods = 6;
+constexpr int k_chunk_rows = 1024;
+constexpr int k_ring_slots = 2;
+
+struct Parameter {
+  std::size_t offset = 0;
+  template <class T>
+  const T* get(const std::byte* base) const { return base ? reinterpret_cast<const T*>(base + offset) : nullptr; }
+};
+
+struct Matrix {
+  Parameter codes, scale, bias;
+  int rows, cols;
+  Format format;
+  bool has_bias;
+
+  nn::Linear bind(const std::byte* base) const {
+    linear::Weight w{.codes = const_cast<std::byte*>(codes.get<std::byte>(base)),
+                     .scale = format == Format::int8 ? const_cast<float*>(scale.get<float>(base)) : nullptr,
+                     .bias = has_bias ? bias.get<Bf16>(base) : nullptr, .rows = rows, .cols = cols};
+    return {.w = w, .format = format};
+  }
+};
+
+struct Source {
+  Parameter dst;
+  ByteSource file;
+  std::vector<float> normalized;
+
+  ByteSource bytes() const {
+    if (normalized.empty()) return file;
+    return {reinterpret_cast<const std::byte*>(normalized.data()), normalized.size() * sizeof(float), nullptr, 0};
+  }
+};
+
+struct Pack {
+  const Safetensors& file;
+  std::string prefix;
+  Bump layout = Bump::measure();
+  std::vector<Source> sources{};
+
+  Parameter tensor(std::string_view suffix, Dtype dtype, std::initializer_list<std::int64_t> shape) {
+    const auto& view = expect_tensor(file, prefix + std::string(suffix), dtype, shape);
+    layout.alloc<std::byte>(view.bytes);
+    const Parameter dst{layout.offset - view.bytes};
+    sources.push_back({dst, file.slice(view), {}});
+    return dst;
+  }
+
+  Parameter norm(std::string_view suffix, int cols) {
+    const auto name = prefix + std::string(suffix);
+    expect_tensor(file, name, Dtype::bf16, {cols});
+    auto values = read_as<float>(file, name);
+    for (auto& v : values) v += 1.f;
+    const auto bytes = values.size() * sizeof(float);
+    layout.alloc<std::byte>(bytes);
+    const Parameter dst{layout.offset - bytes};
+    sources.push_back({dst, {}, std::move(values)});
+    return dst;
+  }
+
+  Matrix linear(const std::string& name, int rows, int cols, Format format, bool bias = false) {
+    const bool int8 = format == Format::int8;
+    return {tensor(name + ".weight", int8 ? Dtype::i8 : Dtype::bf16, {rows, cols}),
+            int8 ? tensor(name + ".weight_scale", Dtype::f32, {rows, 1}) : Parameter{},
+            bias ? tensor(name + ".bias", Dtype::bf16, {rows}) : Parameter{}, rows, cols, format, bias};
+  }
+
+  void read(std::byte* base, PinnedUploader& uploader) const {
+    std::vector<HostCopy> copies;
+    copies.reserve(sources.size());
+    for (const auto& source : sources) copies.push_back({base + source.dst.offset, source.bytes()});
+    uploader.read_host_batch(copies);
+  }
+
+  void upload(std::byte* base, cudaStream_t stream, PinnedUploader& uploader) const {
+    std::vector<DevCopy> copies;
+    copies.reserve(sources.size());
+    for (const auto& source : sources) copies.push_back({base + source.dst.offset, source.bytes()});
+    uploader.upload_batch(copies, stream);
+    uploader.drain();
+  }
+};
+
+struct Block {
+  Matrix wq, wk, wv, wo, gate, up, swiglu_gate, down;
+  Parameter q_norm, k_norm, pre_norm, post_norm, mod;
+
+  static Block layout(Pack& p, const std::string& name, int width, int kv_width, int hidden, bool modulated) {
+    const auto attn = name + ".attn.", mlp = name + ".mlp.";
+    return {p.linear(attn + "wq", width, width, Format::int8), p.linear(attn + "wk", kv_width, width, Format::int8),
+            p.linear(attn + "wv", kv_width, width, Format::int8), p.linear(attn + "wo", width, width, Format::int8),
+            p.linear(attn + "gate", width, width, Format::int8), p.linear(mlp + "up", hidden, width, Format::int8),
+            p.linear(mlp + "gate", hidden, width, Format::int8), p.linear(mlp + "down", width, hidden, Format::int8),
+            p.norm(attn + "qknorm.qnorm.scale", Config::head_dim), p.norm(attn + "qknorm.knorm.scale", Config::head_dim),
+            p.norm(name + ".prenorm.scale", width), p.norm(name + ".postnorm.scale", width),
+            modulated ? p.tensor(name + ".mod.lin", Dtype::bf16, {k_block_mods * width}) : Parameter{}};
+  }
+};
+
+struct ImageWeights {
+  Matrix first, last;
+  Parameter norm, mod;
+
+  static ImageWeights layout(Pack& p) {
+    return {p.linear("first", Config::width, Config::patch_dim, Format::bf16, true),
+            p.linear("last.linear", Config::patch_dim, Config::width, Format::bf16, true),
+            p.norm("last.norm.scale", Config::width), p.tensor("last.modulation.lin", Dtype::bf16, {2, Config::width})};
+  }
+};
+
+struct ConditioningWeights {
+  std::array<Block, Config::text_blocks> layerwise, refiner;
+  Matrix t_in, t_out, t_proj, text_in, text_out;
+  Parameter text_norm, projector;
+
+  static std::array<Block, Config::text_blocks> blocks(Pack& p, std::string_view kind) {
+    auto block = [&](int i) {
+      return Block::layout(p, std::format("txtfusion.{}_blocks.{}", kind, i), Config::text_width,
+                           Config::text_width, Config::text_swiglu_width, false);
+    };
+    return {block(0), block(1)};
+  }
+
+  static ConditioningWeights layout(Pack& p) {
+    return {blocks(p, "layerwise"), blocks(p, "refiner"),
+            p.linear("tmlp.0", Config::width, Config::timestep_dim, Format::bf16, true),
+            p.linear("tmlp.2", Config::width, Config::width, Format::bf16, true),
+            p.linear("tproj.1", k_block_mods * Config::width, Config::width, Format::bf16, true),
+            p.linear("txtmlp.1", Config::width, Config::text_width, Format::bf16, true),
+            p.linear("txtmlp.3", Config::width, Config::width, Format::bf16, true),
+            p.norm("txtmlp.0.scale", Config::text_width), p.tensor("txtfusion.projector.weight", Dtype::bf16,
+                                                                 {1, Config::text_layers})};
+  }
+};
+
+struct Grid {
+  ForwardShape shape;
+  int patch_height, patch_width;
+  int image_rows() const { return patch_height * patch_width; }
+  int rows() const { return shape.text_rows + image_rows(); }
+};
+
+Grid grid(ForwardShape shape) {
+  H3_CHECK(shape.height > 0 && shape.width > 0 && shape.text_rows > 0, "Krea DiT: invalid forward shape");
+  Grid result{shape, (shape.height - 1) / Config::patch + 1, (shape.width - 1) / Config::patch + 1};
+  constexpr int k_rows_max = std::numeric_limits<int>::max() / Config::width;
+  H3_CHECK(std::int64_t(result.patch_height) * result.patch_width + shape.text_rows <= k_rows_max &&
+               shape.text_rows <= k_rows_max / Config::text_layers,
+           "Krea DiT: too many tokens");
+  return result;
+}
+
+struct AttentionLayout {
+  const float2* rope = nullptr;
+  const std::int32_t* segments = nullptr;
+  int segment_count = 1;
+};
+
+Act normalized(nn::Ctx& c, Input x, const float* weight, const Bf16* mod) {
+  auto out = Rms{weight, Config::norm_eps}(c, x);
+  if (mod && !c.is_measuring()) kernels::affine(out.data, mod, mod + x.cols, x.rows, x.cols, c.stream);
+  return out;
+}
+
+void residual(nn::Ctx& c, Act h, Act y, const Bf16* mod) {
+  if (c.is_measuring()) return;
+  if (mod) kernels::gated_residual(h.data, y.data, mod + 2 * h.cols, h.rows, h.cols, c.stream);
+  else nn::add_inplace(c, h, y);
+}
+
+nn::CodedTensor quantize(nn::Ctx& c, Input x) {
+  const auto ws = c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, x.rows, x.cols));
+  if (!c.is_measuring()) linear::int8::quantize_bf16(x.data, x.rows, x.cols, ws.data, c.stream);
+  auto coded = nn::CodedTensor::at(Format::int8, linear::Path::base, ws.data, x.rows, x.cols);
+  coded.plain = x;
+  return coded;
+}
+
+void attend(nn::Ctx& c, Act h, const Block& b, const std::byte* base, AttentionLayout layout, const Bf16* mod) {
+  auto scope = c.scope();
+  auto attended = c.alloc<Bf16>(h.rows, h.cols);
+  {
+    auto scratch = c.scope();
+    auto q = c.alloc<Bf16>(h.rows, b.wq.rows), k = c.alloc<Bf16>(h.rows, b.wk.rows);
+    auto v = c.alloc<Bf16>(h.rows, b.wv.rows), gate = c.alloc<Bf16>(h.rows, b.gate.rows);
+    {
+      auto inputs = c.scope();
+      const auto x = normalized(c, h, b.pre_norm.get<float>(base), mod);
+      const auto wq = b.wq.bind(base);
+      const auto coded = quantize(c, x);
+      wq.forward_coded(c, coded, q);
+      b.wk.bind(base).forward_coded(c, coded, k);
+      b.wv.bind(base).forward_coded(c, coded, v);
+      b.gate.bind(base).forward_coded(c, coded, gate);
+    }
+    flash::Args args{.q = q.data, .k = k.data, .v = v.data, .row_stride = q.cols, .head_stride = Config::head_dim,
+                     .rows = h.rows, .q_heads = q.cols / Config::head_dim, .kv_heads = k.cols / Config::head_dim,
+                     .head_dim = Config::head_dim, .rope = layout.rope, .rope_pairs = layout.rope ? Config::head_dim / 2 : 0,
+                     .mask = flash::Mask::full, .segments = layout.segments, .segment_count = layout.segment_count,
+                     .out = attended.data, .kv_row_stride = k.cols, .adjacent_rope = true, .sigmoid_gate = gate.data};
+    args.qk_norm(b.q_norm.get<float>(base), b.k_norm.get<float>(base), Config::norm_eps);
+    nn::attend(c, args);
+  }
+  const auto wo = b.wo.bind(base);
+  for (int r = 0; r < h.rows; r += k_chunk_rows) {
+    const int n = std::min(k_chunk_rows, h.rows - r);
+    auto scratch = c.scope();
+    auto update = c.alloc<Bf16>(n, h.cols);
+    wo.forward_coded(c, quantize(c, attended.slice(r, n)), update);
+    residual(c, h.slice(r, n), update, mod);
+  }
+}
+
+void feed_forward(nn::Ctx& c, Act h, const Block& b, const std::byte* base, const Bf16* mod) {
+  const auto gate = b.swiglu_gate.bind(base), up = b.up.bind(base), down = b.down.bind(base);
+  for (int r = 0; r < h.rows; r += k_chunk_rows) {
+    auto scratch = c.scope();
+    const int n = std::min(k_chunk_rows, h.rows - r);
+    const auto dst = h.slice(r, n);
+    auto activated = c.alloc<Bf16>(n, gate.out_features());
+    {
+      auto expand = c.scope();
+      const auto x = normalized(c, dst, b.post_norm.get<float>(base), mod);
+      const auto coded = quantize(c, x);
+      auto u = c.alloc<Bf16>(n, up.out_features());
+      gate.forward_coded(c, coded, activated);
+      up.forward_coded(c, coded, u);
+      if (!c.is_measuring()) kernels::swiglu(activated.data, u.data, n, u.cols, c.stream);
+    }
+    auto update = c.alloc<Bf16>(n, h.cols);
+    down.forward_coded(c, quantize(c, activated), update);
+    residual(c, dst, update, mod);
+  }
+}
+
+void copy(nn::Ctx& c, Act to, Input from) {
+  H3_CHECK(to.bytes() == from.bytes(), "Krea DiT: activation copy size mismatch");
+  if (!c.is_measuring()) CUDA_CHECK(cudaMemcpyAsync(to.data, from.data, from.bytes(), cudaMemcpyDeviceToDevice, c.stream));
+}
+
+struct Prepared {
+  Act text, time, projected_time;
+  float2* rope;
+
+  static Prepared allocate(nn::Ctx& c, const Grid& g, int steps) {
+    return {c.alloc<Bf16>(g.shape.text_rows, Config::width), c.alloc<Bf16>(steps, Config::width),
+            c.alloc<Bf16>(steps, k_block_mods * Config::width), c.alloc<float2>(g.rows(), Config::head_dim / 2).data};
+  }
+};
+
+void prepare_rope(nn::Ctx& c, float2* table, const Grid& g, std::span<const float2> axes) {
+  auto scope = c.scope();
+  const auto buffer = c.alloc_ws(axes.size_bytes());
+  if (c.is_measuring()) return;
+  CUDA_CHECK(cudaMemcpyAsync(buffer.data, axes.data(), axes.size_bytes(), cudaMemcpyHostToDevice, c.stream));
+  kernels::rope(table, static_cast<const float2*>(buffer.data), g.shape.text_rows, g.patch_height, g.patch_width, c.stream);
+}
+
+void gelu(nn::Ctx& c, Act x) {
+  if (!c.is_measuring()) norm::gelu_tanh(x.data, x.numel(), c.stream);
+}
+
+void prepare_time(nn::Ctx& c, const Prepared& prepared, const ConditioningWeights& w, const std::byte* base,
+                  std::span<const float> times) {
+  auto scope = c.scope();
+  const int steps = static_cast<int>(times.size());
+  const auto input = c.alloc<Bf16>(steps, Config::timestep_dim);
+  const auto device_times = c.alloc<float>(1, steps);
+  if (!c.is_measuring()) {
+    CUDA_CHECK(cudaMemcpyAsync(device_times.data, times.data(), times.size_bytes(), cudaMemcpyHostToDevice, c.stream));
+    kernels::timestep(device_times.data, input.data, steps, c.stream);
+  }
+  const auto h = w.t_in.bind(base)(c, input);
+  gelu(c, h);
+  w.t_out.bind(base).forward(c, h, prepared.time);
+  copy(c, h, prepared.time);
+  gelu(c, h);
+  w.t_proj.bind(base).forward(c, h, prepared.projected_time);
+}
+
+void prepare_text(nn::Ctx& c, const Prepared& prepared, const ConditioningWeights& w, const std::byte* base,
+                  const Bf16* context, std::span<const std::int32_t> segments) {
+  auto scope = c.scope();
+  const int rows = prepared.text.rows;
+  auto text = c.alloc<Bf16>(rows, Config::text_width);
+  {
+    auto taps_scope = c.scope();
+    auto taps = c.alloc<Bf16>(rows * Config::text_layers, Config::text_width);
+    copy(c, taps, {context, taps.rows, taps.cols});
+    auto segs = c.alloc<std::int32_t>(1, static_cast<int>(segments.size()));
+    if (!c.is_measuring()) CUDA_CHECK(cudaMemcpyAsync(segs.data, segments.data(), segments.size_bytes(),
+                                                      cudaMemcpyHostToDevice, c.stream));
+    for (const auto& b : w.layerwise) {
+      attend(c, taps, b, base, {.segments = segs.data, .segment_count = rows}, nullptr);
+      feed_forward(c, taps, b, base, nullptr);
+    }
+    if (!c.is_measuring()) kernels::project_text(taps.data, w.projector.get<Bf16>(base), text.data, rows, c.stream);
+  }
+  for (const auto& b : w.refiner) {
+    attend(c, text, b, base, {}, nullptr);
+    feed_forward(c, text, b, base, nullptr);
+  }
+  text = Rms{w.text_norm.get<float>(base), Config::norm_eps}(c, text);
+  const auto h = w.text_in.bind(base)(c, text);
+  gelu(c, h);
+  w.text_out.bind(base).forward(c, h, prepared.text);
+}
+
+Act project_input(nn::Ctx& c, const Grid& g, const Prepared& prepared, const ImageWeights& w, const std::byte* base,
+                  const Bf16* latent) {
+  auto h = c.alloc<Bf16>(g.rows(), Config::width);
+  auto scratch = c.scope();
+  auto patches = c.alloc<Bf16>(g.image_rows(), Config::patch_dim);
+  if (!c.is_measuring()) kernels::patchify(latent, patches.data, g.shape.height, g.shape.width, c.stream);
+  copy(c, h.slice(0, g.shape.text_rows), prepared.text);
+  w.first.bind(base).forward(c, patches, h.slice(g.shape.text_rows, g.image_rows()));
+  return h;
+}
+
+void transform(nn::Ctx& c, Act h, const Block& b, const std::byte* base, const float2* rope, Input tvec) {
+  auto scratch = c.scope();
+  const auto mod = c.alloc<Bf16>(1, k_block_mods * Config::width);
+  copy(c, mod, tvec);
+  nn::add_inplace(c, mod, {b.mod.get<Bf16>(base), 1, mod.cols});
+  attend(c, h, b, base, {.rope = rope}, mod.data);
+  feed_forward(c, h, b, base, mod.data ? mod.data + 3 * Config::width : nullptr);
+}
+
+void project_output(nn::Ctx& c, Act h, const Grid& g, const ImageWeights& w, const std::byte* base, Input time,
+                    Bf16* velocity) {
+  auto scope = c.scope();
+  const auto mod = c.alloc<Bf16>(2, Config::width);
+  const auto weights = w.mod.get<Bf16>(base);
+  for (int i = 0; i < 2; ++i) {
+    copy(c, mod.slice(i, 1), time);
+    nn::add_inplace(c, mod.slice(i, 1), {weights ? weights + i * Config::width : nullptr, 1, Config::width});
+  }
+  const auto x = normalized(c, h.slice(g.shape.text_rows, g.image_rows()), w.norm.get<float>(base), mod.data);
+  const auto out = w.last.bind(base)(c, x);
+  if (!c.is_measuring()) kernels::unpatchify(out.data, velocity, g.shape.height, g.shape.width, c.stream);
+}
+
+Safetensors open_checkpoint(const std::filesystem::path& path) {
+  Safetensors checkpoint(path);
+  quantization::validate(checkpoint);
+  return checkpoint;
+}
+
+struct Request {
+  Grid grid;
+  cudaStream_t stream;
+  Arena inputs, scratch, ring_buffer;
+  Pieces streamed;
+  Prepared prepared{};
+  int resident = 0;
+
+  std::size_t bytes() const { return inputs.capacity() + scratch.capacity() + ring_buffer.capacity(); }
+};
+
+}
+
+struct Dit::State {
+  int device;
+  Safetensors checkpoint;
+  std::string prefix;
+  Heap heap;
+  PinnedUploader uploader{"krea_weights"};
+  Pack io;
+  ImageWeights image;
+  Arena image_buffer;
+  std::size_t block_bytes = 0;
+  std::array<Block, Config::blocks> blocks{};
+  std::unique_ptr<Request> request;
+
+  State(const std::filesystem::path& path, int device_id)
+      : device(device_id), checkpoint(open_checkpoint(path)),
+        prefix(checkpoint.has("txtfusion.projector.weight") ? "" : "model.diffusion_model."),
+        io{checkpoint, prefix}, image(ImageWeights::layout(io)) {}
+
+  void read_blocks() {
+    for (int i = 0; i < Config::blocks; ++i) {
+      Pack pack{checkpoint, prefix};
+      blocks[i] = Block::layout(pack, std::format("blocks.{}", i), Config::width,
+                                Config::kv_heads * Config::head_dim, Config::swiglu_width, true);
+      const auto bytes = round_up(pack.layout.bytes(), heap.ensure_granularity());
+      if (i == 0) {
+        block_bytes = bytes;
+        heap.reserve(bytes * Config::blocks);
+        heap.reserve_host(bytes * Config::blocks);
+      }
+      H3_CHECK(bytes == block_bytes, "Krea DiT: inconsistent block layout");
+      heap.alloc_unmapped(bytes);
+      pack.read(heap.host_mut_at(std::size_t(i) * block_bytes), uploader);
+    }
+  }
+};
+
+Dit::Dit(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
+
+Dit::~Dit() {
+  gpu::NothrowDeviceGuard device(state_->device);
+  if (state_->request) gpu::drain_stream(state_->request->stream);
+  state_.reset();
+}
+
+std::unique_ptr<Dit> Dit::load(const std::filesystem::path& path, int device) {
+  gpu::DeviceGuard guard(device);
+  auto state = std::make_unique<State>(path, device);
+  state->read_blocks();
+  return std::unique_ptr<Dit>(new Dit(std::move(state)));
+}
+
+Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t cap, cudaStream_t stream) {
+  H3_CHECK(cond.context && !cond.timesteps.empty() && cond.timesteps.size() <= std::numeric_limits<int>::max() &&
+               std::ranges::all_of(cond.timesteps, [](float t) { return std::isfinite(t); }),
+           "Krea DiT: missing context or invalid timesteps");
+  auto& state = *state_;
+  gpu::DeviceGuard guard(state.device);
+  perf::Range range("krea_prepare");
+  const auto g = grid(shape);
+  Pack staging{state.checkpoint, state.prefix};
+  const auto conditioning = ConditioningWeights::layout(staging);
+  std::vector<std::int32_t> segments(shape.text_rows + 1);
+  for (int i = 0; i <= shape.text_rows; ++i) segments[i] = i * Config::text_layers;
+  const auto axes = kernels::rope_axes(g.patch_height, g.patch_width);
+  const int steps = static_cast<int>(cond.timesteps.size());
+  auto persistent = nn::Ctx::measure(), prepare = nn::Ctx::measure(), evaluate = nn::Ctx::measure();
+  const auto p = Prepared::allocate(persistent, g, steps);
+  prepare_time(prepare, p, conditioning, nullptr, cond.timesteps);
+  prepare_text(prepare, p, conditioning, nullptr, nullptr, segments);
+  prepare_rope(prepare, p.rope, g, axes);
+  auto h = project_input(evaluate, g, p, state.image, nullptr, nullptr);
+  transform(evaluate, h, state.blocks[0], nullptr, nullptr, p.projected_time.slice(0, 1));
+  project_output(evaluate, h, g, state.image, nullptr, p.time.slice(0, 1), nullptr);
+  const auto prep_bytes = staging.layout.bytes() + prepare.total_bytes();
+  const auto work_bytes = evaluate.total_bytes();
+  const auto ring_bytes = k_ring_slots * state.block_bytes;
+  const auto fixed = persistent.total_bytes() + state.io.layout.bytes();
+  std::array<std::size_t, Config::blocks> layers;
+  layers.fill(state.block_bytes);
+  const auto owned = state.heap.mapped() + state.image_buffer.capacity() + (state.request ? state.request->bytes() : 0);
+  const auto resident_budget = vram::usable_bytes(state.device, owned, cap);
+  const auto all_resident_bytes = state.heap.used() + fixed + std::max(prep_bytes, work_bytes);
+  const auto streamed_base = fixed + std::max(prep_bytes, work_bytes + ring_bytes);
+  H3_CHECK(all_resident_bytes <= resident_budget || streamed_base <= resident_budget,
+           "Krea DiT: VRAM budget cannot hold the requested scratch and weight ring");
+  const int resident = all_resident_bytes <= resident_budget ? Config::blocks :
+                       vram::fit_resident(resident_budget - streamed_base, layers);
+  const auto keep = std::size_t(resident) * state.block_bytes;
+  if (state.request) gpu::sync_setup(state.request->stream);
+  state.request.reset();
+  state.heap.set_resident(keep, stream);
+  auto next = std::make_unique<Request>(Request{g, stream, {}, {}, {}, {}, {}, resident});
+  next->inputs.resize(persistent.total_bytes());
+  auto inputs = nn::Ctx::over(next->inputs.at(0), next->inputs.capacity(), stream);
+  next->prepared = Prepared::allocate(inputs, g, steps);
+  if (state.image_buffer.capacity() == 0) {
+    state.image_buffer.resize(state.io.layout.bytes());
+    state.io.upload(state.image_buffer.at(0), stream, state.uploader);
+  }
+  {
+    Arena temporary;
+    temporary.resize(prep_bytes);
+    gpu::StreamSyncGuard drain(stream);
+    staging.upload(temporary.at(0), stream, state.uploader);
+    auto c = nn::Ctx::over(temporary.at(staging.layout.bytes()), prepare.total_bytes(), stream);
+    prepare_time(c, next->prepared, conditioning, temporary.at(0), cond.timesteps);
+    prepare_text(c, next->prepared, conditioning, temporary.at(0), cond.context, segments);
+    prepare_rope(c, next->prepared.rope, g, axes);
+    gpu::sync_setup(stream);
+    drain.dismiss();
+  }
+  state.uploader.release_staging();
+  next->scratch.resize(work_bytes);
+  if (next->resident < Config::blocks) {
+    next->ring_buffer.resize(ring_bytes);
+    next->streamed.slot_bytes = state.block_bytes;
+    for (int i = next->resident; i < Config::blocks; ++i)
+      next->streamed.copies.push_back(state.heap.host_copies(std::size_t(i) * state.block_bytes, state.block_bytes));
+  }
+  state.request = std::move(next);
+  return {resident, resident == Config::blocks ? all_resident_bytes : keep + streamed_base};
+}
+
+void Dit::evaluate(const Bf16* latent, Bf16* velocity, int step) {
+  const auto& state = *state_;
+  H3_CHECK(state.request && latent && velocity && step >= 0 && step < state.request->prepared.time.rows,
+           "Krea DiT: evaluate requires prepared inputs and a valid step");
+  gpu::DeviceGuard guard(state.device);
+  const auto& run = *state.request;
+  perf::Range range("dit_step");
+  auto c = nn::Ctx::over(run.scratch.at(0), run.scratch.capacity(), run.stream);
+  auto h = project_input(c, run.grid, run.prepared, state.image, state.image_buffer.at(0), latent);
+  const auto tvec = run.prepared.projected_time.slice(step, 1);
+  const auto* base = static_cast<const std::byte*>(state.heap.base());
+  std::optional<Ring> ring;
+  if (!run.streamed.copies.empty()) {
+    ring.emplace(run.streamed, k_ring_slots, run.ring_buffer.at(0), run.stream, &state_->uploader);
+    ring->prefetch();
+  }
+  for (int i = 0; i < run.resident; ++i)
+    transform(c, h, state.blocks[i], base + std::size_t(i) * state.block_bytes, run.prepared.rope, tvec);
+  for (int i = run.resident; i < Config::blocks; ++i) {
+    auto lease = ring->lease(i - run.resident);
+    transform(c, h, state.blocks[i], lease.ptr, run.prepared.rope, tvec);
+    lease.release();
+  }
+  project_output(c, h, run.grid, state.image, state.image_buffer.at(0), run.prepared.time.slice(step, 1), velocity);
+}
+
+}

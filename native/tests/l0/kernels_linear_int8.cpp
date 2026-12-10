@@ -1,6 +1,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "int8_oracle.h"
+#include "models/krea/config.h"
 #include "kernels/linear/linear.h"
 #include "test_gpu_utils.h"
 
@@ -105,6 +106,53 @@ void test_linear(Rng& rng) {
               std::string(shape.name) + " m=" + std::to_string(m) + ": error above the INT8 floor");
     }
   }
+}
+
+void test_krea_shape(Rng& rng, const Shape& shape) {
+  const Weights weights(rng, shape.n, shape.k);
+  const Errors errors = score(weights, shape, 67, rng, {}, shape.name);
+  require(errors.ours <= k_floor_margin * errors.floor, std::string(shape.name) + ": error above the INT8 floor");
+}
+
+void test_krea(Rng& rng) {
+  using C = models::krea::Config;
+  test_krea_shape(rng, {"krea q/gate/wo", C::width, C::width, false});
+  test_krea_shape(rng, {"krea k/v", C::kv_heads * C::head_dim, C::width, false});
+  test_krea_shape(rng, {"krea mlp gate/up", C::swiglu_width, C::width, false});
+  test_krea_shape(rng, {"krea mlp down", C::width, C::swiglu_width, false});
+  test_krea_shape(rng, {"krea txtfusion attention", C::text_width, C::text_width, false});
+  test_krea_shape(rng, {"krea txtfusion gate/up", C::text_swiglu_width, C::text_width, false});
+  test_krea_shape(rng, {"krea txtfusion down", C::text_width, C::text_swiglu_width, false});
+}
+
+void check_bf16_rounding(int cols) {
+  using Bf16 = __nv_bfloat16;
+  std::vector<Bf16> input(cols);
+  for (int c = 0; c < cols; ++c) input[c] = Bf16(float((c * 2531 + c / 100) % 317 - 150) / 64.f);
+  const DeviceBuf<Bf16> device(input);
+  DeviceBuf<std::byte> ws(linear::int8::coded_bytes(linear::Input::plain, 1, cols));
+  const auto coded = linear::int8::quantize_bf16(device.ptr, 1, cols, ws.ptr, nullptr);
+  const auto got = test_gpu::download_vec<std::int8_t>(coded.codes, cols);
+  const auto rotated = oracle::rotate(test_gpu::to_f64(input.data(), input.size()));
+  double peak = 0.;
+  for (const double x : rotated) peak = std::max(peak, std::abs(x));
+  const float scale = static_cast<float>(peak) * (1.f / 127.f);
+  const float denominator = float(Bf16(scale));
+  const float actual_scale = test_gpu::download_vec<float>(coded.scale, 1).front();
+  require(std::abs(actual_scale - scale) <= scale * 1.2e-7f, "ConvRot keeps the output scale in FP32");
+  for (int c = 0; c < cols; ++c) {
+    const float rounded = float(Bf16(float(Bf16(float(rotated[c]))) / denominator));
+    const auto expected = static_cast<std::int8_t>(std::clamp(std::nearbyint(rounded), -128.f, 127.f));
+    require(got[c] == expected, "ConvRot rounds to BF16 at width " + std::to_string(cols) + ", column " + std::to_string(c));
+  }
+}
+
+void test_bf16_rounding() {
+  using C = models::krea::Config;
+  check_bf16_rounding(C::width);
+  check_bf16_rounding(C::swiglu_width);
+  check_bf16_rounding(C::text_width);
+  check_bf16_rounding(C::text_swiglu_width);
 }
 
 struct Round {
@@ -259,6 +307,8 @@ void test_fast_shapes(Rng& rng) {
 }
 
 int main(int argc, char** argv) {
+  if (argc > 1 && std::string_view(argv[1]) == "--rounding")
+    return test_gpu::run("int8 BF16 rounding", test_bf16_rounding);
   const bool fast = argc > 1 && std::string_view(argv[1]) == "--fast";
   return test_gpu::run("kernels_linear_int8", [fast] {
     Rng rng(20261127);
@@ -272,5 +322,7 @@ int main(int argc, char** argv) {
     std::printf("  bit-lock %016llx\n", static_cast<unsigned long long>(hash));
     require(hash == k_locked_hash, "bit-lock: this build's outputs differ from the locked ones");
     test_linear(rng);
+    test_krea(rng);
+    test_bf16_rounding();
   });
 }

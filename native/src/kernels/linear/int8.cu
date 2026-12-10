@@ -75,6 +75,8 @@ struct Activations {
   }
   __device__ void operator()(int row, int col, int cols, float (&v)[16]) const { load_impl<true>(row, col, cols, v); }
 };
+struct Bf16Activations : Activations {};
+
 struct Weights {
   const float* w;
   __device__ void operator()(int row, int col, int cols, float (&v)[16]) const {
@@ -102,12 +104,19 @@ __device__ __forceinline__ std::uint32_t pack_s8x4_fast(float a, float b, float 
   return __byte_perm(lo, hi, 0x5410);
 }
 
-__device__ __forceinline__ void store_q16_cs(const float (&v)[16], float inv_scale, std::int8_t* dst) {
+__device__ __forceinline__ float round_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+
+template <bool Bf16Round = false>
+__device__ __forceinline__ void store_q16_cs(const float (&v)[16], float quant_factor, std::int8_t* dst) {
+  auto scaled = [&](int i) {
+    if constexpr (Bf16Round) return fminf(127.f, fmaxf(-128.f, round_bf16(__fdividef(round_bf16(v[i]), quant_factor))));
+    else return v[i] * quant_factor;
+  };
   const uint4 packed = make_uint4(
-      pack_s8x4_fast(v[0] * inv_scale, v[1] * inv_scale, v[2] * inv_scale, v[3] * inv_scale),
-      pack_s8x4_fast(v[4] * inv_scale, v[5] * inv_scale, v[6] * inv_scale, v[7] * inv_scale),
-      pack_s8x4_fast(v[8] * inv_scale, v[9] * inv_scale, v[10] * inv_scale, v[11] * inv_scale),
-      pack_s8x4_fast(v[12] * inv_scale, v[13] * inv_scale, v[14] * inv_scale, v[15] * inv_scale));
+      pack_s8x4_fast(scaled(0), scaled(1), scaled(2), scaled(3)),
+      pack_s8x4_fast(scaled(4), scaled(5), scaled(6), scaled(7)),
+      pack_s8x4_fast(scaled(8), scaled(9), scaled(10), scaled(11)),
+      pack_s8x4_fast(scaled(12), scaled(13), scaled(14), scaled(15)));
   l2::store_f32x4_cs(reinterpret_cast<float*>(dst), *reinterpret_cast<const float4*>(&packed));
 }
 
@@ -127,7 +136,7 @@ __global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2
   for (int p = 0; p < Passes; ++p) {
     const int g = hw + p * k_hw;
     if (g >= n_groups) continue;
-    if constexpr (std::is_same_v<Load, Activations> && Passes > 4) load.template load_impl<false>(row, g * group + 16 * t, cols, v[p]);
+    if constexpr (std::is_base_of_v<Activations, Load> && Passes > 4) load.template load_impl<false>(row, g * group + 16 * t, cols, v[p]);
     else load(row, g * group + 16 * t, cols, v[p]);
     rotate_group16(v[p], sm, t, half_mask);
 #pragma unroll
@@ -140,18 +149,21 @@ __global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2
   if (lane == 0) warp_peak[warp] = peak;
   __syncthreads();
   for (int w = 0; w < Warps; ++w) peak = fmaxf(peak, warp_peak[w]);
-  const float top = fmaxf(peak, 1e-30f), inverse = 127.f / top;
-  if (threadIdx.x == 0) scale[row] = top / 127.f;
+  constexpr bool bf16_round = std::is_same_v<Load, Bf16Activations>;
+  const float top = fmaxf(peak, 1e-30f);
+  const float row_scale = bf16_round ? fmaxf(fminf(peak, 3.38953139e38f) * (1.f / 127.f), 1e-30f) : top / 127.f;
+  const float factor = bf16_round ? round_bf16(row_scale) : 127.f / top;
+  if (threadIdx.x == 0) scale[row] = row_scale;
 #pragma unroll
   for (int p = 0; p < Passes; ++p) {
     const int g = hw + p * k_hw;
     if (g >= n_groups) continue;
     const std::size_t at = std::size_t(row) * cols + g * group + 16 * t;
     if constexpr (!Stochastic) {
-      store_q16_cs(v[p], inverse, codes + at);
+      store_q16_cs<bf16_round>(v[p], factor, codes + at);
     } else {
       auto q1 = [&](int j) -> std::uint32_t {
-        const float r = floorf(v[p][j] * inverse + noise(at + j, seed));
+        const float r = floorf(v[p][j] * factor + noise(at + j, seed));
         return static_cast<std::uint32_t>(static_cast<int>(fminf(127.f, fmaxf(-127.f, r))));
       };
       auto pack4 = [&](int o) -> std::uint32_t {
@@ -237,16 +249,18 @@ __global__ void __launch_bounds__(warps * 32, 4)
 template <int Passes = 1, class Load>
 void launch_quantize_rows(int passes, Load load, std::int8_t* codes, float* scale, int rows, int cols, bool is_stochastic,
                           std::uint64_t seed, cudaStream_t stream) {
+  constexpr bool bf16_round = std::is_same_v<Load, Bf16Activations>;
+  constexpr int limit = bf16_round ? 5 : max_passes;
   if (passes <= Passes) {
-    if (is_stochastic)
+    if (is_stochastic && !bf16_round)
       quantize_rows<Passes, warps, true><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
     else
       quantize_rows<Passes, warps, false><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
     CUDA_CHECK(cudaGetLastError());
-  } else if constexpr (Passes < max_passes) {
+  } else if constexpr (Passes < limit) {
     launch_quantize_rows<Passes + 1>(passes, load, codes, scale, rows, cols, is_stochastic, seed, stream);
   } else {
-    throw std::runtime_error("int8 rows: " + std::to_string(cols) + " columns exceed the quantizer's " + std::to_string(group * half_warps * max_passes));
+    throw std::runtime_error("int8 rows: " + std::to_string(cols) + " columns exceed the quantizer's " + std::to_string(group * half_warps * limit));
   }
 }
 
@@ -263,7 +277,8 @@ void quantize_to(Load load, std::int8_t* codes, float* scale, int rows, int cols
     }
   }
   auto run_fixed = [&]<int P, int W>() {
-    if (is_stochastic) quantize_rows<P, W, true><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
+    if (is_stochastic && !std::is_same_v<Load, Bf16Activations>)
+      quantize_rows<P, W, true><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
     else quantize_rows<P, W, false><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
     CUDA_CHECK(cudaGetLastError());
   };
@@ -1563,6 +1578,13 @@ CodedBuf coded_at(void* memory, int rows, int cols) {
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream) {
   const CodedBuf out = coded_at(memory, rows, cols);
   quantize_to(Activations{input, x}, out.codes, out.scale, rows, cols, false, 0, stream);
+  return out.view();
+}
+
+Coded quantize_bf16(const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream) {
+  H3_CHECK(x && memory && rows > 0 && cols > 0, "int8 BF16 rounding: invalid input");
+  const CodedBuf out = coded_at(memory, rows, cols);
+  quantize_to(Bf16Activations{{Input::plain, x}}, out.codes, out.scale, rows, cols, false, 0, stream);
   return out.view();
 }
 

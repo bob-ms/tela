@@ -13,6 +13,17 @@ struct Config {
   static constexpr int text_layers = 12;
   static constexpr int text_width = 2560;
   static constexpr int swiglu_width = 16384;
+  static constexpr int text_swiglu_width = 6912;
+  static constexpr int text_heads = text_width / head_dim;
+  static constexpr int text_blocks = 2;
+  static constexpr int timestep_dim = 256;
+  static constexpr int patch_dim = latent_channels * patch * patch;
+  static constexpr int rope_axis_time = 32;
+  static constexpr int rope_axis_row = 48;
+  static constexpr int rope_axis_col = 48;
+  static constexpr double rope_theta = 1000.;
+  static constexpr float norm_eps = 1e-5f;
+  static_assert(rope_axis_time + rope_axis_row + rope_axis_col == head_dim);
   static_assert(width == q_heads * head_dim);
 };
 

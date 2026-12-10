@@ -17,6 +17,7 @@ enum class Norm : std::uint8_t {
   none,
   rms,
   rms_weight,
+  rms_weight_f32,
 };
 
 enum class Dtype : std::uint8_t {
@@ -52,6 +53,10 @@ struct Args {
   __nv_bfloat16* out = nullptr;
   int kv_rows = 0;
   long long kv_row_stride = 0, kv_head_stride = 0;
+  bool adjacent_rope = false;
+  const float* q_norm_f32 = nullptr;
+  const float* k_norm_f32 = nullptr;
+  const __nv_bfloat16* sigmoid_gate = nullptr;
 
   Args& causal() noexcept {
     mask = Mask::causal;
@@ -69,6 +74,13 @@ struct Args {
     norm = Norm::rms_weight;
     q_norm = qw;
     k_norm = kw;
+    eps = e;
+    return *this;
+  }
+  Args& qk_norm(const float* qw, const float* kw, float e) noexcept {
+    norm = Norm::rms_weight_f32;
+    q_norm_f32 = qw;
+    k_norm_f32 = kw;
     eps = e;
     return *this;
   }
