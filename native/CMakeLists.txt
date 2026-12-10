@@ -717,5 +717,8 @@ if(H3_TESTS)
   h3_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu h3_video_vae)
   h3_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp h3_wan_vae)
   h3_add_test(l1 wan22_bit_exact tests/l1/wan22_bit_exact.cpp h3_wan_vae)
+  add_test(NAME wan22_missing_golden COMMAND ${CMAKE_COMMAND} -DWAN22_TEST=$<TARGET_FILE:test_wan22_bit_exact>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/l1/wan22_missing_golden.cmake)
+  set_tests_properties(wan22_missing_golden PROPERTIES LABELS l1 RESOURCE_LOCK gpu)
   h3_add_test(l1 krea_vae tests/l1/krea_vae.cpp h3_wan_vae)
 endif()

@@ -1,4 +1,3 @@
-// D3 baseline: vert's RTX 4070 Ti SUPER, H3_DATA=/data/rocket/models/wan22-guard.
 // 256x256 still, 256x256 five-frame clip, and 2048x1152 still exercise single-frame,
 // temporal, and default spatial tiling paths. Decode uses independent normalized latents.
 // Regeneration and checkpoint details: docs/testing/wan22-bit-exact.md.
@@ -33,7 +32,6 @@ namespace {
 
 constexpr char k_wan_weights[] = "Wan2.2_VAE.safetensors";
 constexpr char k_light_weights[] = "lightvae-lite-wan22-decoder.safetensors";
-constexpr char k_golden[] = "goldens/wan22/wan22.safetensors";
 constexpr char k_regenerate[] = "see docs/testing/wan22-bit-exact.md (tools/capture_wan22_goldens.py)";
 
 struct Sample {
@@ -101,6 +99,24 @@ fs::path weights(const fs::path& root, const char* env, const char* filename) {
   return path.empty() ? root / filename : fs::path(path);
 }
 
+cudaDeviceProp current_device_properties() {
+  int device = 0;
+  cudaDeviceProp properties{};
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+  return properties;
+}
+
+Safetensors load_golden(const fs::path& root, const cudaDeviceProp& gpu) {
+  const std::string arch = "sm_" + std::to_string(gpu.major) + std::to_string(gpu.minor);
+  const auto directory = fs::path("goldens/wan22");
+  const auto relative = (arch == "sm_89" ? directory : directory / arch) / "wan22.safetensors";
+  const auto path = root / relative;
+  check::require(!root.empty() && fs::exists(path),
+                 "missing Wan 2.2 golden for " + arch + " at $H3_DATA/" + relative.generic_string() + "; " + k_regenerate);
+  return Safetensors(path);
+}
+
 void verify(const Safetensors& golden, const std::vector<Sample>& samples) {
   check::require(golden.names().size() == samples.size(), "unexpected number of tensors in Wan 2.2 golden");
   for (const auto& sample : samples) {
@@ -115,11 +131,8 @@ void verify(const Safetensors& golden, const std::vector<Sample>& samples) {
   }
 }
 
-void capture(const fs::path& path, const std::vector<Sample>& samples) {
-  int device = 0, runtime = 0, driver = 0;
-  cudaDeviceProp gpu{};
-  CUDA_CHECK(cudaGetDevice(&device));
-  CUDA_CHECK(cudaGetDeviceProperties(&gpu, device));
+void capture(const fs::path& path, const cudaDeviceProp& gpu, const std::vector<Sample>& samples) {
+  int runtime = 0, driver = 0;
   CUDA_CHECK(cudaRuntimeGetVersion(&runtime));
   CUDA_CHECK(cudaDriverGetVersion(&driver));
   const std::vector<std::pair<std::string, std::string>> metadata{
@@ -144,13 +157,9 @@ int main(int argc, char** argv) {
     const auto root = check::data_root();
     const auto wan = weights(root, "WAN_VAE_PATH", k_wan_weights);
     const auto light = weights(root, "LIGHTVAE_PATH", k_light_weights);
+    const auto gpu = current_device_properties();
     std::optional<Safetensors> golden;
-    if (!capturing) {
-      if (root.empty() || !fs::exists(root / k_golden)) {
-        throw check::Skip{std::string("missing $H3_DATA/") + k_golden + "; " + k_regenerate};
-      }
-      golden.emplace(root / k_golden);
-    }
+    if (!capturing) golden.emplace(load_golden(root, gpu));
     const bool with_light = capturing ? !os::env_var("LIGHTVAE_PATH").empty() : golden->has("still.light_rgb_decoded");
     if (!capturing && !fs::exists(wan)) throw check::Skip{"missing " + wan.string() + "; " + k_regenerate};
     if (!capturing && with_light && !fs::exists(light)) {
@@ -169,7 +178,7 @@ int main(int argc, char** argv) {
     append(samples, *encoder, *decoder, light_decoder.get(), "still", 1, 256, 256, stream);
     append(samples, *encoder, *decoder, light_decoder.get(), "clip", 5, 256, 256, stream);
     append(samples, *encoder, *decoder, light_decoder.get(), "tiled", 1, 1152, 2048, stream);
-    if (capturing) capture(argv[2], samples);
+    if (capturing) capture(argv[2], gpu, samples);
     else verify(*golden, samples);
   });
 }

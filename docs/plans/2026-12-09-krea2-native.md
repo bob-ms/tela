@@ -662,12 +662,12 @@ so two sessions never edit `run-pictures.ts` at once. gen's S1 lease hardening i
     (`max_abs_diff=0`). Two Blackwell-only tests were unsupported. The heap spill page-cache assertion failed.
     Full `kernels_norm` doesn't fit on slate: its three large BF16 buffers alone need 12.32 GiB;
     `--fast` passed both sanitizers. Overall synccheck/racecheck: 48 passed, four Blackwell-only invocations
-    unsupported, zero hazards in the runs that completed. Strict spill scan failed with five sm_86 hot records
-    and six allowlisted cold records (none in Krea), separate from the vert counts.
-  - The Wan 2.2 guard failed against the frozen sm_89 golden at the first encoded float. The pre-port guard
-    (`9559d84`) failed there on slate too, and its sm_86 capture matched all 12 tensors from the current sm_86
-    build bit for bit. Both pre-port and current builds passed against the frozen golden on the 4070. No golden
-    was replaced; the cross-architecture Wan 2.2 oracle decision is open.
+    unsupported, zero hazards in the runs that completed. Strict spill scan failed with five pre-existing
+    sm_86 hot records and six allowlisted cold records (none in Krea), separate from the vert counts.
+  - The Wan 2.2 guard uses [frozen per-architecture goldens](../testing/wan22-bit-exact.md), checked byte for
+    byte. The sm_86 golden was captured twice on slate from pre-port `9559d84`; all 12 tensors also matched
+    `df57a44` on slate bit for bit. The existing sm_89 golden and its bar are unchanged. A missing
+    architecture's golden fails the test.
   - D2 text taps passed: relative L2 / cosine / max abs were 0.005814 / 0.999983 / 1.37280 (BF16) and
     0.031237 / 0.999524 / 11.94641 (INT8), versus 0.038824 / 0.999256 / 13.51611. D3 VAE encode and all
     four decode cases passed against FP32; tiled decode was bit-identical to untiled. Encode relative L2 was
