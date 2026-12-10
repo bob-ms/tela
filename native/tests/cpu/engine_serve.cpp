@@ -434,7 +434,7 @@ void test_openai_images_generations_and_edits() {
   backend.default_model = "minimax-h3-img.safetensors";
   backend.work_dir = tmp.dir / "work";
   backend.max_image_artifacts = 3;
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& progress) -> cli::RenderResult {
     render_calls.fetch_add(1, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lk(cap_mu);
@@ -447,6 +447,16 @@ void test_openai_images_generations_and_edits() {
         captured_mask_w = pic.width;
         captured_mask_h = pic.height;
       }
+    }
+    if (progress) {
+      constexpr int channels = 16, width = 32, height = 16;
+      std::vector<float> x0(channels * width * height);
+      h3_progress_event ev{.stage = H3_STAGE_STEP_X0, .step = 0, .steps = 2,
+                           .video_t = 1, .video_h = height, .video_w = width,
+                           .denoised = x0.data(), .latent_channels = channels};
+      progress(50, &ev);
+      ev.step = 1;
+      progress(85, &ev);
     }
     write_bytes(spec.out, fake_png);
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.1, 0.0, 0.2, 0.1, 0.0, false, 1,
@@ -500,6 +510,12 @@ void test_openai_images_generations_and_edits() {
       std::this_thread::yield();
     }
     require(job["status"] == "completed", "image job completes");
+    const auto preview = cli_http.Get("/v1/images/" + id + "/preview");
+    require(preview && preview->status == 200 && preview->get_header_value("Content-Type") == "image/jpeg" &&
+                preview->get_header_value("Cache-Control") == "no-store" &&
+                preview->get_header_value("X-Preview-Step") == "2" && preview->get_header_value("X-Preview-Total") == "2" &&
+                preview->body.starts_with("\xff\xd8") && preview->body.ends_with("\xff\xd9"),
+            "image preview is an uncached JPEG for the latest step");
     const auto content = cli_http.Get("/v1/images/" + id + "/content");
     require(content && content->status == 200 && content->body == fake_png, "image job content returned");
     const auto deleted = cli_http.Delete("/v1/images/" + id);
@@ -507,6 +523,8 @@ void test_openai_images_generations_and_edits() {
             "image job deleted");
     const auto missing = cli_http.Get("/v1/images/" + id);
     require(missing && missing->status == 404, "deleted image job missing");
+    const auto missing_preview = cli_http.Get("/v1/images/" + id + "/preview");
+    require(missing_preview && missing_preview->status == 404, "deleted image preview missing");
   }
 
   {
@@ -639,12 +657,20 @@ void test_openai_videos_contract() {
         throw std::runtime_error("simulated GPU failure");
       }
     }
-    if (on_progress) on_progress(40);
+    if (on_progress) on_progress(40, nullptr);
     if (spec.prompt == "hold-job") {
       std::unique_lock<std::mutex> lk(gate_mu);
       entered = true;
       gate_cv.notify_all();
       gate_cv.wait(lk, [&] { return !hold; });
+    }
+    if (on_progress) {
+      constexpr int channels = 24, width = 8, height = 16, frames = 3;
+      std::vector<float> x0(channels * width * height * frames);
+      const h3_progress_event ev{.stage = H3_STAGE_STEP_X0, .step = 1, .steps = 4,
+                                 .video_t = frames, .video_h = height, .video_w = width,
+                                 .denoised = x0.data(), .latent_channels = channels};
+      on_progress(51, &ev);
     }
     write_bytes(spec.out, fake_mp4);
     return cli::RenderResult{spec.out, 3.0, 2.0, 0.2, 0.1, 0.0, 1.5, 0.3, 0.1, false,
@@ -697,6 +723,14 @@ void test_openai_videos_contract() {
   const auto sse = cli_http.Get("/v1/videos/" + id1 + "/events");
   require(sse && sse->status == 200 && sse->body.find("event: completed") != std::string::npos,
           "GET /v1/videos/{id}/events emits SSE completed event");
+  const auto preview = cli_http.Get("/v1/videos/" + id1 + "/preview");
+  require(preview && preview->status == 200 && preview->get_header_value("Content-Type") == "image/jpeg" &&
+              preview->get_header_value("Cache-Control") == "no-store" &&
+              preview->get_header_value("X-Preview-Step") == "2" && preview->get_header_value("X-Preview-Total") == "4" &&
+              preview->body.starts_with("\xff\xd8") && preview->body.ends_with("\xff\xd9"),
+          "video preview is an uncached JPEG for the latest step");
+  require(sse->body.find("event: preview\ndata: {\"step\":2,\"total\":4,\"url\":\"/v1/videos/" + id1 + "/preview\"}") !=
+              std::string::npos, "video SSE advertises the latest preview URL and step");
 
   const auto content = cli_http.Get("/v1/videos/" + id1 + "/content");
   require(content && content->status == 200 && content->body == fake_mp4, "GET /content streams exact mp4 bytes");
@@ -740,8 +774,9 @@ void test_openai_videos_contract() {
   const std::string id_hold = nlohmann::json::parse(r_hold->body)["id"].get<std::string>();
   {
     std::unique_lock<std::mutex> lk(gate_mu);
-    gate_cv.wait(lk, [&] { return entered; });
+    require(gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return entered; }), "video backend entered before preview");
   }
+  const auto pending_preview = cli_http.Get("/v1/videos/" + id_hold + "/preview");
   const auto r_drop = cli_http.Post("/v1/videos", R"({"prompt":"never-run","frames":4})", "application/json");
   require(r_drop && r_drop->status == 202, "second queued job accepted");
   const std::string id_drop = nlohmann::json::parse(r_drop->body)["id"].get<std::string>();
@@ -754,6 +789,8 @@ void test_openai_videos_contract() {
     hold = false;
   }
   gate_cv.notify_all();
+  require(pending_preview && pending_preview->status == 404 && pending_preview->get_header_value("Cache-Control") == "no-store",
+          "in-progress video has no cacheable preview before step one");
   const nlohmann::json hold_done = wait_video_status(cli_http, id_hold, "completed");
   require(hold_done["status"] == "completed", "hold-job completed after release");
   const auto r_fence = cli_http.Post("/v1/videos", R"({"prompt":"fence-job","frames":4})", "application/json");
@@ -976,13 +1013,13 @@ void test_prod_lifecycle_and_tsan_concurrency() {
 }
 
 int main() {
-  return check::run("engine_serve", [] {
+  const int images = check::run("engine_serve images", test_openai_images_generations_and_edits);
+  const int videos = check::run("engine_serve videos", test_openai_videos_contract);
+  return images | videos | check::run("engine_serve", [] {
     test_canvas_upload_suffix();
     test_canvas_upload_preflight();
     test_option_schema_completeness();
     test_openai_error_envelope_and_wire_http();
-    test_openai_images_generations_and_edits();
-    test_openai_videos_contract();
     test_http_smuggling_fail_closed();
     test_prod_lifecycle_and_tsan_concurrency();
   });

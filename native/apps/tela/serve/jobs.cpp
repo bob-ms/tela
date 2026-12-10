@@ -1,8 +1,10 @@
 #include "serve/internal.h"
+#include "core/log.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <limits>
@@ -156,6 +158,14 @@ ArtifactLookup serve_detail::ServerCore::get_job_artifact(const std::string& id,
   return {ArtifactLookup::Status::ok, it->second->artifact, it->second->content_type};
 }
 
+std::shared_ptr<const serve_detail::JobPreview> serve_detail::ServerCore::get_job_preview(const std::string& id, JobKind kind) {
+  std::lock_guard lk(jobs_mu);
+  reap_expired_locked(*this);
+  const auto it = jobs.find(id);
+  if (it == jobs.end() || it->second->kind != kind) return {};
+  return it->second->preview;
+}
+
 DeleteResult serve_detail::ServerCore::delete_job(const std::string& id, JobKind kind) {
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
@@ -164,7 +174,7 @@ DeleteResult serve_detail::ServerCore::delete_job(const std::string& id, JobKind
     if (it->second->status == JobStatus::in_progress) {
       if (!backend.cancel) return DeleteResult::conflict;
       backend.cancel();
-      it->second->cancelled = true;
+      it->second->cancel_requested = Clock::now();
     }
     jobs.erase(it);
     queue.erase(std::remove(queue.begin(), queue.end(), id), queue.end());
@@ -187,21 +197,28 @@ void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::
   }
   res.status = 200;
   res.set_header("Cache-Control", "no-cache");
-  auto last_ver = std::make_shared<std::uint64_t>(std::numeric_limits<std::uint64_t>::max());
-  res.set_chunked_content_provider("text/event-stream", [this, rec = std::move(rec), last_ver](std::size_t, httplib::DataSink& sink) {
+  struct Cursor { std::uint64_t job = std::numeric_limits<std::uint64_t>::max(), preview = 0; };
+  auto cursor = std::make_shared<Cursor>();
+  res.set_chunked_content_provider("text/event-stream", [this, rec = std::move(rec), cursor](std::size_t, httplib::DataSink& sink) {
     std::string payload;
     bool done = false;
     {
       std::unique_lock<std::mutex> lk(jobs_mu);
       events_cv.wait_for(lk, std::chrono::seconds(1), [&] {
-        return worker_stop || rec->version != *last_ver || rec->status == JobStatus::completed || rec->status == JobStatus::failed;
+        return worker_stop || rec->version != cursor->job;
       });
       if (worker_stop) { sink.done(); return true; }
-      if (rec->version != *last_ver || rec->status == JobStatus::completed || rec->status == JobStatus::failed) {
-        *last_ver = rec->version;
+      if (rec->version != cursor->job) {
+        cursor->job = rec->version;
+        if (!rec->cancel_requested && rec->preview_version != cursor->preview) {
+          cursor->preview = rec->preview_version;
+          const nlohmann::json preview{{"step", rec->preview->step}, {"total", rec->preview->total},
+                                       {"url", "/v1/videos/" + rec->id + "/preview"}};
+          payload = "event: preview\ndata: " + preview.dump() + "\n\n";
+        }
         const char* ev = rec->status == JobStatus::completed ? "completed" : rec->status == JobStatus::failed ? "failed" : "progress";
-        payload = "event: " + std::string(ev) + "\ndata: " + format_job(*rec).dump() + "\n\n";
-        done = (rec->status == JobStatus::completed || rec->status == JobStatus::failed);
+        payload += "event: " + std::string(ev) + "\ndata: " + format_job(*rec).dump() + "\n\n";
+        done = rec->status == JobStatus::completed || rec->status == JobStatus::failed;
       }
     }
     if (!payload.empty() && !sink.write(payload.data(), payload.size())) return false;
@@ -257,22 +274,56 @@ void serve_detail::ServerCore::run_job_worker() {
     }
     events_cv.notify_all();
 
-    const ProgressFn on_progress = [this, rec](int pct) {
+    PreviewEncoder encoder;
+    int preview_steps = 0;
+    bool logged_preview_error = false;
+    double preview_ms = 0., preview_max_ms = 0.;
+    const ProgressFn on_progress = [&](int pct, const h3_progress_event* step) {
+      std::shared_ptr<const JobPreview> preview;
+      if (step) {
+        const auto start = Clock::now();
+        try { preview = encoder.encode(*step); }
+        catch (const std::exception& e) {
+          if (!std::exchange(logged_preview_error, true)) log("[tela:perf:warn]", e.what());
+        }
+        if (preview) {
+          const double ms = since_ms(start);
+          ++preview_steps;
+          preview_ms += ms;
+          preview_max_ms = std::max(ms, preview_max_ms);
+        }
+      }
       {
         std::lock_guard lk(jobs_mu);
-        if (rec->cancelled) backend.cancel();
-        if (rec->status == JobStatus::in_progress) { rec->progress = std::clamp(pct, 1, 99); ++rec->version; }
+        if (rec->cancel_requested) { backend.cancel(); return; }
+        if (preview) {
+          rec->preview = std::move(preview);
+          ++rec->preview_version;
+        }
+        rec->progress = std::clamp(pct, rec->progress, 99);
+        ++rec->version;
       }
       events_cv.notify_all();
     };
     auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
       rec->temp_inputs.clear();
       {
-        std::lock_guard<std::mutex> lk(jobs_mu);
-        if (err || rec->cancelled) {
+        std::unique_lock lk(jobs_mu);
+        if (rec->cancel_requested && backend.free_vram) {
+          const double cancel_ms = since_ms(*rec->cancel_requested);
+          const auto release_start = Clock::now();
+          lk.unlock();
+          try {
+            backend.free_vram(false);
+            std::fprintf(stderr, "[tela:perf] job=%s cancel_ms=%.3f release_ms=%.3f\n",
+                         rec->id.c_str(), cancel_ms, since_ms(release_start));
+          } catch (const std::exception& e) { log("serve", std::format("cancel VRAM release failed: {}", e.what())); }
+          lk.lock();
+        }
+        if (err || rec->cancel_requested) {
           art.reset();
           rec->status = JobStatus::failed;
-          rec->error = err ? std::move(*err) : std::string("cancelled");
+          rec->error = rec->cancel_requested ? std::string("cancelled") : std::move(*err);
         } else {
           rec->artifact = std::move(art), rec->result = std::move(res);
           rec->status = JobStatus::completed, rec->progress = 100;
@@ -293,6 +344,9 @@ void serve_detail::ServerCore::run_job_worker() {
       finish(std::move(res), std::move(art), std::nullopt);
     } catch (const std::exception& e) { finish(std::nullopt, nullptr, e.what()); }
     catch (...) { finish(std::nullopt, nullptr, std::string("unknown render error")); }
+    if (preview_steps > 0)
+      std::fprintf(stderr, "[tela:perf] job=%s preview_steps=%d preview_mean_ms=%.3f preview_max_ms=%.3f\n",
+                   rec->id.c_str(), preview_steps, preview_ms / preview_steps, preview_max_ms);
   }
 }
 

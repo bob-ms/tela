@@ -7,6 +7,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -527,9 +528,14 @@ void test_image_cancellation_and_failure() {
   check::ScratchDir tmp("image_jobs");
   std::mutex mu;
   std::condition_variable cv;
+  std::atomic<int> parks{0};
   bool interrupted = false, released = false;
   cli::RenderBackend backend;
   backend.work_dir = tmp.dir;
+  backend.free_vram = [&](bool drop) {
+    if (!drop) ++parks;
+    return cli::FreedVram{256, 256, engine::HostWeights::parked};
+  };
   backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
     std::ofstream(spec.out) << "partial";
     if (spec.prompt == "fail") throw std::runtime_error("krea rendering is not implemented yet");
@@ -583,6 +589,7 @@ void test_image_cancellation_and_failure() {
   const auto metrics = http.Get("/health");
   require(metrics && Json::parse(metrics->body)["jobs_in_progress"] == 0, "failed image no longer counts for lease drain");
   require(fs::is_empty(tmp.dir), "failed and cancelled image jobs leave no files");
+  require(parks.load() == 1, "running image cancellation parks VRAM before the next job starts");
 }
 
 }

@@ -167,6 +167,7 @@ void apply_cors(const serve_detail::ServerCore& s, httplib::Response& res) {
   res.set_header("Access-Control-Allow-Origin", s.backend.cors_origin);
   res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
   res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Request-Id");
+  res.set_header("Access-Control-Expose-Headers", "X-Preview-Step, X-Preview-Total");
   res.set_header("Access-Control-Max-Age", "86400");
 }
 
@@ -678,10 +679,28 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
   }
 }
 
+std::optional<JobKind> preview_kind(std::string_view path) {
+  if (path.size() <= 19 || !path.ends_with("/preview")) return std::nullopt;
+  if (path.starts_with("/v1/images/")) return JobKind::image;
+  if (path.starts_with("/v1/videos/")) return JobKind::video;
+  return std::nullopt;
+}
+
+void send_preview(serve_detail::ServerCore& s, httplib::Response& res, const std::string& id, JobKind kind) {
+  res.set_header("Cache-Control", "no-store");
+  const auto preview = s.get_job_preview(id, kind);
+  if (!preview) {
+    send_json(res, 404, openai_error(404, "preview not available: " + id, "id"));
+    return;
+  }
+  res.set_header("X-Preview-Step", std::to_string(preview->step));
+  res.set_header("X-Preview-Total", std::to_string(preview->total));
+  res.set_content(preview->jpeg, "image/jpeg");
+}
 std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s, std::string_view p) {
   if (p == "/livez" || p == "/readyz" || p == "/health" || p == "/metrics" || p == "/v1/models" ||
       p.starts_with("/v1/models/") || (p.starts_with("/v1/images/") && p.ends_with("/content")) ||
-      (p.starts_with("/v1/videos/") && (p.ends_with("/content") || p.ends_with("/events"))))
+      (p.starts_with("/v1/videos/") && (p.ends_with("/content") || p.ends_with("/events"))) || preview_kind(p))
     return "GET";
   if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" || p == "/v1/images/edits")
     return "POST";
@@ -742,6 +761,10 @@ void serve_detail::ServerCore::register_routes() {
       if (p == "/metrics") { handle_metrics(*this, res); return; }
       if (p == "/v1/models") { handle_models(*this, res, {}); return; }
       if (p.starts_with("/v1/models/")) { handle_models(*this, res, std::string_view(p).substr(11)); return; }
+      if (const auto kind = preview_kind(p)) {
+        send_preview(*this, res, p.substr(11, p.size() - 19), *kind);
+        return;
+      }
       if (p.size() > 19 && p.starts_with("/v1/images/") && p.ends_with("/content")) {
         const std::string id(std::string_view(p).substr(11, p.size() - 19));
         const auto art = find_image_artifact(id);
@@ -818,6 +841,7 @@ void serve_detail::ServerCore::register_routes() {
   http.Delete(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] {
       const std::string& p = req.path;
+      if (preview_kind(p)) { send_not_found_or_405(*this, res, "DELETE", p); return; }
       if (p.starts_with("/v1/images/") && p != "/v1/images/generations" && p != "/v1/images/edits" && !p.ends_with("/content")) {
         const std::string id(std::string_view(p).substr(11));
         switch (delete_job(id, JobKind::image)) {

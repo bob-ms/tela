@@ -60,7 +60,7 @@ struct RenderResult {
   std::optional<engine::FaceMaskReport> face_masks;
 };
 
-using ProgressFn = std::function<void(int)>;
+using ProgressFn = std::function<void(int, const h3_progress_event*)>;
 
 struct FreedVram {
   std::uint64_t free_mb, total_mb;

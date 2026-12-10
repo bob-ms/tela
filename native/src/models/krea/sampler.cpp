@@ -46,7 +46,8 @@ void initialize(std::span<float> latent, std::size_t channel_elems, std::span<co
 }
 
 void run_pass(std::span<float> latent, std::size_t channel_elems, std::span<const float> noise,
-              std::span<const float> sigmas, const Evaluate& evaluate, std::span<float> velocity) {
+              std::span<const float> sigmas, const Evaluate& evaluate, std::span<float> velocity,
+              const ObserveX0& observe) {
   initialize(latent, channel_elems, noise, sigmas.front());
   for (std::size_t step = 0; step + 1 < sigmas.size(); ++step) {
     const float sigma = sigmas[step];
@@ -57,7 +58,9 @@ void run_pass(std::span<float> latent, std::size_t channel_elems, std::span<cons
       const float x0 = x - sigma * velocity[i];
       const float d = (x - x0) / sigma;
       latent[i] = x + d * dt;
+      if (observe) velocity[i] = x0;
     }
+    if (observe) observe(velocity);
   }
   const float exit_scale = 1.f - sigmas.back();
   for (float& x : latent) x /= exit_scale;
@@ -98,22 +101,23 @@ void to_model(std::span<float> latent, std::size_t channel_elems) {
 }
 
 void sample(std::span<float> latent, std::size_t channel_elems, std::span<const float> noise,
-            std::span<const float> sigmas, const Evaluate& evaluate) {
+            std::span<const float> sigmas, const Evaluate& evaluate, const ObserveX0& observe) {
   validate(latent, channel_elems, noise, sigmas);
   if (!evaluate) throw std::runtime_error("Krea sampler requires a DiT evaluation");
   std::vector<float> velocity(latent.size());
-  run_pass(latent, channel_elems, noise, sigmas, evaluate, velocity);
+  run_pass(latent, channel_elems, noise, sigmas, evaluate, velocity, observe);
 }
 
 void sample_rediverse(std::span<float> latent, std::size_t channel_elems, std::span<const float> noise,
-                      std::span<const float> sigmas, const Evaluate& first, const Evaluate& rest) {
+                      std::span<const float> sigmas, const Evaluate& first, const Evaluate& rest,
+                      const ObserveX0& observe) {
   validate(latent, channel_elems, noise, sigmas);
   if (sigmas.size() < 3 || sigmas[1] >= 1.f || noise.empty() || !first || !rest)
     throw std::runtime_error("Krea ReDiverse requires RandomNoise and two passes split below sigma 1");
   std::vector<float> velocity(latent.size());
-  run_pass(latent, channel_elems, noise, sigmas.first(2), first, velocity);
+  run_pass(latent, channel_elems, noise, sigmas.first(2), first, velocity, observe);
   to_vae(latent, channel_elems);
-  run_pass(latent, channel_elems, {}, sigmas.subspan(1), rest, velocity);
+  run_pass(latent, channel_elems, {}, sigmas.subspan(1), rest, velocity, observe);
 }
 
 }

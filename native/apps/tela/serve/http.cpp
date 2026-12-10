@@ -105,7 +105,11 @@ void relay_progress(void* raw, const h3_progress_event* ev) {
     case H3_STAGE_DONE: pct = 99; break;
     default: break;
   }
-  if (pct > ctx->last_pct) { ctx->last_pct = pct; (*ctx->on_progress)(pct); }
+  const bool step = ev->stage == H3_STAGE_STEP_X0;
+  if (pct > ctx->last_pct || step) {
+    ctx->last_pct = std::max(pct, ctx->last_pct);
+    (*ctx->on_progress)(ctx->last_pct, step ? ev : nullptr);
+  }
 }
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {

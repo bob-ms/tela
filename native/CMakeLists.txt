@@ -467,6 +467,7 @@ endif()
 set(_h3_serve_sources
   apps/tela/serve/image_inputs.cpp
   apps/tela/serve/jobs.cpp
+  apps/tela/serve/preview.cpp
   apps/tela/serve/routes.cpp
   apps/tela/serve/http.cpp
 )

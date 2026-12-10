@@ -729,12 +729,15 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 | `POST /v1/images/generations` | sync or async (`202`) | OpenAI image generation (`prompt`, `size`, `model`, `response_format` `b64_json`/`url`, `seed`, `steps`, `cfg`, `quant`), or enqueue with `"async": true` |
 | `POST /v1/images/edits` | sync or async (`202`) | Multipart or JSON reference-conditioned edit, with the same `async` option |
 | `GET /v1/images/{id}` | sync | Poll `status`, `progress`, and `error` of an async image job |
+| `GET /v1/images/{id}/preview` | sync | Latest denoising preview JPEG for an async image job |
 | `GET /v1/images/{id}/content` | sync | Stream the completed PNG, JPEG or WebP (also used by synchronous `response_format: "url"`) |
 | `DELETE /v1/images/{id}` | sync | Remove an image job and its artifact; cancel a queued or running job |
 | `POST /v1/videos` | async (`202`) | Enqueue video render job (JSON or multipart); returns `{"id":"vid_...","object":"video","status":"queued",...}` |
 | `GET /v1/videos/{id}` | sync | Poll async video job `status`, live `progress` (`0..100`), `elapsed_s`, and `error` |
+| `GET /v1/videos/{id}/preview` | sync | Latest denoising preview JPEG (middle latent frame) |
+| `GET /v1/videos/{id}/events` | SSE | Stream progress, preview, and terminal events |
 | `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` bytes |
-| `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 |
+| `DELETE /v1/videos/{id}` | sync | Remove a video job and its artifact; cancel a queued or running job |
 | `POST /render` *(deprecated)* | sync | 1-release compatibility shim forwarding into the same handler (`Deprecation: true` header) |
 
 ```bash
@@ -761,6 +764,8 @@ JOB_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
   -H "Content-Type: application/json" \
   -d '{"prompt":"Combine <Picture 1>, <Video 1>, and <Video 2>","refs":["/abs/sheet.png:0.92mp","/abs/v1.mp4","/abs/v2.mp4:0.23mp"],"frames":73,"seed":1489}' | jq -r .id)
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID"
+curl -sN "http://127.0.0.1:8765/v1/videos/$JOB_ID/events"
+curl -fsS "http://127.0.0.1:8765/v1/videos/$JOB_ID/preview" -o preview.jpg
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 curl -s -X DELETE "http://127.0.0.1:8765/v1/videos/$JOB_ID"
 
@@ -777,11 +782,18 @@ loading the newly requested assets even after a successful park.
 
 HTTP `model` (a top-level field) and `checkpoint` take asset IDs relative to `diffusion_models/` in the configured model roots. `lora` takes an ID relative to `loras/`, with its usual optional `:strength[:mode]` suffix. Subfolders and spaces are allowed, for example `Krea 2/character/x.safetensors` as a LoRA ID. Absolute IDs, `..` components and missing assets are refused. `model: "default"` or `"tela"` selects the loaded default.
 
+### Live previews and cancellation
+
+Each denoising step replaces the job's preview with a color projection of the denoised latent, not a VAE decode. The JPEG preserves the latent aspect ratio with a 256-pixel long edge. Video previews use the middle frame of the current latent grid; a Krea face pass previews the active face crop. Preview responses use `Cache-Control: no-store`; before the first step, or when the job no longer exists, the endpoint returns `404`. A successful response has `Content-Type: image/jpeg`, `X-Preview-Step` (1-based) and `X-Preview-Total`. The last preview is available while the job record is retained. The Krea color matrix is fitted from the four Stage 0 FP32 VAE render pairs with [`scripts/fit_krea_preview.py`](../scripts/fit_krea_preview.py).
+
+A video SSE `preview` event contains `{"step":2,"total":6,"url":"/v1/videos/vid_.../preview"}` alongside the existing `progress`, `completed`, and `failed` events. The URL is relative to the server and always returns the latest preview, which can be newer than the event. The stream does not replay older previews.
+
+`DELETE` removes a queued job immediately. For a running job, `200` means cancellation was requested and the job is no longer pollable, not that the GPU is already idle. The renderer stops at a cancellation checkpoint and releases render VRAM before the job leaves the shared `/health` running count. Model weights are parked on the host when possible, as with `POST /free`.
 Media arrives as multipart uploads or base64 data URIs. Use `--allow-local-paths` only on a trusted server: it also accepts server media paths and model-asset paths for options such as `video-vae-decode`, including the existing absolute `lora` syntax. `model`, `checkpoint` and LoRAs inside `regions`/`characters` still take IDs. Host-only options such as `device`, `preset` and `models` stay refused.
 
 ### Async images and indexed inputs
 
-Images are synchronous unless the request sets `"async": true` (multipart: `-F 'async=true'`). `background` is the OpenAI background style and is still ignored. An async submission returns HTTP `202` with `{"id":"img_...","object":"image","status":"queued",...}`. Poll for `queued`, `in_progress`, `completed` or `failed`; failures carry `error.message`. Download `/content` after completion (`409` before completion or after failure). `DELETE` removes the job from polling and cancels work if still queued or running. A running job stays in the shared `/health` count until it exits. Async images use the video job queue and its existing capacity and retention limits.
+Images are synchronous unless the request sets `"async": true` (multipart: `-F 'async=true'`). `background` is the OpenAI background style and is still ignored. An async submission returns HTTP `202` with `{"id":"img_...","object":"image","status":"queued",...}`. Poll for `queued`, `in_progress`, `completed` or `failed`; failures carry `error.message`. Download `/content` after completion (`409` before completion or after failure). Async images use the video job queue and its existing capacity and retention limits.
 
 Pass indexed inputs as JSON keys `"image[0]"`, `"image[1]"`, … or multipart fields such as `-F 'image[0]=@scene.png'`. Supply contiguous indices starting at zero; field order does not matter. Do not mix indexed inputs and unindexed `image`/`refs` inputs. The fields below are only for `/v1/images/edits` with a Krea checkpoint. In multipart, send `regions` and `characters` as JSON array text and `description`, `crop`, and `routing` as scalar fields:
 

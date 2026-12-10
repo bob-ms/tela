@@ -183,13 +183,7 @@ PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols, int term_r
 
 void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t* rgb_out) {
   const std::size_t hw = std::size_t(video_h) * std::size_t(video_w);
-  for (std::size_t idx = 0; idx < hw; ++idx) {
-    for (int rgb = 0; rgb < 3; ++rgb) {
-      float v = k_latent_to_rgb_bias[rgb];
-      for (int c = 0; c < 24; ++c) v += k_latent_to_rgb[rgb][c] * z0[std::size_t(c) * hw + idx];
-      rgb_out[idx * 3 + rgb] = static_cast<std::uint8_t>(std::clamp(v, 0.0f, 255.0f) + 0.5f);
-    }
-  }
+  project_latent_rgb(z0, hw, hw, rgb_out, k_latent_to_rgb, k_latent_to_rgb_bias);
 }
 
 void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h) {

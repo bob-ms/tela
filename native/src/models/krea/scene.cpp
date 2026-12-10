@@ -66,7 +66,8 @@ void cancelled(SceneProgress progress) {
   if (progress.cancel && progress.cancel->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
 }
 
-void report(SceneProgress progress, Canvas size, h3_stage stage, int step = 0, double ms = 0.) {
+void report(SceneProgress progress, Canvas size, h3_stage stage, int step = 0, double ms = 0.,
+            std::span<const float> x0 = {}) {
   if (!progress.notify) return;
   h3_progress_event event{};
   event.stage = stage;
@@ -79,6 +80,8 @@ void report(SceneProgress progress, Canvas size, h3_stage stage, int step = 0, d
   event.video_w = size.lat_w();
   event.stage_ms = ms;
   event.quant = "W8A8";
+  event.latent_channels = Config::latent_channels;
+  event.denoised = x0.empty() ? nullptr : x0.data();
   progress.notify(progress.ctx, &event);
 }
 
@@ -164,17 +167,20 @@ Residency sample(Dit& dit, const Sampling& req, Canvas size, std::vector<float>&
     std::ranges::transform(output, host_v.begin(), [](Bf16 bf) { return __bfloat162float(bf); });
     if (replay.observe) replay.observe(step, sigma, step_input, output);
     step_ms.push_back(elapsed_ms(start));
-    report(progress, size, H3_STAGE_STEP_X0, step++, step_ms.back());
+    ++step;
   };
+  const sampler::ObserveX0 observe = progress.notify ? sampler::ObserveX0([&](std::span<const float> x0) {
+    report(progress, size, H3_STAGE_STEP_X0, step - 1, step_ms.back(), x0);
+  }) : sampler::ObserveX0{};
   if (rest_only) {
     H3_CHECK(replay.first_exit.size() == latent.size(), "Krea rest pass: saved exit latent shape mismatch");
     std::ranges::copy(replay.first_exit, latent.begin());
     sampler::to_vae(latent, size.channel_elems());
-    sampler::sample(latent, size.channel_elems(), {}, std::span(sigmas).subspan(1), evaluate);
+    sampler::sample(latent, size.channel_elems(), {}, std::span(sigmas).subspan(1), evaluate, observe);
   } else if (req.rediverse) {
-    sampler::sample_rediverse(latent, size.channel_elems(), path_noise, sigmas, evaluate, evaluate);
+    sampler::sample_rediverse(latent, size.channel_elems(), path_noise, sigmas, evaluate, evaluate, observe);
   } else {
-    sampler::sample(latent, size.channel_elems(), path_noise, sigmas, evaluate);
+    sampler::sample(latent, size.channel_elems(), path_noise, sigmas, evaluate, observe);
   }
   drain.dismiss();
   return residency;

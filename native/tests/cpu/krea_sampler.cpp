@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -106,6 +107,26 @@ void expect_split() {
   check::require(first_calls == 2 && rest_calls == 8, "ReDiverse must be attached only to step one");
 }
 
+void expect_x0() {
+  std::array<float, h3::models::krea::Config::latent_channels * k_channel_elems> latent{};
+  auto noise = latent;
+  noise.fill(1.f);
+  const std::array sigmas{1.f, .5f, 0.f};
+  int observed = 0;
+  const Evaluate evaluate = [](float, std::span<const float>, std::span<float> velocity) {
+    std::ranges::fill(velocity, .25f);
+  };
+  const Evaluate rest = [](float, std::span<const float>, std::span<float> velocity) {
+    std::ranges::fill(velocity, 0.f);
+  };
+  sample_rediverse(latent, k_channel_elems, noise, sigmas, evaluate, rest, [&](std::span<const float> x0) {
+    ++observed;
+    check::require(x0.size() == latent.size(), "preview includes every latent channel");
+    const float expected = observed == 1 ? .75f : .875f;
+    for (float x : x0) check::require(std::abs(x - expected) < 1e-6f, "preview is x - sigma * velocity");
+  });
+  check::require(observed == 2, "preview observes both ReDiverse passes");
+}
 }
 
 int main() {
@@ -114,5 +135,6 @@ int main() {
   const int partial = check::run("krea_partial_sampler", expect_partial);
   const int split = check::run("krea_rediverse_sampler", expect_split);
   const int vae = check::run("krea_vae_space", expect_vae_space);
-  return flux || schedules || partial || split || vae;
+  const int preview = check::run("krea_x0_preview", expect_x0);
+  return flux || schedules || partial || split || vae || preview;
 }

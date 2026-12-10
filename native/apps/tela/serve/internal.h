@@ -2,6 +2,7 @@
 
 #include "cli.h"
 #include "serve.h"
+#include "serve/preview.h"
 
 #include <httplib.h>
 
@@ -59,11 +60,14 @@ struct JobRecord {
   JobStatus status = JobStatus::queued;
   int progress = 0;
   std::uint64_t version = 0;
+  std::uint64_t preview_version = 0;
+  std::shared_ptr<const JobPreview> preview;
   std::int64_t created_at = 0;
   std::optional<std::int64_t> completed_at, expires_at;
   std::optional<std::string> remixed_from_video_id, error;
   Clock::time_point started_tp{}, ended_tp{};
-  bool has_started = false, has_ended = false, cancelled = false;
+  bool has_started = false, has_ended = false;
+  std::optional<Clock::time_point> cancel_requested;
   RenderSpec spec;
   std::optional<RenderResult> result;
   std::shared_ptr<ArtifactFile> artifact;
@@ -134,6 +138,7 @@ struct ServerCore {
   std::vector<nlohmann::json> list_videos(bool asc);
   std::optional<nlohmann::json> get_job(const std::string& id, JobKind kind = JobKind::video);
   ArtifactLookup get_job_artifact(const std::string& id, JobKind kind = JobKind::video);
+  std::shared_ptr<const JobPreview> get_job_preview(const std::string& id, JobKind kind);
   DeleteResult delete_job(const std::string& id, JobKind kind = JobKind::video);
   void handle_video_events(httplib::Response& res, std::string_view id);
   void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);

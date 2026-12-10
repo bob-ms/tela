@@ -363,6 +363,7 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
     h3_progress_event ev = r->base;
     ev.stage = H3_STAGE_STEP_X0, ev.step = step, ev.steps = steps_, ev.video_t = vt, ev.video_h = vh, ev.video_w = vw;
     ev.stage_ms = step_ms, ev.denoised = denoised, ev.is_device = is_device ? 1 : 0, ev.cuda_stream = st;
+    ev.latent_channels = model::latent_channels;
     r->fn(r->ctx, &ev);
   };
   model.progress = &dit_progress;
