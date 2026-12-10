@@ -17,20 +17,33 @@ void test_rope(bool reference) {
   table.zero();
   const test_gpu::DeviceBuf<float2> axes_on_device(kernels::rope_axes(height, width, reference));
   kernels::rope(table.ptr, axes_on_device.ptr, text, height, width, nullptr, reference);
-  const auto got = table.download();
-  const std::array axes{32, 48, 48};
+  std::vector<float> positions;
   for (int token = 0; token < rows; ++token) {
     const int image = token - text;
     const bool ref = image >= 0 && image < ref_rows;
     const int patch = ref ? image : image - ref_rows;
-    const std::array pos{int(ref), patch < 0 ? 0 : patch / width, patch < 0 ? 0 : patch % width};
+    positions.insert(positions.end(), {float(ref), patch < 0 ? 0.f : float(patch / width),
+                                       patch < 0 ? 0.f : float(patch % width)});
+  }
+  const auto got = table.download();
+  const auto positioned = kernels::positioned_rope(positions);
+  for (int i = 0; i < rows * pairs; ++i)
+    check::require(got[i].x == positioned[i].x && got[i].y == positioned[i].y, "integer RoPE tables agree");
+}
+
+void test_positioned_rope() {
+  constexpr int pairs = Config::head_dim / 2;
+  const std::array positions{0.f, 0.f, 0.f, 1.f, .5f, 1.5f, 2.f, 1.f, 5.f, 0.f, 1.f, 4.f};
+  const auto got = kernels::positioned_rope(positions);
+  const std::array axes{32, 48, 48};
+  for (int token = 0; token < int(positions.size()) / 3; ++token) {
     int col = 0;
     for (int axis = 0; axis < 3; ++axis) {
       for (int j = 0; j < axes[axis] / 2; ++j, ++col) {
-        const double angle = pos[axis] * std::pow(1000., -2. * j / axes[axis]);
+        const double angle = positions[token * 3 + axis] * std::pow(1000., -2. * j / axes[axis]);
         const auto entry = got[token * pairs + col];
         check::require(std::abs(entry.x - std::cos(angle)) < 6e-8 && std::abs(entry.y - std::sin(angle)) < 6e-8,
-                       "RoPE uses the text origin, reference time, and independent spatial axes");
+                       "RoPE keeps fractional aligned offsets and separate beside positions");
       }
     }
   }
@@ -78,7 +91,8 @@ void test_patches() {
 int main() {
   const int rope = test_gpu::run("Krea 3-axis RoPE table", [] { test_rope(false); });
   const int edit_rope = test_gpu::run("Krea edit RoPE table", [] { test_rope(true); });
+  const int positioned = test_gpu::run("Krea positioned edit RoPE table", test_positioned_rope);
   const int time = test_gpu::run("Krea sinusoidal timestep", test_timestep);
   const int patches = test_gpu::run("Krea circular patchify and crop", test_patches);
-  return rope | edit_rope | time | patches;
+  return rope | edit_rope | positioned | time | patches;
 }

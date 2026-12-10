@@ -1,12 +1,15 @@
 #pragma once
 
-#include "engine/pipeline.h"
-#include "models/krea/dit.h"
 #include "engine/image_edit.h"
+#include "engine/pipeline.h"
+#include "models/common/image_resize.h"
+#include "models/krea/dit.h"
 
 #include <cuda_bf16.h>
 
+#include <cstdint>
 #include <functional>
+#include <string_view>
 
 namespace h3::models::krea {
 
@@ -37,6 +40,26 @@ struct RegionalRequest {
   Lora identity;
 };
 
+struct FaceConditioning {
+  media::RgbView reference;
+  std::string_view prompt;
+  std::uint64_t seed;
+  double denoise;
+  std::span<const Lora> loras;
+};
+
+struct FacePatch {
+  media::RgbView source;
+  FaceConditioning cond;
+};
+
+struct FaceCrop {
+  engine::PixelBox box;
+  media::ImageSize upscale;
+  std::span<const float> mask;
+  FaceConditioning cond;
+};
+
 struct SceneStep {
   float timestep;
   std::span<const __nv_bfloat16> latent;
@@ -49,6 +72,8 @@ struct SceneReplay {
   std::span<const SceneStep> inputs{};
   std::span<const float> reference{};
   int caption_start = 0;
+  std::span<const Reference> positioned_references{};
+  std::span<const float> initial{};
 };
 
 struct SceneProgress {
@@ -68,6 +93,12 @@ class Scene {
                               SceneProgress progress = {}, const SceneReplay& replay = {});
   engine::RenderResult render(const RegionalRequest& req, cudaStream_t stream,
                               SceneProgress progress = {}, const SceneReplay& replay = {});
+  engine::RenderResult render(const FacePatch& req, cudaStream_t stream,
+                              SceneProgress progress = {}, const SceneReplay& replay = {});
+  engine::RenderResult render(media::Rgb8View frame, std::span<const FaceCrop> crops, cudaStream_t stream,
+                              SceneProgress progress = {});
+  engine::RenderResult render(std::span<const h3_picture> images, std::span<const engine::Character> characters,
+                              const Lora& identity, cudaStream_t stream, SceneProgress progress = {});
   void free_vram(cudaStream_t stream);
 
  private:

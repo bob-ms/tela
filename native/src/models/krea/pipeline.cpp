@@ -115,7 +115,7 @@ class KreaPipeline final : public engine::Pipeline {
   engine::RenderResult render_edit(const h3_inputs& in, const engine::Edits& edits, cudaStream_t stream,
                                    h3_progress_fn fn, void* ctx) override {
     check_inputs(in, Config::regional_steps);
-    H3_CHECK(edits.characters.empty(), "Krea face pass is not supported yet");
+    if (!edits.characters.empty()) return render_faces(in, edits, stream, {cancel_, fn, ctx});
     H3_CHECK(!edits.regions.empty(), "Krea regional edits require regions");
     H3_CHECK(in.sheet_count == 1 && in.sheets && in.sheets[0].rgb,
              "Krea regional edits require exactly one scene image");
@@ -133,6 +133,21 @@ class KreaPipeline final : public engine::Pipeline {
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_ = flag; }
 
  private:
+  engine::RenderResult render_faces(const h3_inputs& in, const engine::Edits& edits, cudaStream_t stream,
+                                    SceneProgress progress) {
+    H3_CHECK(edits.regions.empty() && edits.crop == 0 && !edits.routing,
+             "Krea face pass takes a completed keyframe without regional edits");
+    H3_CHECK(in.sheet_count > 0 && in.sheets, "Krea face pass requires a keyframe at image[0]");
+    const auto& frame = in.sheets[0];
+    H3_CHECK((in.width == 0 && in.height == 0) || (in.width == frame.width && in.height == frame.height),
+             "Krea face pass preserves keyframe dimensions");
+    auto characters = edits.characters;
+    for (auto& ch : characters)
+      if (ch.denoise > 0. && ch.look.strength != 0. && ch.look.lora != "None")
+        ch.look.lora = resolve_lora(fs::path(ch.look.lora), options_.roots).string();
+    return scene_->render({in.sheets, std::size_t(in.sheet_count)}, characters, options_.identity, stream, progress);
+  }
+
   void check_inputs(const h3_inputs& in, int steps) const {
     H3_CHECK(scene_, "Krea pipeline is not configured");
     H3_CHECK(!in.request && !in.guide && !in.audio && !in.guide_count && !in.audio_ref_count &&

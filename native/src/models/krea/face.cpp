@@ -12,7 +12,6 @@ namespace {
 
 using media::ImageSize;
 constexpr int k_crop_multiple = 16;
-constexpr std::uint64_t k_seed = 7;
 
 int crop_edge(double edge, int limit) { return int(std::clamp(edge, 0., double(limit))); }
 
@@ -26,7 +25,7 @@ int snap_side(double size) {
 
 Geometry geometry(Detection box, ImageSize frame, int target, double max_mp) {
   const auto [x0, y0, x1, y1] = box;
-  if (frame.w <= 0 || frame.h <= 0 || target <= 0 || !std::isfinite(max_mp) || max_mp <= 0 ||
+  if (frame.w <= 0 || frame.h <= 0 ||
       !std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1) ||
       !(x1 > x0) || !(y1 > y0)) {
     throw std::runtime_error("Krea face: invalid detection, canvas or upscale limit");
@@ -35,9 +34,17 @@ Geometry geometry(Detection box, ImageSize frame, int target, double max_mp) {
   const int x = crop_edge(x0 - .60 * fw, frame.w), y = crop_edge(y0 - .50 * fh, frame.h);
   const int w = snap_side(crop_edge(x1 + .60 * fw, frame.w) - x);
   const int h = snap_side(crop_edge(y1 + .30 * fh, frame.h) - y);
+  const engine::PixelBox crop{x, y, w, h};
+  return {crop, upscale(crop, target, max_mp)};
+}
+
+ImageSize upscale(engine::PixelBox crop, int target, double max_mp) {
+  const auto [x, y, w, h] = crop;
+  if (w <= 0 || h <= 0 || target <= 0 || !std::isfinite(max_mp) || max_mp <= 0)
+    throw std::runtime_error("Krea face: invalid crop or upscale limit");
   const double scale = std::min(std::max(1., double(target) / std::min(w, h)),
                                 std::sqrt(max_mp * 1.e6 / (double(w) * h)));
-  return {{x, y, w, h}, {snap_side(h * scale), snap_side(w * scale)}};
+  return {snap_side(h * scale), snap_side(w * scale)};
 }
 
 std::vector<Pass> plan(std::span<const engine::Character> characters) {

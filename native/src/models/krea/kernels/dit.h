@@ -4,11 +4,13 @@
 #include <cuda_runtime_api.h>
 #include <vector_types.h>
 
+#include <span>
 #include <vector>
 
 namespace h3::models::krea::kernels {
 
 std::vector<float2> rope_axes(int patch_rows, int patch_cols, bool reference = false);
+std::vector<float2> positioned_rope(std::span<const float> positions);
 void rope(float2* table, const float2* axes, int text_rows, int patch_rows, int patch_cols, cudaStream_t stream,
           bool reference = false);
 void timestep(const float* time, __nv_bfloat16* out, int count, cudaStream_t stream);

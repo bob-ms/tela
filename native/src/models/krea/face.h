@@ -10,6 +10,11 @@
 
 namespace h3::models::krea::face {
 
+inline constexpr std::uint64_t k_seed = 7;
+inline constexpr int k_grounding_px = 768;
+inline constexpr float k_subject_weight = .5f;
+inline constexpr double k_lora_scale = .7;
+
 struct Detection { double x0, y0, x1, y1; };
 
 struct Geometry {
@@ -25,6 +30,7 @@ struct Pass {
 };
 
 Geometry geometry(Detection box, media::ImageSize frame, int target = 4096, double max_mp = 2.0);
+media::ImageSize upscale(engine::PixelBox crop, int target = 4096, double max_mp = 2.0);
 std::vector<Pass> plan(std::span<const engine::Character> characters);
 std::vector<float> reinhard(media::RgbView palette, media::RgbView rendered);
 void paste(std::span<float> composite, media::ImageSize frame, media::RgbView matched,

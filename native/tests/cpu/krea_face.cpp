@@ -1,6 +1,9 @@
 #include "check.h"
+#include "engine/media.h"
+#include "engine/options.h"
 #include "models/krea/edit.h"
 #include "models/krea/face.h"
+#include "models/krea/pipeline.h"
 #include "models/krea/regional.h"
 
 #include <algorithm>
@@ -132,6 +135,23 @@ void check_plan() {
   check::require(krea::face::plan(none).empty(), "zero denoises still plan a render");
 }
 
+void check_zero_render(const h3::engine::Picture& source) {
+  const h3_picture keyframe{source.rgb.data(), source.width, source.height, 0, 0};
+  h3_inputs inputs{};
+  inputs.sheets = &keyframe;
+  inputs.sheet_count = 1;
+  h3::engine::Edits edits;
+  edits.characters = {{.denoise = 0., .ref = 1}, {.denoise = 0., .ref = 2}};
+  auto pipe = krea::family().create();
+  h3::engine::Options options;
+  options.device = -1;
+  pipe->configure(options, {}, nullptr, nullptr, nullptr);
+  const auto result = pipe->render_edit(inputs, edits, nullptr, nullptr, nullptr);
+  check::require(result.frames == source.rgb && result.width == source.width && result.height == source.height &&
+                     result.frame_count == 1 && result.step_ms.empty() && result.latent.empty() && result.peak_bytes == 0,
+                 "zero denoise must return the original frame without model assets, references or masks");
+}
+
 void cases(const Safetensors& f, auto&& test) {
   for (int i = 0; f.has(std::to_string(i) + ".frame"); ++i) {
     const std::string key = std::to_string(i) + '.';
@@ -163,7 +183,10 @@ int check_fixture(const Safetensors& f) {
 }
 
 int main(int argc, char** argv) {
+  if (argc == 3 && std::string_view(argv[1]) == "--zero-frame")
+    return check::run("zero face render", [&] { check_zero_render(h3::engine::read_picture(argv[2])); });
   int status = check::run("face plan", check_plan);
+  status |= check::run("zero face render", [] { check_zero_render({{0, 63, 255, 70, 3, 92}, 2, 1}); });
   if (argc == 1) return status | check_fixture(Safetensors(check::repo("native/tests/cpu/krea_face.safetensors")));
   for (int i = 1; i < argc; ++i) {
     std::printf("%s\n", argv[i]);

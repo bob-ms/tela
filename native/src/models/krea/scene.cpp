@@ -5,6 +5,8 @@
 #include "core/perf.h"
 #include "models/common/torch_randn.h"
 #include "models/krea/config.h"
+#include "models/krea/edit.h"
+#include "models/krea/face.h"
 #include "models/krea/regional.h"
 #include "models/krea/sampler.h"
 #include "models/krea/text.h"
@@ -12,6 +14,7 @@
 #include "models/wan_vae/image.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <limits>
 
@@ -97,15 +100,20 @@ struct Sampling {
   const std::filesystem::path& noise;
   sampler::Scheduler scheduler;
   LoraSets loras;
-  std::span<const Bf16> text, reference{};
+  std::span<const Bf16> text;
+  std::span<const Reference> references{};
   std::span<const flash::TokenRoute> routing{};
+  std::span<const float> positions{}, initial{};
+  double denoise = 1.;
+  float last_ref_weight = 1.f;
 };
 
 Residency sample(Dit& dit, const Sampling& req, Canvas size, std::vector<float>& latent,
                  const SceneReplay& replay, SceneProgress progress, std::size_t budget, cudaStream_t stream,
                  std::vector<double>& step_ms) {
   const bool rest_only = !replay.first_exit.empty();
-  const auto sigmas = sampler::schedule(req.scheduler, size.steps);
+  const auto sigmas = sampler::schedule(req.scheduler, size.steps, req.denoise);
+  H3_CHECK(sigmas.size() == std::size_t(size.steps) + 1, "Krea scene: invalid active denoise schedule");
   const auto path_noise = noise(req.noise, req.seed, size);
   auto plan = nn::Ctx::measure();
   const auto context = req.text;
@@ -129,7 +137,8 @@ Residency sample(Dit& dit, const Sampling& req, Canvas size, std::vector<float>&
     auto* device_text = reinterpret_cast<Bf16*>(taps.at(0));
     CUDA_CHECK(cudaMemcpyAsync(device_text, context.data(), context.size_bytes(), cudaMemcpyHostToDevice, stream));
     return dit.prepare({size.lat_h(), size.lat_w(), rows},
-                       {device_text, std::span(sigmas).first(size.steps), req.reference, req.routing},
+                       {device_text, std::span(sigmas).first(size.steps), req.references, req.routing,
+                        req.positions, req.last_ref_weight},
                        budget, stream, req.loras);
   }();
   std::vector<Bf16> input(elems), output(elems);
@@ -209,14 +218,25 @@ struct Decode {
   }
 };
 
+std::vector<float> unit_rgb(std::span<const std::uint8_t> pixels) {
+  std::vector<float> result(pixels.size());
+  std::ranges::transform(pixels, result.begin(), [](std::uint8_t x) { return float(x) / 255.f; });
+  return result;
+}
+
+media::Rgb8View picture(const h3_picture& source) {
+  const media::ImageSize size{source.height, source.width};
+  H3_CHECK(source.rgb && size.h > 0 && size.w > 0, "Krea: invalid input image");
+  return {{source.rgb, media::rgb_elements(size)}, size};
+}
+
 std::vector<float> cover(const h3_picture& source, Canvas size) {
-  H3_CHECK(source.rgb && source.width > 0 && source.height > 0, "Krea regional: invalid reference image");
-  std::vector<float> rgb(std::size_t(source.width) * source.height * k_rgb_channels);
-  std::transform(source.rgb, source.rgb + rgb.size(), rgb.begin(), [](std::uint8_t x) { return float(x) / 255.f; });
+  const auto rgb = unit_rgb(picture(source).pixels);
   return regional::cover(rgb, {source.width, source.height}, {size.width, size.height});
 }
 
-std::vector<Bf16> encode_reference(const ImageVae& vae, Canvas size, std::span<const float> rgb, cudaStream_t stream) {
+std::vector<float> encode_image(const ImageVae& vae, Canvas size, std::span<const float> rgb, cudaStream_t stream) {
+  H3_CHECK(rgb.size() == std::size_t(size.pixels()) * k_rgb_channels, "Krea: invalid VAE image shape");
   perf::Range range("vae_encode");
   const auto scratch_bytes = vae.encode_scratch_bytes(size.height, size.width);
   auto measure = nn::Ctx::measure();
@@ -240,6 +260,10 @@ std::vector<Bf16> encode_reference(const ImageVae& vae, Canvas size, std::span<c
   CUDA_CHECK(cudaMemcpyAsync(raw.data(), latent.data, latent.bytes(), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
   drain.dismiss();
+  return raw;
+}
+
+std::vector<Bf16> reference_latent(std::vector<float> raw, Canvas size) {
   sampler::to_model(raw, size.channel_elems());
   std::vector<Bf16> result(raw.size());
   std::ranges::transform(raw, result.begin(), [](float f) { return __float2bfloat16_rn(f); });
@@ -317,6 +341,9 @@ engine::RenderResult Scene::State::finish(Canvas size, const Sampling& req, cons
   result.latent_c = Config::latent_channels;
   result.latent_h = size.lat_h();
   result.latent_w = size.lat_w();
+  H3_CHECK(req.initial.empty() || req.initial.size() == std::size_t(size.latent_elems()),
+           "Krea: invalid initial VAE latent shape");
+  result.latent.assign(req.initial.begin(), req.initial.end());
   result.latent.resize(size.latent_elems());
   result.step_ms.reserve(size.steps);
   result.encode_ms = elapsed_ms(start);
@@ -401,7 +428,7 @@ engine::RenderResult Scene::render(const RegionalRequest& req, cudaStream_t stre
   if (!state.vae) state.vae = ImageVae::load(state.assets.vae, stream);
   std::vector<Bf16> ref;
   if (replay.reference.empty()) {
-    ref = encode_reference(*state.vae, size, rgb, stream);
+    ref = reference_latent(encode_image(*state.vae, size, rgb, stream), size);
   } else {
     ref.resize(replay.reference.size());
     std::ranges::transform(replay.reference, ref.begin(), [](float f) { return __float2bfloat16_rn(f); });
@@ -409,14 +436,167 @@ engine::RenderResult Scene::render(const RegionalRequest& req, cudaStream_t stre
   const RegionalBindings bindings(req.edits, caption, size, int(text.size() / k_tap_width), caption_start);
   std::vector<Lora> loras{req.identity};
   loras.insert(loras.end(), req.loras.begin(), req.loras.end());
+  const Reference reference{size.lat_h(), size.lat_w(), ref};
   auto result = state.finish(size, {req.seed, req.noise, sampler::Scheduler::simple,
-      {loras, {}, bindings.loras}, text, ref, bindings.routes}, replay, progress, stream, start);
+      {loras, {}, bindings.loras}, text, std::span(&reference, 1), bindings.routes}, replay, progress, stream, start);
   if (req.edits.crop != 0) {
     result.frames = regional::crop(result.frames, {size.width, size.height}, req.edits.crop);
     result.width -= 2 * req.edits.crop;
   }
   return result;
 }
+
+engine::RenderResult Scene::render(const FacePatch& req, cudaStream_t stream, SceneProgress progress,
+                                   const SceneReplay& replay) {
+  const auto& cond = req.cond;
+  H3_CHECK(cond.denoise > 0. && cond.denoise <= 1., "Krea face patch requires active denoise");
+  H3_CHECK(!cond.prompt.empty(), "Krea face patch requires a prompt");
+  const auto size = canvas(req.source.size.w, req.source.size.h, Config::regional_steps);
+  auto& state = *state_;
+  gpu::DeviceGuard guard(state.assets.device);
+  const auto start = Clock::now();
+  report(progress, size, H3_STAGE_ENCODE_START);
+  if (state.dit) state.dit->release_request();
+  std::vector<Bf16> native_text;
+  auto text = replay.conditioning;
+  if (text.empty()) {
+    auto& encoder = state.open_encoder(true);
+    EncoderScratch scratch{encoder};
+    gpu::StreamSyncGuard drain(stream);
+    perf::Range range("encode");
+    const std::array images{req.source, cond.reference};
+    native_text = pack_taps(encode(encoder, cond.prompt, images, face::k_grounding_px, stream).taps);
+    text = native_text;
+    drain.dismiss();
+  }
+  cancelled(progress);
+  if (!state.vae) state.vae = ImageVae::load(state.assets.vae, stream);
+  std::vector<float> native_initial;
+  auto initial = replay.initial;
+  if (initial.empty()) {
+    native_initial = encode_image(*state.vae, size, req.source.pixels, stream);
+    initial = native_initial;
+  }
+  const auto fitted = edit::fit(cond.reference, req.source.size);
+  const auto ref_size = canvas(fitted.size.w, fitted.size.h, size.steps);
+  std::vector<Bf16> source, reference;
+  std::array<Reference, 2> native_refs;
+  auto refs = replay.positioned_references;
+  if (refs.empty()) {
+    const auto fitted_source = edit::fit(req.source, req.source.size);
+    source = reference_latent(encode_image(*state.vae, size, fitted_source.pixels, stream), size);
+    reference = reference_latent(encode_image(*state.vae, ref_size, fitted.pixels, stream), ref_size);
+    native_refs = {Reference{size.lat_h(), size.lat_w(), source}, Reference{ref_size.lat_h(), ref_size.lat_w(), reference}};
+    refs = native_refs;
+  }
+  H3_CHECK(refs.size() == 2 && refs[0].height == size.lat_h() && refs[0].width == size.lat_w() &&
+               refs[1].height == ref_size.lat_h() && refs[1].width == ref_size.lat_w(), "Krea face: invalid reference grids");
+  const auto layout = edit::layout(req.source.size, req.source.size, fitted.size, int(text.size() / k_tap_width), true);
+  const std::filesystem::path seed_noise;
+  return state.finish(size, {cond.seed, seed_noise, sampler::Scheduler::simple, {cond.loras, {}}, text, refs, {},
+                              layout.positions, initial, cond.denoise, face::k_subject_weight}, replay, progress, stream, start);
+}
+
+namespace {
+
+struct FaceProgress {
+  SceneProgress sink;
+  int offset, total;
+};
+
+void relay_face_progress(void* ctx, const h3_progress_event* event) {
+  const auto& [sink, offset, total] = *static_cast<const FaceProgress*>(ctx);
+  switch (event->stage) {
+    case H3_STAGE_ENCODE_START:
+    case H3_STAGE_ENCODE_DONE:
+    case H3_STAGE_SAMPLE_START:
+      if (offset != 0) return;
+      break;
+    case H3_STAGE_DECODE_START:
+    case H3_STAGE_DECODE_DONE:
+      if (offset + event->steps != total) return;
+      break;
+    case H3_STAGE_DONE: return;
+    default: break;
+  }
+  auto adjusted = *event;
+  adjusted.step += offset;
+  adjusted.steps = total;
+  sink.notify(sink.ctx, &adjusted);
+}
+
+}
+
+engine::RenderResult Scene::render(media::Rgb8View frame, std::span<const FaceCrop> crops, cudaStream_t stream,
+                                   SceneProgress progress) {
+  const auto [height, width] = frame.size;
+  H3_CHECK(frame.pixels.size() == media::rgb_elements(frame.size), "Krea face: invalid keyframe shape");
+  engine::RenderResult result{.frame_count = 1, .width = width, .height = height};
+  if (crops.empty()) {
+    result.frames.assign(frame.pixels.begin(), frame.pixels.end());
+    return result;
+  }
+  const int total = int(crops.size()) * Config::regional_steps;
+  result.step_ms.reserve(total);
+  auto composite = unit_rgb(frame.pixels);
+  for (const auto& pass : crops) {
+    cancelled(progress);
+    const auto crop = regional::crop(frame.pixels, {width, height}, pass.box);
+    const media::ImageSize size{pass.box.h, pass.box.w};
+    H3_CHECK(pass.mask.size() == std::size_t(size.h) * size.w, "Krea face: invalid crop mask shape");
+    const auto pixels = unit_rgb(media::resize_lanczos({crop, size}, pass.upscale));
+    FaceProgress relay{progress, int(result.step_ms.size()), total};
+    const SceneProgress patch_progress{progress.cancel, progress.notify ? relay_face_progress : nullptr, &relay};
+    auto patch = render(FacePatch{{pixels, pass.upscale}, pass.cond}, stream, patch_progress);
+    const auto down = unit_rgb(media::resize_lanczos({patch.frames, pass.upscale}, size));
+    const auto matched = face::reinhard({unit_rgb(crop), size}, {down, size});
+    face::paste(composite, frame.size, {matched, size}, pass.box, pass.mask);
+    result.encode_ms += patch.encode_ms;
+    result.sample_ms += patch.sample_ms;
+    result.decode_ms += patch.decode_ms;
+    result.step_ms.insert(result.step_ms.end(), patch.step_ms.begin(), patch.step_ms.end());
+    result.peak_bytes = std::max(result.peak_bytes, patch.peak_bytes);
+  }
+  result.frames.resize(composite.size());
+  std::ranges::transform(composite, result.frames.begin(), [](float f) { return std::uint8_t(std::clamp(f, 0.f, 1.f) * 255.f); });
+  report(progress, {height, width, total}, H3_STAGE_DONE);
+  return result;
+}
+
+engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span<const engine::Character> characters,
+                                   const Lora& identity, cudaStream_t stream, SceneProgress progress) {
+  H3_CHECK(!images.empty(), "Krea face pass requires a keyframe");
+  const auto frame = picture(images.front());
+  const auto passes = face::plan(characters);
+  struct Storage {
+    std::vector<float> reference, mask;
+    std::vector<Lora> loras;
+  };
+  std::vector<Storage> storage(passes.size());
+  std::vector<FaceCrop> crops;
+  crops.reserve(passes.size());
+  for (const auto& pass : passes) {
+    H3_CHECK(!identity.path.empty(), "Krea face pass requires an identity-edit LoRA");
+    const auto& ch = characters[pass.slot];
+    H3_CHECK(ch.mask && ch.mask->image > 0 && ch.mask->image < images.size(), "Krea face pass requires a supplied crop mask");
+    H3_CHECK(pass.ref > 0 && pass.ref < images.size(), "Krea face pass requires a reference image");
+    const auto mask = picture(images[ch.mask->image]);
+    const auto ref = picture(images[pass.ref]);
+    const auto box = ch.mask->box;
+    H3_CHECK((mask.size == media::ImageSize{box.h, box.w}), "Krea face: mask size must match its crop box");
+    H3_CHECK(box.x >= 0 && box.y >= 0 && box.x <= frame.size.w - mask.size.w && box.y <= frame.size.h - mask.size.h,
+             "Krea face: crop box extends beyond the keyframe");
+    auto& data = storage[crops.size()];
+    data = {unit_rgb(ref.pixels), std::vector<float>(mask.pixels.size() / k_rgb_channels), {identity}};
+    for (std::size_t i = 0; i < data.mask.size(); ++i) data.mask[i] = float(mask.pixels[i * k_rgb_channels]) / 255.f;
+    if (ch.look.strength != 0. && ch.look.lora != "None")
+      data.loras.push_back({ch.look.lora, float(ch.look.strength * face::k_lora_scale)});
+    crops.push_back({box, face::upscale(box), data.mask,
+                     {{data.reference, ref.size}, ch.look.prompt, pass.seed, pass.denoise, data.loras}});
+  }
+  return render(frame, crops, stream, progress);
+}
+
 void Scene::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard guard(state_->assets.device);
   gpu::sync_setup(stream);

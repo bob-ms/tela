@@ -703,7 +703,7 @@ separate, as do D11's `regional::cover` and the two grounding resizers.
   separately rounds products in complete groups of four taps after the first, then uses FMA for the remaining
   taps. Clipping is after both axes. `edit::layout` gives exclusive row ranges and row-major
   `(frame, y, x)` IDs for `[text | source | reference | target]`. The reference keeps its fractional vertical
-  offset when placed beside the target. The ranges are available for the later target-to-reference bias.
+  offset when placed beside the target.
 - `face::reinhard` uses KJNodes' full-strength match, including the zero-channel substitution, the published LMS
   matrices, population standard deviations and the final clamp. The native math is FP32; color-matcher 0.6.0's
   NumPy internals are FP64 before KJNodes returns float32. `face::paste` accepts that float crop and a crop-local
@@ -739,7 +739,127 @@ windows on LF1/LF2b Stage 2 keyframes at seeds 7 and 23 passed:
 | Soft composite | Exact RGB8 at each paste; overlapping masks replay in slot order |
 | Slot plan | Original slot, reference and `7 + slot` seed preserved; all-zero plans are empty |
 
-These are primitive checks, not end-to-end Stage 3 parity; the pipeline and its whole-frame PSNR gate are not wired here.
+#### Native positioned render and replay
+
+The face patch encodes the upscaled crop and original character reference together at 768. The crop's first
+raw VAE encode initializes the 12-step partial Euler sampler. Fit separately prepares both images in pixel
+space, then VAE-encodes each on its own grid for the two DiT references. DiT projects both grids separately,
+then uses a single joint sequence. It uploads an explicit fractional RoPE table once per crop and applies
+BF16-rounded `log(0.5)` only to last-reference keys for target queries. Scene and regional renders retain their
+integer RoPE preparation and do not allocate a key-bias buffer.
+
+The supplied-mask path takes a completed keyframe. Each active crop reads the original keyframe as its
+palette and source; only the paste destination is cumulative. The float-mask test seam preserves the oracle
+weights without conversion to an eight-bit mask. Detection is still Stage 4 work. The face pass uses fixed
+K4 seeds (`7 + slot`) and character LoRA scale `0.7`; keyframe seeds are independent.
+
+[`test_krea_face_render`](../../native/tests/l1/krea_face_render.cpp) reads the frozen Stage 3 manifests and
+both mask modes. Its replay compares the two reference position grids exactly, then fixes the DiT inputs,
+context, and normalized references and gates each velocity on the per-step relative L2 and cosine envelope in
+`bars/face-forward-envelope.json`. It reports max absolute error and misses against
+`bars/face-forward-spread.json` without gating on either. A replay at fixed target inputs verifies that changing
+the sampler's initial latent does not affect the aligned reference.
+Free-running checks cover the whole frame, crop, and fractional mask boundary against the SHA-256-pinned
+`bars/face-image-v2.json`, with untouched pixels required to match the input exactly. The test reports each
+v2 floor and its `set_by`, and reports misses against `bars/face-image.json` (v1) without gating on it.
+`KREA_FACE_MODE=measure` and `replay-measure` report metrics without a bar; neither is acceptance. The
+`krea_face` CPU test goes through the edit dispatch and requires unchanged RGB8 and no model load or sampler
+steps when both slots are disabled; `--zero-frame` replays that check on a supplied keyframe.
+
+The host checks above do not establish Stage 3 parity. End-to-end acceptance requires both mask modes on
+both GPUs against the frozen forward and image bars.
+
+#### Acceptance status
+
+Accepted: all 16 fixed-input forward runs and all 16 free-running v2 image runs passed. All 16 preserved
+unmasked RGB8 exactly. The v1 diagnostic still misses on two runs. The forward envelope and image v1 are
+from [gen-comfy `c71587f`](https://github.com/bob-ms/gen-comfy/commit/c71587fbb0dd099e0d03a24b303141d7e41e825a).
+
+| Bar | SHA-256 |
+|---|---|
+| `face-forward-envelope.json` | `7990f2dbe0724e0d2bf7130db368ea19f1ca9f4e3e1595f7b323613ff8f77d6d` |
+| `face-image.json` | `50c914b0205dfbe1357688b16424c9efe53b409b79c15901a5b945837f9a5093` |
+| `face-image-v2.json` | `c35a5c9c14b99566a125f43e9dc4b136067e4e73be8603f7e52bf99068984133` |
+
+PSNR and v2 `set_by` are listed in frame / crop / fractional mask boundary order. The face-pass times are
+crop to paste after fixed-input replay in the same process; the VRAM figures are sampled peak process usage
+across the complete parity run. The fresh-process timings below are a separate measurement.
+
+| Case | Mask | 4070 PSNR (dB) | 5090 PSNR (dB) | Image v2 `set_by` | Face wall s (4070 / 5090) | Peak VRAM MiB (4070 / 5090) |
+|---|---|---|---|---|---:|---:|
+| LF1 s7 | parse | 65.50 / 49.10 / 50.64 | 65.13 / 48.73 / 51.23 | P1xP5 / P1xP5 / P2 | 80.50 / 49.10 | 13822 / 17434 |
+| LF1 s7 | ellipse | 67.10 / 50.71 / 49.27 | 66.44 / 50.05 / 48.60 | P1xP5 / P1xP5 / P1xP5 | 79.53 / 48.84 | 13870 / 17434 |
+| LF1 s23 | parse | 63.57 / 47.76 / 50.85 | 65.74 / 49.92 / 51.36 | P1xP5 / P1xP5 / P2 | 80.91 / 49.45 | 13894 / 17458 |
+| LF1 s23 | ellipse | 65.55 / 49.74 / 47.66 | 67.63 / 51.82 / 50.00 | P1xP5 / P1xP5 / P1xP5 | 80.97 / 49.09 | 13846 / 17458 |
+| LF2b s7 | parse | 66.42 / 53.06 / 50.98 | 66.58 / 53.21 / 50.93 | P1 / P1 / P1xP5 | 83.31 / 50.49 | 13868 / 17480 |
+| LF2b s7 | ellipse | 67.65 / 54.28 / 53.60 | 67.98 / 54.61 / 54.01 | P1 / P1 / P1xP5 | 83.20 / 50.37 | 13868 / 17480 |
+| LF2b s23 | parse | 65.86 / 52.50 / 52.91 | 65.44 / 52.07 / 52.52 | P1 / P1 / P1 | 83.15 / 50.78 | 13868 / 17480 |
+| LF2b s23 | ellipse | 67.34 / 53.97 / 52.87 | 67.15 / 53.78 / 52.32 | P1 / P1 / P1 | 83.14 / 50.93 | 13868 / 17480 |
+
+[gen-comfy `e513afe`](https://github.com/bob-ms/gen-comfy/commit/e513afe526dc4efe558075128a869142f03609a7)
+adds the same P1xP5 oracle comparison as the forward envelope: eager 5090 vs the exact 4070 oracle. Image v2
+uses the per-metric minimum across P1, P2, P5 and P1xP5. P1xP5 sets 12 of 24 PSNR floors and lowers LF1 floors
+by up to 5.8 dB. The two v1 misses were frame and crop only; the boundary passed and its floor did not change.
+
+| Former miss | v1 floor (dB) | v2 floor (dB) | v2 `set_by` |
+|---|---|---|---|
+| LF1 s7 parse, 5090 | 65.34588 / 48.94948 / 48.33868 | 59.54822 / 43.15182 / 48.33868 | P1xP5 / P1xP5 / P2 |
+| LF1 s23 parse, 4070 | 64.10245 / 48.29119 / 48.65989 | 62.70588 / 46.89462 / 48.65989 | P1xP5 / P1xP5 / P2 |
+
+LF1 s7 step 2 on both cards and both masks passed only with `set_by.relative_l2 = P1xP5` and
+`set_by.cosine = P1xP5` (the eager 5090 oracle vs the exact 4070 teacher). The per-step limits were
+0.0181644323 and 0.999836263; the observed pairs were 0.0165464585 / 0.999863669 on the 4070 and
+0.0167074935 / 0.999862738 on the 5090. P2 is diagnostic only. No block trace was needed.
+
+All four Stage 2 keyframes passed the native zero-denoise dispatch check. The input RGB8 is unchanged and
+there is no model load or sampler step. The oracle's all-zero RGB8 hashes and the exact/twin/dump RGB8
+hashes agree for all four cases. Strict style and perf lint passed, as did Krea kernel synccheck and racecheck
+on both cards. The changed Krea DiT object has no hot spills; the full object scan reports 23 outside
+that object. CPU tests passed 63/65 in `tela-krea-d4-checks:cuda12.8.1`. The two O_DIRECT cold-page-cache
+failures, `concurrency` and `spill_file_lifecycle_and_stale_sweep`, also reproduced on unchanged `main`
+(`d442cb6`) in that container. They are known pre-existing failures and do not block Stage 3. Both Stage 2
+scene sizes and all four regional cases passed on the 4070. LF1 seed-7 regional also passed on the 5090.
+
+#### Baseline measurements before forward diagnosis
+
+The forward measurements are `max relative L2 / min cosine / max absolute error` across all 12 steps.
+The modes give identical teacher-forced results for each case and card; the mask affects compositing, not
+these forwards.
+
+| Case | Masks | 4070 Ti SUPER | 5090 | Original spread (diagnostic) |
+|---|---|---|---|---|
+| LF1 s7 | parse and ellipse | 0.01923201 / 0.99981819 / 0.621094 | 0.01823299 / 0.99983525 / 0.648438 | Fail on both |
+| LF1 s23 | parse and ellipse | 0.01567374 / 0.99987716 / 0.609375 | 0.01587584 / 0.99987397 / 0.955078 | Pass |
+| LF2b s7 | parse and ellipse | 0.02179790 / 0.99976244 / 0.796875 | 0.02223595 / 0.99975302 / 0.736572 | Pass |
+| LF2b s23 | parse and ellipse | 0.02182128 / 0.99976245 / 0.718750 | 0.02176375 / 0.99976371 / 0.806641 | Pass |
+
+Only LF1 seed 7, step 2 exceeded the relative-L2/cosine gate. Its bar is `0.0160386647 / 0.999872224`;
+the 4070 Ti SUPER measured `0.0165464585 / 0.999863669` and the 5090 `0.0167074935 / 0.999862738`.
+On the same step observed max abs was `0.3984375` and `0.43359375`, respectively, vs oracle spread `0.391601562`.
+
+With the same fixed inputs, ComfyUI eager on the 5090 against the exact 4070 oracle measured
+`0.0181644323 / 0.999836263 / 0.48046875` in both modes at step 2. This exceeds the frozen gate, which
+combines eager 5090 vs CUDA 5090 (P1) and CUDA 5090 vs CUDA 4070 (P5), but does not include eager 5090 vs
+CUDA 4070, the reference used for native. Across the full set, that oracle-only comparison exceeds the
+relative-L2 or cosine limit in 40 of 96 rows. The native fractional RoPE, uploaded BF16-rounded log-bias
+vector and step-2 BF16 timestep embedding each matched the pinned oracle calculation exactly on the 5090.
+The approved acceptance envelope includes that missing oracle comparison. No threshold uses native outputs.
+
+All 16 free-running measurements preserved unmasked RGB8 exactly. Oracle times are Mercy's exact-run
+crop-to-paste times on the 4070 Ti SUPER, not whole-prompt times. Native times are crop-to-paste in fresh
+processes, including lazy setup; no paired warm measurements. Peak values are NVML process VRAM and
+process high-water RSS, in MiB. PSNR is `frame / crop / fractional mask boundary`, in dB.
+
+| Case | Mask | Oracle s | Native s (4070 / 5090) | Peak VRAM (4070 / 5090) | Peak RSS (4070 / 5090) | 4070 PSNR | 5090 PSNR |
+|---|---|---:|---:|---:|---:|---|---|
+| LF1 s7 | parse | 139.4 | 97.50 / 55.40 | 13822 / 17434 | 23871 / 23995 | 65.50 / 49.10 / 50.64 | 65.13 / 48.73 / 51.23 |
+| LF1 s7 | ellipse | 139.0 | 86.92 / 53.30 | 13870 / 17434 | 23871 / 23993 | 67.10 / 50.71 / 49.27 | 66.44 / 50.05 / 48.60 |
+| LF1 s23 | parse | 112.2 | 92.60 / 58.11 | 13846 / 17458 | 23896 / 24010 | 63.57 / 47.76 / 50.85 | 65.74 / 49.92 / 51.36 |
+| LF1 s23 | ellipse | 116.0 | 92.03 / 56.56 | 13846 / 17458 | 23895 / 24010 | 65.55 / 49.74 / 47.66 | 67.63 / 51.82 / 50.00 |
+| LF2b s7 | parse | 132.4 | 91.24 / 55.76 | 13918 / 17480 | 23899 / 23972 | 66.42 / 53.06 / 50.98 | 66.58 / 53.21 / 50.93 |
+| LF2b s7 | ellipse | 116.6 | 89.60 / 58.16 | 13868 / 17480 | 23897 / 23974 | 67.65 / 54.28 / 53.60 | 67.98 / 54.61 / 54.01 |
+| LF2b s23 | parse | 114.9 | 89.42 / 54.84 | 13918 / 17480 | 23899 / 23972 | 65.86 / 52.50 / 52.91 | 65.44 / 52.07 / 52.52 |
+| LF2b s23 | ellipse | 115.1 | 89.66 / 56.99 | 13868 / 17480 | 23897 / 23972 | 67.34 / 53.97 / 52.87 | 67.15 / 53.78 / 52.32 |
 
 ### Stage 4. Face masks (D10)
 

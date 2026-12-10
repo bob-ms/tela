@@ -16,6 +16,14 @@ constexpr int k_time_pairs = Config::rope_axis_time / 2;
 constexpr int k_row_pairs = Config::rope_axis_row / 2;
 constexpr int k_col_pairs = Config::rope_axis_col / 2;
 
+double rope_frequency(int pair, int pairs) {
+  return 1. / std::pow(Config::rope_theta, double(pair) / pairs);
+}
+
+float2 rope_angle(double angle) {
+  return {float(std::cos(angle)), float(std::sin(angle))};
+}
+
 __global__ void rope_kernel(float2* __restrict__ table, const float2* __restrict__ axes, int text, int height, int width,
                             int ref_rows) {
   const int token = blockIdx.x, j = threadIdx.x;
@@ -116,22 +124,34 @@ std::vector<float2> rope_axes(int patch_rows, int patch_cols, bool reference) {
   std::vector<float2> axes(spatial_pairs + (reference ? k_time_pairs : 0));
   auto fill = [](float2* dst, int positions, int pairs) {
     for (int j = 0; j < pairs; ++j) {
-      const double frequency = 1. / std::pow(Config::rope_theta, double(j) / pairs);
-      for (int p = 0; p < positions; ++p) {
-        const double angle = p * frequency;
-        dst[std::size_t(p) * pairs + j] = {float(std::cos(angle)), float(std::sin(angle))};
-      }
+      const double frequency = rope_frequency(j, pairs);
+      for (int p = 0; p < positions; ++p) dst[std::size_t(p) * pairs + j] = rope_angle(p * frequency);
     }
   };
   fill(axes.data(), patch_rows, k_row_pairs);
   fill(axes.data() + std::size_t(patch_rows) * k_row_pairs, patch_cols, k_col_pairs);
   if (reference) {
-    for (int j = 0; j < k_time_pairs; ++j) {
-      const double angle = 1. / std::pow(Config::rope_theta, double(j) / k_time_pairs);
-      axes[spatial_pairs + j] = {float(std::cos(angle)), float(std::sin(angle))};
-    }
+    for (int j = 0; j < k_time_pairs; ++j) axes[spatial_pairs + j] = rope_angle(rope_frequency(j, k_time_pairs));
   }
   return axes;
+}
+
+std::vector<float2> positioned_rope(std::span<const float> positions) {
+  constexpr int axes[]{k_time_pairs, k_row_pairs, k_col_pairs};
+  H3_CHECK(positions.size() % std::size(axes) == 0, "Krea RoPE: expected time/y/x triples");
+  const auto rows = positions.size() / std::size(axes);
+  std::vector<float2> table(rows * k_pairs);
+  int begin = 0;
+  for (int axis = 0; axis < int(std::size(axes)); ++axis) {
+    const int pairs = axes[axis];
+    for (int j = 0; j < pairs; ++j) {
+      const double frequency = rope_frequency(j, pairs);
+      for (std::size_t row = 0; row < rows; ++row)
+        table[row * k_pairs + begin + j] = rope_angle(positions[std::size(axes) * row + axis] * frequency);
+    }
+    begin += pairs;
+  }
+  return table;
 }
 
 void rope(float2* table, const float2* axes, int text_rows, int patch_rows, int patch_cols, cudaStream_t stream,

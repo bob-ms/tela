@@ -16,11 +16,18 @@ struct ForwardShape {
   int height = 0, width = 0, text_rows = 0;
 };
 
+struct Reference {
+  int height, width;
+  std::span<const __nv_bfloat16> latent;
+};
+
 struct Conditioning {
   const __nv_bfloat16* context = nullptr;
   std::span<const float> timesteps;
-  std::span<const __nv_bfloat16> reference{};
+  std::span<const Reference> references{};
   std::span<const flash::TokenRoute> routing{};
+  std::span<const float> positions{};
+  float last_ref_weight = 1.f;
 };
 
 struct Lora {

@@ -138,8 +138,10 @@ int main() {
         check::data(fs::path("krea") / krea::k_scene_encoder);
     krea::Scene scene({checkpoint, te, check::repo("native/assets/qwen2-tokenizer"),
                       check::model("vae/qwen_image_vae.safetensors")});
-    const bool small = run_case(scene, {1632, 1264}, goldens, spread, frame, stream);
-    const bool large = run_case(scene, {2816, 1584}, goldens, spread, frame, stream);
+    const auto filter = h3::os::env_var("KREA_SCENE_CASE");
+    check::require(filter.empty() || filter == "1632x1264-base" || filter == "2816x1584-base", "no scene rest case selected");
+    const bool small = filter == "2816x1584-base" || run_case(scene, {1632, 1264}, goldens, spread, frame, stream);
+    const bool large = filter == "1632x1264-base" || run_case(scene, {2816, 1584}, goldens, spread, frame, stream);
     check::require(small && large, "scene rest pass exceeded the frozen stage-0 bars");
   });
 }
