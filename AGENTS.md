@@ -22,6 +22,10 @@ Every House persona reads `docs/CODING_STYLE.md` first (never external `~/.agent
 | **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** | CUDA/PTX kernel optimization, register-spill audits, or silicon SOL ceilings. | Always verify `0` hot spills and apples-to-apples timings. |
 | **[THE_SEGFAULT_BUTCHER](docs/HOUSE/THE_SEGFAULT_BUTCHER.md)** | Adversarial bug hunts, live `nsys`/`perf`/`compute-sanitizer` profiling, OOM/race/security audits. | Isolated worktree off `origin/main`; Iron Proof Law (zero speculation). |
 
+## Shared CPU on vert: `scripts/build_slot.sh`
+
+vert's 16 cores also run gen, ComfyUI, the router and live agents. Run every native build, test build, golden capture and timed bench through `scripts/build_slot.sh <command...>`: at most two hold a slot at once (flock under `/tmp/tela-build-slots`), each under `nice -n 15` with 6 jobs (`cmake --build` and `ctest` pick up `CMAKE_BUILD_PARALLEL_LEVEL`/`CTEST_PARALLEL_LEVEL`; pass `-j6` to a bare `ninja` or `make`). `docker run` through it gets `--cpus 6` and low CPU shares; run it attached (not `-d`), since the slot lasts as long as the client. A `docker build` passes 6 jobs to the build itself. Benches take a slot so their timings do not measure contention.
+
 ## Pre-Merge Verification Gates
 
 ```bash
