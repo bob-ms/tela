@@ -104,7 +104,7 @@ void plan_shadows(Plan& result, std::span<const lora::Linear> linears) {
         shadow = layout.offset - elems * sizeof(__nv_bfloat16);
       }
     }
-    result.fold_bytes = std::max(result.fold_bytes, round_up(elems * sizeof(float), std::size_t(256)) + k_fold_workspace_bytes);
+    result.weights.fold_bytes = std::max(result.weights.fold_bytes, round_up(elems * sizeof(float), std::size_t(256)) + k_fold_workspace_bytes);
   }
   result.shadow_bytes = layout.bytes();
 }
@@ -174,24 +174,22 @@ Plan plan(std::span<const lora::Linear> linears, const LoraSets& sets, PinnedUpl
 }
 
 void Plan::upload(PinnedUploader& uploader, cudaStream_t stream) {
-  weights.shadows.resize(shadow_bytes);
   if (host.empty()) return;
-  weights.factors.resize(host.size());
-  uploader.upload(weights.factors.at(0), host.data(), host.size(), stream);
-  if (!scales.empty()) {
-    const auto bytes = scales.size() * sizeof(float);
-    weights.scales.resize(bytes);
-    uploader.upload(weights.scales.at(0), scales.data(), bytes, stream);
-  }
+  auto* factors = static_cast<std::byte*>(weights.heap.alloc(host.size()));
+  if (shadow_bytes > 0) weights.shadows = static_cast<std::byte*>(weights.heap.alloc(shadow_bytes));
+  const auto scale_bytes = scales.size() * sizeof(float);
+  auto* device_scales = scales.empty() ? nullptr : static_cast<float*>(weights.heap.alloc(scale_bytes));
+  uploader.upload(factors, host.data(), host.size(), stream);
+  if (device_scales) uploader.upload(device_scales, scales.data(), scale_bytes, stream);
   uploader.drain();
   const auto from = reinterpret_cast<std::uintptr_t>(host.data());
-  const auto to = reinterpret_cast<std::uintptr_t>(weights.factors.at(0));
+  const auto to = reinterpret_cast<std::uintptr_t>(factors);
   for (std::size_t slot = 0; slot < weights.layers.size(); ++slot) {
     auto& layer = weights.layers[slot];
     for (auto& factor : layer.factors) {
       factor = lora::rebase(factor, from, to);
       if (factor.row_scale)
-        factor.row_scale = reinterpret_cast<const float*>(weights.scales.at(0)) + (factor.row_scale - scales.data());
+        factor.row_scale = device_scales + (factor.row_scale - scales.data());
     }
     layer.slice_rows(layer_rows[slot]);
   }
@@ -201,7 +199,7 @@ void Plan::upload(PinnedUploader& uploader, cudaStream_t stream) {
 const void* View::codes(std::size_t slot, const void* base) const {
   if (weights.layers.empty()) return base;
   const auto shadow = weights.layers[slot].shadow[static_cast<std::size_t>(pass)];
-  return shadow && weights.shadows.capacity() > 0 ? weights.shadows.at(*shadow) : base;
+  return shadow && weights.shadows ? weights.shadows + *shadow : base;
 }
 
 std::span<const lora::Factors> View::branch(std::size_t slot, int row_begin) const {
@@ -226,7 +224,7 @@ void fold(const Weights& weights, std::size_t slot, const linear::Weight& base, 
     linear::dequantize_weight(linear::Format::bf16, base, values, stream);
     lora::fold(values, base.rows, base.cols, layer.for_pass(pass), stream, scratch + float_bytes, scratch_bytes - float_bytes);
     auto shadow = base;
-    shadow.codes = weights.shadows.at(*offset);
+    shadow.codes = weights.shadows + *offset;
     linear::quantize_weight(linear::Format::bf16, values, std::nullopt, shadow, stream);
   }
 }

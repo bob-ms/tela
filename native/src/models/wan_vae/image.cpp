@@ -1,5 +1,7 @@
 #include "models/wan_vae/image.h"
 
+#include "core/heap.h"
+
 #include "core/check.h"
 #include "core/cuda_raii.h"
 
@@ -216,14 +218,9 @@ Extent pixel_extent(int lat_h, int lat_w) {
 struct ImageVae::Impl {
   Config cfg;
   int device = -1;
-  Arena arena;
+  Heap heap;
   EncoderWeights encoder;
   DecoderWeights decoder;
-
-  ~Impl() noexcept {
-    gpu::NothrowDeviceGuard guard(device);
-    arena.release();
-  }
 };
 
 ImageVae::ImageVae(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -235,11 +232,23 @@ std::unique_ptr<ImageVae> ImageVae::load(const std::filesystem::path& path, cuda
   auto impl = std::make_unique<Impl>();
   CUDA_CHECK(cudaGetDevice(&impl->device));
   impl->cfg = cfg;
-  load_image_weights(st, cfg, impl->arena, impl->encoder, impl->decoder, stream);
+  load_image_weights(st, cfg, impl->heap, impl->encoder, impl->decoder, stream);
   return std::unique_ptr<ImageVae>(new ImageVae(std::move(impl)));
 }
 
 const Config& ImageVae::config() const noexcept { return impl_->cfg; }
+
+std::size_t ImageVae::parking_bytes() const noexcept { return impl_->heap.mapped(); }
+
+void ImageVae::park(cudaStream_t stream) {
+  gpu::DeviceGuard guard(impl_->device);
+  impl_->heap.park(stream, HostPin::unpinned, HostBacking::ram);
+}
+
+void ImageVae::restore(cudaStream_t stream) {
+  gpu::DeviceGuard guard(impl_->device);
+  impl_->heap.restore(stream);
+}
 
 std::size_t ImageVae::encode_scratch_bytes(int height, int width, int tile_px) const {
   auto c = nn::Ctx::measure();

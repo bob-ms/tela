@@ -2,6 +2,8 @@
 
 #include "models/wan_vae/wan_vae.h"
 
+namespace h3 { class Heap; }
+
 namespace h3::wan_vae {
 
 class ImageVae {
@@ -15,6 +17,9 @@ class ImageVae {
   ImageVae& operator=(const ImageVae&) = delete;
 
   const Config& config() const noexcept;
+  std::size_t parking_bytes() const noexcept;
+  void park(cudaStream_t stream);
+  void restore(cudaStream_t stream);
 
   std::size_t encode_scratch_bytes(int height, int width, int tile_px = default_tile_px) const;
   std::size_t decode_scratch_bytes(int lat_h, int lat_w, int tile_px = default_tile_px) const;
@@ -32,7 +37,7 @@ class ImageVae {
 
 namespace detail {
 
-void load_image_weights(const Safetensors& st, const Config& cfg, Arena& arena, EncoderWeights& enc,
+void load_image_weights(const Safetensors& st, const Config& cfg, Heap& heap, EncoderWeights& enc,
                         DecoderWeights& dec, cudaStream_t stream);
 
 }

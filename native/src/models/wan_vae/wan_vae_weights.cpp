@@ -3,6 +3,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/heap.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "kernels/linear/blas.h"
@@ -378,21 +379,21 @@ linear::DenseGemm make_bf16_gemm_f32(int m, int n, int k, nn::Workspace ws) noex
   };
 }
 
-template <class WalkFn>
-void pack_and_upload_weights(const Safetensors& st, Arena& arena, bool is_student, bool use_ema, cudaStream_t stream,
-                             WalkFn&& walk) {
+template <class Allocate, class Walk>
+void pack_and_upload_weights(const Safetensors& st, Allocate allocate, bool is_student, bool use_ema, cudaStream_t stream,
+                             Walk walk) {
   WeightPacker meas{.st = &st, .bump = Bump::measure(), .is_student = is_student, .use_ema = use_ema};
   walk(meas);
   const std::size_t total_bytes = meas.bump.bytes();
-  arena.resize(total_bytes);
+  auto* dst = allocate(total_bytes);
   std::vector<std::byte> staging(total_bytes, std::byte{0});
   WeightPacker pack{.st = &st,
-                    .bump = Bump::over(arena.at(0), total_bytes),
+                    .bump = Bump::over(dst, total_bytes),
                     .host_base = staging.data(),
                     .is_student = is_student,
                     .use_ema = use_ema};
   walk(pack);
-  CUDA_CHECK(cudaMemcpyAsync(arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(dst, staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
   gpu::sync_setup(stream);
   st.advise_dontneed();
   os::trim_working_set();
@@ -577,10 +578,10 @@ std::span<CacheSlot> StreamState::tile_slots(int tile_idx) {
 
 namespace detail {
 
-void load_image_weights(const Safetensors& st, const Config& cfg, Arena& arena, EncoderWeights& enc,
+void load_image_weights(const Safetensors& st, const Config& cfg, Heap& heap, EncoderWeights& enc,
                         DecoderWeights& dec, cudaStream_t stream) {
   H3_CHECK(cfg.layout == Layout::wan21 && cfg.has_encoder && cfg.has_decoder, "ImageVae: expected a Wan 2.1 checkpoint");
-  pack_and_upload_weights(st, arena, false, false, stream, [&](WeightPacker& p) {
+  pack_and_upload_weights(st, [&](std::size_t bytes) { return heap.alloc(bytes); }, false, false, stream, [&](WeightPacker& p) {
     walk_image_encoder(p, cfg, enc);
     walk_image_decoder(p, cfg, dec);
   });
@@ -590,15 +591,16 @@ void load_encoder_weights(const Safetensors& st, const Config& cfg, Arena& arena
                           cudaStream_t stream) {
   H3_CHECK(cfg.layout == Layout::wan22, "Wan 2.1 checkpoints use ImageVae");
   H3_CHECK(cfg.has_encoder, "wan_vae: checkpoint does not contain encoder weights");
-  pack_and_upload_weights(st, arena, false, false, stream, [&](WeightPacker& p) { walk_encoder(p, cfg, out); });
+  pack_and_upload_weights(st, [&](std::size_t bytes) { arena.resize(bytes); return arena.at(0); }, false, false, stream,
+                          [&](WeightPacker& p) { walk_encoder(p, cfg, out); });
 }
 
 void load_decoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, DecoderWeights& out,
                           cudaStream_t stream) {
   H3_CHECK(cfg.layout == Layout::wan22, "Wan 2.1 checkpoints use ImageVae");
   H3_CHECK(cfg.has_decoder, "wan_vae: checkpoint does not contain decoder weights");
-  pack_and_upload_weights(st, arena, cfg.is_student, cfg.use_ema, stream,
-                          [&](WeightPacker& p) { walk_decoder(p, cfg, out); });
+  pack_and_upload_weights(st, [&](std::size_t bytes) { arena.resize(bytes); return arena.at(0); },
+                          cfg.is_student, cfg.use_ema, stream, [&](WeightPacker& p) { walk_decoder(p, cfg, out); });
 }
 
 TileGrid build_tile_grid(int height, int width, int tile_px, int overlap_px, int spatial_ratio) {

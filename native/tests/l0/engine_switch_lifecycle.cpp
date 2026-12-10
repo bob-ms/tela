@@ -90,10 +90,11 @@ class MockPipeline final : public engine::Pipeline {
     return res;
   }
 
-  void free_vram(cudaStream_t stream) override {
+  h3::engine::HostWeights free_vram(cudaStream_t stream) override {
     g_events.push_back(tag_ + ".free_vram");
     if (stream) CUDA_CHECK(cudaStreamSynchronize(stream));
     release_all();
+    return h3::engine::HostWeights::dropped;
   }
 
  private:

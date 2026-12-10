@@ -286,11 +286,13 @@ int serve(const ServeConfig& cfg) {
                                                                                   : probe_model_in_roots(model, st.model_roots);
   };
   backend.vram_mb = [&] { return query_vram_mb(st.device); };
-  backend.free_vram = [&] {
+  backend.free_vram = [&](bool drop) {
     std::lock_guard<std::mutex> lock(st.render_mu);
     if (!st.engine) throw std::runtime_error("engine is not loaded");
-    if (h3_free_vram(st.engine)) throw std::runtime_error(h3_error(st.engine));
-    return query_vram_mb(st.device);
+    const auto weights = engine::free_vram(*st.engine, drop);
+    if (drop) st.last_options.clear();
+    const auto [free_mb, total_mb] = query_vram_mb(st.device);
+    return FreedVram{free_mb, total_mb, weights};
   };
   backend.cancel = [&] { if (h3_engine* eng = st.cancel_engine.load(std::memory_order_acquire)) h3_cancel(eng); };
   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };

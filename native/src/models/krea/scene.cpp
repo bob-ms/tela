@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/cuda_raii.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "models/common/torch_randn.h"
 #include "models/krea/config.h"
@@ -320,6 +321,12 @@ struct Scene::State {
     return *encoder;
   }
 
+  const ImageVae& image_vae(cudaStream_t stream) {
+    if (!vae) vae = ImageVae::load(assets.vae, stream);
+    else vae->restore(stream);
+    return *vae;
+  }
+
   engine::RenderResult finish(Canvas size, const Sampling& req, const SceneReplay& replay, SceneProgress progress,
                               cudaStream_t stream, Clock::time_point start);
 
@@ -352,8 +359,7 @@ engine::RenderResult Scene::State::finish(Canvas size, const Sampling& req, cons
 
   const auto sampling = Clock::now();
   if (!dit) dit = Dit::load(assets.checkpoint, assets.device);
-  if (!vae) vae = ImageVae::load(assets.vae, stream);
-  Decode decode(*vae, size);
+  Decode decode(image_vae(stream), size);
   report(progress, size, H3_STAGE_SAMPLE_START);
   const auto placement = sample(*dit, req, size, result.latent, replay, progress, assets.vram_budget_bytes,
                                 stream, result.step_ms);
@@ -425,10 +431,10 @@ engine::RenderResult Scene::render(const RegionalRequest& req, cudaStream_t stre
     drain.dismiss();
   }
   cancelled(progress);
-  if (!state.vae) state.vae = ImageVae::load(state.assets.vae, stream);
+  const auto& vae = state.image_vae(stream);
   std::vector<Bf16> ref;
   if (replay.reference.empty()) {
-    ref = reference_latent(encode_image(*state.vae, size, rgb, stream), size);
+    ref = reference_latent(encode_image(vae, size, rgb, stream), size);
   } else {
     ref.resize(replay.reference.size());
     std::ranges::transform(replay.reference, ref.begin(), [](float f) { return __float2bfloat16_rn(f); });
@@ -470,11 +476,11 @@ engine::RenderResult Scene::render(const FacePatch& req, cudaStream_t stream, Sc
     drain.dismiss();
   }
   cancelled(progress);
-  if (!state.vae) state.vae = ImageVae::load(state.assets.vae, stream);
+  const auto& vae = state.image_vae(stream);
   std::vector<float> native_initial;
   auto initial = replay.initial;
   if (initial.empty()) {
-    native_initial = encode_image(*state.vae, size, req.source.pixels, stream);
+    native_initial = encode_image(vae, size, req.source.pixels, stream);
     initial = native_initial;
   }
   const auto fitted = edit::fit(cond.reference, req.source.size);
@@ -484,8 +490,8 @@ engine::RenderResult Scene::render(const FacePatch& req, cudaStream_t stream, Sc
   auto refs = replay.positioned_references;
   if (refs.empty()) {
     const auto fitted_source = edit::fit(req.source, req.source.size);
-    source = reference_latent(encode_image(*state.vae, size, fitted_source.pixels, stream), size);
-    reference = reference_latent(encode_image(*state.vae, ref_size, fitted.pixels, stream), ref_size);
+    source = reference_latent(encode_image(vae, size, fitted_source.pixels, stream), size);
+    reference = reference_latent(encode_image(vae, ref_size, fitted.pixels, stream), ref_size);
     native_refs = {Reference{size.lat_h(), size.lat_w(), source}, Reference{ref_size.lat_h(), ref_size.lat_w(), reference}};
     refs = native_refs;
   }
@@ -597,11 +603,33 @@ engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span
   return render(frame, crops, stream, progress);
 }
 
-void Scene::free_vram(cudaStream_t stream) {
-  gpu::DeviceGuard guard(state_->assets.device);
+engine::HostWeights Scene::free_vram(cudaStream_t stream) {
+  auto& state = *state_;
+  gpu::DeviceGuard guard(state.assets.device);
   gpu::sync_setup(stream);
+  if (!state.dit || !state.vae) {
+    drop_weights();
+    return engine::HostWeights::dropped;
+  }
+  const auto dit_bytes = state.dit->parking_bytes();
+  const auto bytes = dit_bytes.value_or(0) + state.vae->parking_bytes() +
+      (state.encoder ? text_encoder::parking_bytes(*state.encoder) : 0);
+  if (!dit_bytes || (bytes > 0 && bytes + os::host_pin_headroom_bytes() > os::host_mem_info().effective_available_bytes())) {
+    log("[tela:perf]", "event=krea_park_drop reason=host_ram_budget impact=cold_reload");
+    drop_weights();
+    return engine::HostWeights::dropped;
+  }
+  state.dit->park(stream);
+  state.vae->park(stream);
+  if (state.encoder) text_encoder::park(*state.encoder);
+  return engine::HostWeights::parked;
+}
+
+void Scene::drop_weights() noexcept {
+  gpu::NothrowDeviceGuard guard(state_->assets.device);
   state_->dit.reset();
   state_->vae.reset();
+  state_->encoder.reset();
 }
 
 }

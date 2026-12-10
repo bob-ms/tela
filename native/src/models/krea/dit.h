@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace h3::models::krea {
@@ -33,6 +34,7 @@ struct Conditioning {
 struct Lora {
   std::filesystem::path path;
   float strength = 1.f;
+  bool operator==(const Lora&) const = default;
 };
 
 enum class LoraPass { rest, first };
@@ -64,6 +66,8 @@ class Dit {
                     const LoraSets& loras = {});
   void evaluate(const __nv_bfloat16* latent, __nv_bfloat16* velocity, int timestep_index, LoraPass pass = LoraPass::rest);
   void release_request();
+  std::optional<std::size_t> parking_bytes() const noexcept;
+  void park(cudaStream_t stream);
 
  private:
   struct State;

@@ -603,9 +603,9 @@ cli::RenderBackend make_stub_backend(const fs::path& root_dir, StubBackendState&
   backend.model_roots = {{root_dir, "test"}};
   backend.work_dir = root_dir / "work";
   backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{8192, 16384}; };
-  backend.free_vram = [&] {
+  backend.free_vram = [&](bool) {
     st.free_calls.fetch_add(1, std::memory_order_relaxed);
-    return std::pair<std::uint64_t, std::uint64_t>{12288, 16384};
+    return cli::FreedVram{12288, 16384, engine::HostWeights::parked};
   };
   backend.warn_sink = [](std::string_view) {};
   backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {

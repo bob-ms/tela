@@ -99,7 +99,8 @@ class Scene {
                               SceneProgress progress = {});
   engine::RenderResult render(std::span<const h3_picture> images, std::span<const engine::Character> characters,
                               const Lora& identity, cudaStream_t stream, SceneProgress progress = {});
-  void free_vram(cudaStream_t stream);
+  engine::HostWeights free_vram(cudaStream_t stream);
+  void drop_weights() noexcept;
 
  private:
   struct State;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/arena.h"
+#include "core/heap.h"
 #include "lora/lora.h"
 #include "models/krea/dit.h"
 
@@ -22,8 +22,10 @@ struct Layer {
 
 struct Weights {
   std::vector<Layer> layers;
-  Arena factors, shadows, scales;
-  std::size_t bytes() const { return factors.capacity() + shadows.capacity() + scales.capacity(); }
+  Heap heap;
+  std::byte* shadows = nullptr;
+  std::size_t fold_bytes = 0;
+  std::size_t bytes() const { return heap.used(); }
 };
 
 struct View {
@@ -39,7 +41,7 @@ struct Plan {
   std::vector<std::byte> host;
   std::vector<float> scales;
   std::vector<int> layer_rows;
-  std::size_t shadow_bytes = 0, fold_bytes = 0;
+  std::size_t shadow_bytes = 0;
 
   void upload(PinnedUploader& uploader, cudaStream_t stream);
   std::size_t bytes() const { return host.size() + shadow_bytes + scales.size() * sizeof(float); }

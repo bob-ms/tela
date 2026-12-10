@@ -844,7 +844,9 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   backend.api_key = "sk-tela-secret-key-123";
   backend.initially_ready = false;
   backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{8192, 24576}; };
-  backend.free_vram = [] { return std::pair<std::uint64_t, std::uint64_t>{16384, 24576}; };
+  backend.free_vram = [](bool drop) {
+    return cli::FreedVram{16384, 24576, drop ? engine::HostWeights::dropped : engine::HostWeights::parked};
+  };
   backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
     write_bytes(spec.out, payload_mp4);
     return cli::RenderResult{spec.out, 2.0, 1.0, 0.2, 0.1, 0.0, 0.5, 0.2, 0.1, false, 24, 64, 64, 0, 0};
@@ -877,6 +879,14 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   require(readyz_1 && readyz_1->status == 200, "/readyz flips to 200 once ready");
 
   const httplib::Headers auth{{"Authorization", "Bearer sk-tela-secret-key-123"}};
+  const auto parked = cli_http.Post("/free", auth, "", "application/json");
+  require(parked && parked->status == 200 && nlohmann::json::parse(parked->body).value("weights", "") == "parked",
+          "POST /free reports parked weights");
+  const auto dropped = cli_http.Post("/free?drop=true", auth, "", "application/json");
+  require(dropped && dropped->status == 200 && nlohmann::json::parse(dropped->body).value("weights", "") == "dropped",
+          "POST /free?drop=true reports dropped weights");
+  const auto invalid_drop = cli_http.Post("/free?drop=maybe", auth, "", "application/json");
+  require(invalid_drop && invalid_drop->status == 400, "POST /free rejects invalid drop values");
   const auto created = cli_http.Post("/v1/videos", auth, R"({"prompt":"toctou","frames":24})", "application/json");
   require(created && created->status == 202, "authenticated POST /v1/videos returns 202");
   const std::string vid = nlohmann::json::parse(created->body)["id"].get<std::string>();

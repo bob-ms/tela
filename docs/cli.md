@@ -656,12 +656,12 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 
 ## Persistent Server · `tela serve`
 
-`tela serve` keeps DiT weights, codecs, and the Qwen3-VL `<Picture 1..N>` KV prefix cache warm across requests with `0 MiB` VRAM drift over 10 renders. It exposes an OpenAI-compatible `/v1/*` HTTP API alongside `/health` and `/free` (`POST /free` reclaims `12.69 GiB` on demand and restores in `473 ms`). All endpoints route through one internal render handler and serialize GPU execution cleanly.
+`tela serve` keeps DiT weights, codecs, and the Qwen3-VL `<Picture 1..N>` KV prefix cache warm across requests with `0 MiB` VRAM drift over 10 renders. It exposes an OpenAI-compatible `/v1/*` HTTP API alongside `/health` and `/free` (in an H3 measurement, `POST /free` reclaimed `12.69 GiB` and restored it in `473 ms`). All endpoints route through one internal render handler and serialize GPU execution cleanly.
 
 | Method & Path | Mode | Purpose |
 |---|---|---|
 | `GET /health` | sync | Server status (`status: "ok"`, `version`, GPU, VRAM, renders and shared image/video job counts) |
-| `POST /free` | sync | Unload/park VRAM on demand while keeping the process alive |
+| `POST /free` | sync | Park weights in host RAM and release VRAM; `?drop=true` discards the weights |
 | `GET /v1/models` | sync | List installed H3/Viggle `.safetensors` checkpoints in `$TELA_MODELS/diffusion_models/` |
 | `GET /v1/models/{id}` | sync | Inspect a single installed checkpoint card |
 | `POST /v1/images/generations` | sync or async (`202`) | OpenAI image generation (`prompt`, `size`, `model`, `response_format` `b64_json`/`url`, `seed`, `steps`, `cfg`, `quant`), or enqueue with `"async": true` |
@@ -704,6 +704,12 @@ curl -s -X DELETE "http://127.0.0.1:8765/v1/videos/$JOB_ID"
 
 curl -s -X POST http://127.0.0.1:8765/free
 ```
+
+`POST /free` returns `ok`, `status`, `vram_free_mb`, `vram_total_mb`, and `weights`. `weights: "parked"`
+means the active model can restore its parked weights; `weights: "dropped"` means the next render must load
+weights again. Krea reports `dropped` if the weights will not fit in the available host RAM. Use
+`POST /free?drop=true` to release the host copy too. Changing model, text encoder or adapters may require
+loading the newly requested assets even after a successful park.
 
 `tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
 

@@ -131,14 +131,14 @@ struct Pack {
     copies.reserve(sources.size());
     for (const auto& source : sources) copies.push_back({base + source.dst.offset, source.bytes()});
     uploader.upload_batch(copies, stream);
-    uploader.drain();
-  }
-
-  void fold(const std::byte* base, const adapters::Weights& weights, nn::Workspace scratch, cudaStream_t stream) const {
-    for (const auto& matrix : shadow_targets)
-      adapters::fold(weights, matrix.slot, matrix.weight(base), static_cast<std::byte*>(scratch.data), scratch.bytes, stream);
   }
 };
+
+void fold(std::span<const Matrix> matrices, const std::byte* base, const adapters::Weights& weights,
+          nn::Workspace scratch, cudaStream_t stream) {
+  for (const auto& matrix : matrices)
+    adapters::fold(weights, matrix.slot, matrix.weight(base), static_cast<std::byte*>(scratch.data), scratch.bytes, stream);
+}
 
 struct Block {
   Matrix wq, wk, wv, wo, gate, up, swiglu_gate, down;
@@ -473,12 +473,44 @@ Safetensors open_checkpoint(const std::filesystem::path& path) {
   return checkpoint;
 }
 
+struct ConditioningSource {
+  Safetensors checkpoint;
+  Pack pack;
+
+  ConditioningSource(const std::filesystem::path& path, std::vector<lora::Linear>& linears)
+      : checkpoint(open_checkpoint(path)),
+        pack{&checkpoint, checkpoint.has("txtfusion.projector.weight") ? "" : "model.diffusion_model.", linears} {}
+};
+
+struct AdapterKey {
+  struct Region {
+    Lora file;
+    std::vector<float> joint, layerwise, refiner;
+    bool operator==(const Region&) const = default;
+  };
+  std::vector<Lora> shared, first;
+  std::vector<Region> regions;
+  bool operator==(const AdapterKey&) const = default;
+
+  explicit AdapterKey(const LoraSets& sets)
+      : shared(sets.shared.begin(), sets.shared.end()), first(sets.first_only.begin(), sets.first_only.end()) {
+    for (const auto& r : sets.regions)
+      regions.push_back({r.file, {r.joint.begin(), r.joint.end()}, {r.layerwise.begin(), r.layerwise.end()},
+                        {r.refiner.begin(), r.refiner.end()}});
+  }
+};
+
+struct LoadedAdapters {
+  AdapterKey key;
+  adapters::Weights weights;
+};
+
 struct Request {
   Grid grid;
   cudaStream_t stream;
   Arena inputs, scratch, ring_buffer;
   Pieces streamed;
-  adapters::Weights loras;
+  LoadedAdapters loras;
   Prepared rest{};
   std::optional<Prepared> first;
   float2* rope = nullptr;
@@ -487,7 +519,7 @@ struct Request {
   int resident = 0;
 
   const Prepared& conditioning(LoraPass pass) const { return pass == LoraPass::first && first ? *first : rest; }
-  std::size_t bytes() const { return inputs.capacity() + scratch.capacity() + ring_buffer.capacity() + loras.bytes(); }
+  std::size_t bytes() const { return inputs.capacity() + scratch.capacity() + ring_buffer.capacity() + loras.weights.heap.mapped(); }
 };
 
 struct Workspaces {
@@ -541,26 +573,37 @@ std::vector<lora::Linear> adapters::linears() {
 
 struct Dit::State {
   int device;
-  Safetensors checkpoint;
-  std::string prefix;
-  Heap heap;
+  Heap heap, image_heap;
   PinnedUploader uploader{"krea_weights"};
   std::vector<lora::Linear> linears;
-  Pack io, staging;
-  ImageWeights image;
-  ConditioningWeights conditioning;
-  Arena image_buffer;
-  std::size_t block_bytes = 0;
+  ImageWeights image{};
+  ConditioningWeights conditioning{};
+  std::vector<Matrix> image_shadows, conditioning_shadows;
+  std::unique_ptr<ConditioningSource> source;
+  std::unique_ptr<Pinned> conditioning_host;
+  std::size_t block_bytes = 0, conditioning_bytes = 0;
   std::array<Block, Config::blocks> blocks{};
   std::unique_ptr<Request> request;
+  std::optional<LoadedAdapters> parked_adapters;
 
   State(const std::filesystem::path& path, int device_id)
-      : device(device_id), checkpoint(open_checkpoint(path)),
-        prefix(checkpoint.has("txtfusion.projector.weight") ? "" : "model.diffusion_model."),
-        io{&checkpoint, prefix, linears}, staging{&checkpoint, prefix, linears},
-        image(ImageWeights::layout(io)), conditioning(ConditioningWeights::layout(staging)) {}
+      : device(device_id), source(std::make_unique<ConditioningSource>(path, linears)) {
+    const auto& checkpoint = source->checkpoint;
+    auto& staging = source->pack;
+    Pack io{&checkpoint, staging.prefix, linears};
+    image = ImageWeights::layout(io);
+    conditioning = ConditioningWeights::layout(staging);
+    image_heap.reserve_host(io.layout.bytes());
+    image_heap.alloc_unmapped(io.layout.bytes());
+    io.read(image_heap.host_mut_at(0), uploader);
+    image_shadows = std::move(io.shadow_targets);
+    conditioning_shadows = std::move(staging.shadow_targets);
+    conditioning_bytes = staging.layout.bytes();
+    read_blocks(checkpoint, staging.prefix);
+    uploader.release_staging();
+  }
 
-  void read_blocks() {
+  void read_blocks(const Safetensors& checkpoint, const std::string& prefix) {
     for (int i = 0; i < Config::blocks; ++i) {
       Pack pack{&checkpoint, prefix, linears};
       blocks[i] = Block::main(pack, i);
@@ -588,7 +631,6 @@ Dit::~Dit() {
 std::unique_ptr<Dit> Dit::load(const std::filesystem::path& path, int device) {
   gpu::DeviceGuard guard(device);
   auto state = std::make_unique<State>(path, device);
-  state->read_blocks();
   return std::unique_ptr<Dit>(new Dit(std::move(state)));
 }
 
@@ -614,18 +656,22 @@ Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t
     H3_CHECK(region.joint.size() == std::size_t(g.rows()) && region.refiner.size() == std::size_t(shape.text_rows) &&
                  region.layerwise.size() == region.refiner.size() * Config::text_layers,
              "Krea DiT: invalid regional LoRA mask shape");
-  auto loras = adapters::plan(state.linears, sets, state.uploader);
+  AdapterKey key(sets);
+  if (state.parked_adapters && state.parked_adapters->key != key) state.parked_adapters.reset();
+  const bool reuse = state.parked_adapters.has_value();
+  auto loras = reuse ? adapters::Plan{} : adapters::plan(state.linears, sets, state.uploader);
+  const auto& weights = reuse ? state.parked_adapters->weights : loras.weights;
   std::vector<std::int32_t> segments(shape.text_rows + 1);
   for (int i = 0; i <= shape.text_rows; ++i) segments[i] = i * Config::text_layers;
   const int steps = static_cast<int>(cond.timesteps.size());
-  const auto work = measure(g, cond, state.conditioning, state.image, state.blocks, loras.weights, segments, rope);
-  const auto stage_bytes = state.staging.layout.bytes();
-  const auto prep_bytes = stage_bytes + std::max(work.conditioning, loras.fold_bytes);
+  const auto work = measure(g, cond, state.conditioning, state.image, state.blocks, weights, segments, rope);
+  const auto stage_bytes = state.conditioning_bytes;
+  const auto prep_bytes = stage_bytes + std::max(work.conditioning, weights.fold_bytes);
   const auto ring_bytes = k_ring_slots * state.block_bytes;
-  const auto fixed = work.persistent + state.io.layout.bytes() + loras.bytes();
+  const auto fixed = work.persistent + state.image_heap.used() + (reuse ? weights.bytes() : loras.bytes());
   std::array<std::size_t, Config::blocks> layers;
   layers.fill(state.block_bytes);
-  const auto owned = state.heap.mapped() + state.image_buffer.capacity() + (state.request ? state.request->bytes() : 0);
+  const auto owned = state.heap.mapped() + state.image_heap.mapped() + (state.request ? state.request->bytes() : 0);
   const auto resident_budget = vram::usable_bytes(state.device, owned, cap);
   const auto all_resident_bytes = state.heap.used() + fixed + std::max(prep_bytes, work.forward);
   const auto streamed_base = fixed + std::max(prep_bytes, work.forward + ring_bytes);
@@ -637,21 +683,27 @@ Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t
   if (state.request) gpu::sync_setup(state.request->stream);
   state.request.reset();
   state.heap.set_resident(keep, stream);
-  auto next = std::make_unique<Request>(Request{.grid = g, .stream = stream, .resident = resident});
+  auto next = std::make_unique<Request>(Request{.grid = g, .stream = stream, .loras = {std::move(key), {}},
+                                                .resident = resident});
   next->inputs.resize(work.persistent);
   auto inputs = nn::Ctx::over(next->inputs.at(0), next->inputs.capacity(), stream);
   next->rest = Prepared::allocate(inputs, g, steps);
   if (work.split_conditioning) next->first = Prepared::allocate(inputs, g, steps);
   next->rope = inputs.alloc<float2>(g.rows(), Config::head_dim / 2).data;
-  if (state.image_buffer.capacity() == 0) {
-    state.image_buffer.resize(state.io.layout.bytes());
-    state.io.upload(state.image_buffer.at(0), stream, state.uploader);
-  }
+  state.image_heap.restore(stream);
+  const auto* image = static_cast<const std::byte*>(state.image_heap.base());
   {
     Arena temporary;
     temporary.resize(prep_bytes);
     gpu::StreamSyncGuard drain(stream);
-    loras.upload(state.uploader, stream);
+    if (reuse) {
+      state.parked_adapters->weights.heap.restore(stream);
+      next->loras.weights = std::move(state.parked_adapters->weights);
+      state.parked_adapters.reset();
+    } else {
+      loras.upload(state.uploader, stream);
+      next->loras.weights = std::move(loras.weights);
+    }
     if (!cond.routing.empty()) {
       auto* routes = inputs.alloc<flash::TokenRoute>(1, g.rows()).data;
       CUDA_CHECK(cudaMemcpyAsync(routes, cond.routing.data(), cond.routing.size_bytes(), cudaMemcpyHostToDevice, stream));
@@ -662,21 +714,22 @@ Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t
       CUDA_CHECK(cudaMemcpyAsync(keys.data, bias.data(), keys.bytes(), cudaMemcpyHostToDevice, stream));
       next->key_bias = keys.data;
     }
-    next->loras = std::move(loras.weights);
-    state.staging.upload(temporary.at(0), stream, state.uploader);
+    if (state.source) state.source->pack.upload(temporary.at(0), stream, state.uploader);
+    else state.uploader.upload(temporary.at(0), state.conditioning_host->data(), stage_bytes, stream);
+    state.uploader.drain();
     auto c = nn::Ctx::over(temporary.at(stage_bytes), prep_bytes - stage_bytes, stream);
-    if (loras.fold_bytes > 0) {
+    if (!reuse && next->loras.weights.fold_bytes > 0) {
       auto scope = c.scope();
-      const auto scratch = c.alloc_ws(loras.fold_bytes);
-      state.io.fold(state.image_buffer.at(0), next->loras, scratch, stream);
-      state.staging.fold(temporary.at(0), next->loras, scratch, stream);
+      const auto scratch = c.alloc_ws(next->loras.weights.fold_bytes);
+      fold(state.image_shadows, image, next->loras.weights, scratch, stream);
+      fold(state.conditioning_shadows, temporary.at(0), next->loras.weights, scratch, stream);
     }
     const auto prepare = [&](LoraPass pass) {
-      const Bindings bindings{temporary.at(0), {next->loras, pass}};
+      const Bindings bindings{temporary.at(0), {next->loras.weights, pass}};
       const auto& prepared = next->conditioning(pass);
       prepare_time(c, prepared, state.conditioning, bindings, cond.timesteps);
       prepare_text(c, prepared, state.conditioning, bindings, cond.context, segments);
-      prepare_references(c, prepared, state.image.first, {state.image_buffer.at(0), bindings.loras}, cond.references);
+      prepare_references(c, prepared, state.image.first, {image, bindings.loras}, cond.references);
     };
     prepare(LoraPass::rest);
     if (next->first) prepare(LoraPass::first);
@@ -704,6 +757,33 @@ void Dit::release_request() {
   state.request.reset();
 }
 
+std::optional<std::size_t> Dit::parking_bytes() const noexcept {
+  const auto& state = *state_;
+  if (state.heap.borrowed_bytes() != 0) return std::nullopt;
+  return state.heap.mapped() + state.image_heap.mapped() + (state.source ? state.conditioning_bytes : 0) +
+      (state.request ? state.request->loras.weights.heap.mapped() : 0);
+}
+
+void Dit::park(cudaStream_t stream) {
+  auto& state = *state_;
+  gpu::DeviceGuard guard(state.device);
+  if (state.request) {
+    gpu::sync_setup(state.request->stream);
+    state.request->loras.weights.heap.park(stream, HostPin::unpinned, HostBacking::ram);
+    state.parked_adapters.emplace(std::move(state.request->loras));
+    state.request.reset();
+  }
+  state.heap.park(stream, HostPin::unpinned, HostBacking::ram);
+  state.image_heap.park(stream, HostPin::unpinned, HostBacking::ram);
+  if (state.source) {
+    auto host = Pinned::unpinned(state.conditioning_bytes);
+    state.source->pack.read(host->data(), state.uploader);
+    state.conditioning_host = std::move(host);
+    state.source.reset();
+  }
+  state.uploader.release_staging();
+}
+
 void Dit::evaluate(const Bf16* latent, Bf16* velocity, int timestep_index, LoraPass pass) {
   const auto& state = *state_;
   H3_CHECK(state.request && latent && velocity && timestep_index >= 0 && timestep_index < state.request->rest.time.rows,
@@ -713,8 +793,8 @@ void Dit::evaluate(const Bf16* latent, Bf16* velocity, int timestep_index, LoraP
   perf::Range range("dit_step");
   auto c = nn::Ctx::over(run.scratch.at(0), run.scratch.capacity(), run.stream);
   const auto& prepared = run.conditioning(pass);
-  const adapters::View loras{run.loras, pass};
-  const Bindings image{state.image_buffer.at(0), loras};
+  const adapters::View loras{run.loras.weights, pass};
+  const Bindings image{static_cast<const std::byte*>(state.image_heap.base()), loras};
   auto h = project_input(c, run.grid, prepared, state.image, image, latent);
   const auto tvec = prepared.projected_time.slice(timestep_index, 1);
   const AttentionLayout layout{.rope = run.rope, .routing = {run.routes, run.routes}, .key_bias = run.key_bias,

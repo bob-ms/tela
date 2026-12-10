@@ -263,6 +263,18 @@ fs::path resolved_checkpoint(const h3_engine* e) {
   return e ? e->options.checkpoint : fs::path{};
 }
 
+HostWeights free_vram(h3_engine& e, bool drop) {
+  gpu::DeviceGuard guard(e.options.device);
+  if (e.stream) gpu::sync_setup(e.stream);
+  e.last_result = {};
+  if (!e.pipeline) return HostWeights::dropped;
+  if (drop) {
+    e.pipeline->release_vram(e.stream);
+    return HostWeights::dropped;
+  }
+  return e.pipeline->free_vram(e.stream);
+}
+
 namespace detail {
 
 h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* ctx) {
@@ -379,14 +391,6 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out, const Edits* edi
       ms.family ? ms.family : "",
   };
   populate_outputs(e.last_result, out);
-}
-
-void free_vram(h3_engine& e) {
-  CUDA_CHECK(cudaSetDevice(e.options.device));
-  if (e.stream) gpu::sync_setup(e.stream);
-  if (e.pipeline) e.pipeline->free_vram(e.stream);
-  e.last_result = {};
-  if (e.stream) gpu::sync_setup(e.stream);
 }
 
 void quantize_checkpoint(const char* const* options, int count, const char* out_path, h3_progress_fn fn, void* ctx) {

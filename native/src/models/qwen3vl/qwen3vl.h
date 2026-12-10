@@ -346,6 +346,8 @@ const Tokenizer& tokenizer(const Encoder& encoder) noexcept;
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes);
 void release_scratch(Encoder& encoder);
+std::size_t parking_bytes(const Encoder& encoder) noexcept;
+void park(Encoder& encoder);
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
                                 std::size_t vram_budget, bool save_prefix, const Config& cfg);
@@ -443,7 +445,7 @@ inline __nv_bfloat16 f32_to_bf16(float f) noexcept {
 struct EmbedMeta {
   Dtype dtype = Dtype::bf16;
   std::filesystem::path shard_path;
-  std::size_t offset_bytes = 0;
+  std::size_t offset_bytes = 0, bytes = 0;
   std::size_t vocab_rows = 0;
   int hidden = 0;
   std::vector<float> scales;

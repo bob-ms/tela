@@ -15,6 +15,7 @@
 namespace h3 {
 
 enum class HostPin : std::uint8_t { tail, unpinned };
+enum class HostBacking : std::uint8_t { spill_allowed, ram };
 
 class Heap {
  public:
@@ -54,8 +55,9 @@ class Heap {
   void reset();
   void reset_nothrow() noexcept;
   void release_va() noexcept { release(); }
-  void set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin = HostPin::tail);
-  void park(cudaStream_t stream, HostPin pin = HostPin::tail);
+  void set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin = HostPin::tail,
+                    HostBacking backing = HostBacking::spill_allowed);
+  void park(cudaStream_t stream, HostPin pin = HostPin::tail, HostBacking backing = HostBacking::spill_allowed);
   void restore(cudaStream_t stream);
   void* base() const noexcept { return reinterpret_cast<void*>(base_); }
   std::size_t used() const noexcept { return used_; }

@@ -791,8 +791,11 @@ void serve_detail::ServerCore::register_routes() {
       const std::string& p = req.path;
       if (p == "/free") {
         if (!backend.free_vram) { send_json(res, 500, openai_error(500, "free_vram unavailable")); return; }
-        const auto [free_mb, total_mb] = backend.free_vram();
-        send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
+        const auto drop = req.has_param("drop") ? req.get_param_value("drop") : "false";
+        if (drop != "true" && drop != "false") throw BadRequest("'drop' must be true or false", "drop");
+        const auto [free_mb, total_mb, weights] = backend.free_vram(drop == "true");
+        send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
+                             {"weights", weights == engine::HostWeights::parked ? "parked" : "dropped"}});
         return;
       }
       if (p == "/v1/images/generations") { handle_image(*this, req, res, false); return; }

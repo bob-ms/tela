@@ -530,12 +530,13 @@ class H3Pipeline final : public engine::Pipeline {
 
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
 
-  void free_vram(cudaStream_t stream) override {
+  engine::HostWeights free_vram(cudaStream_t stream) override {
     if (stream) gpu::sync_setup(stream);
     model_.graph_cache.reset();
     park_heaps(model_, stream);
     codecs_.reset();
     if (stream) gpu::sync_setup(stream);
+    return model_.heap.is_parked() ? engine::HostWeights::parked : engine::HostWeights::dropped;
   }
 
   void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }

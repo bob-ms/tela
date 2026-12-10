@@ -81,7 +81,7 @@ int h3_preview_mode(const h3_engine* engine) {
 
 int h3_free_vram(h3_engine* engine) {
   if (!engine) return guarded(open_error, [] { throw std::runtime_error("h3_free_vram: no engine"); });
-  return guarded(engine->error, [&] { h3::engine::detail::free_vram(*engine); });
+  return guarded(engine->error, [&] { h3::engine::free_vram(*engine); });
 }
 
 int h3_quantize_checkpoint(const char* const* options, int count, const char* out_path,

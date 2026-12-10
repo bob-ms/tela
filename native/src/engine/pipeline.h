@@ -83,7 +83,10 @@ struct RenderResult {
   std::size_t peak_bytes = 0;
 };
 
+enum class HostWeights { parked, dropped };
+
 int render(h3_engine* engine, const h3_inputs* in, h3_outputs* out, const Edits* edits);
+HostWeights free_vram(h3_engine& engine, bool drop = false);
 
 struct Pipeline {
   virtual ~Pipeline() = default;
@@ -95,7 +98,7 @@ struct Pipeline {
   virtual RenderResult render_edit(const h3_inputs&, const Edits&, cudaStream_t, h3_progress_fn, void*) {
     throw std::runtime_error("this checkpoint does not support structured image edits");
   }
-  virtual void free_vram(cudaStream_t stream) = 0;
+  virtual HostWeights free_vram(cudaStream_t stream) = 0;
   virtual void release_vram(cudaStream_t stream) noexcept {
     try {
       free_vram(stream);

@@ -129,7 +129,10 @@ class KreaPipeline final : public engine::Pipeline {
         options_.loras, options_.identity};
     return scene_->render(request, stream, {cancel_, fn, ctx});
   }
-  void free_vram(cudaStream_t stream) override { if (scene_) scene_->free_vram(stream); }
+  engine::HostWeights free_vram(cudaStream_t stream) override {
+    return scene_ ? scene_->free_vram(stream) : engine::HostWeights::dropped;
+  }
+  void release_vram(cudaStream_t) noexcept override { if (scene_) scene_->drop_weights(); }
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_ = flag; }
 
  private:

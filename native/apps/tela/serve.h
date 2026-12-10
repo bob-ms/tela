@@ -61,9 +61,14 @@ struct RenderResult {
 
 using ProgressFn = std::function<void(int)>;
 
+struct FreedVram {
+  std::uint64_t free_mb, total_mb;
+  engine::HostWeights weights;
+};
+
 struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
-  std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
+  std::function<FreedVram(bool drop)> free_vram;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
   std::function<void()> cancel;
   std::function<nlohmann::json()> list_models;

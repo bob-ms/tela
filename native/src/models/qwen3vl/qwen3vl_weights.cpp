@@ -1633,6 +1633,7 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
   out.dtype = tv.dtype;
   out.shard_path = sl.file->path();
   out.offset_bytes = sl.offset_bytes;
+  out.bytes = sl.bytes;
   out.vocab_rows = static_cast<std::size_t>(tv.shape[0]);
   out.hidden = int(tv.shape[1]);
   if (tv.dtype == Dtype::i8) {

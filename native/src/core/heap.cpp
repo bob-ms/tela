@@ -638,7 +638,7 @@ std::byte* Heap::host_mut_at(std::size_t offset, std::size_t commit_bytes) {
   return host_->data() + offset;
 }
 
-void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin) {
+void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin, HostBacking backing) {
   if (used_ == 0) {
     is_parked_ = false;
     return;
@@ -660,7 +660,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
       if (host_ != nullptr && host_->is_pinned()) gpu::sync_setup(stream);
       ensure_host(used_, k_no_tail);
       const std::size_t snap_bytes = snap_end - target_mapped;
-      if (os::prefers_nvme_spill(snap_bytes)) {
+      if (backing == HostBacking::spill_allowed && os::prefers_nvme_spill(snap_bytes)) {
         spill_device_range(target_mapped, snap_bytes, reinterpret_cast<const void*>(base_ + target_mapped), stream);
       } else {
         const std::vector<Copy> copies = sources(target_mapped, snap_bytes);
@@ -751,7 +751,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
   if (uploader_ && (is_parked_ || mapped_ >= used_ || pin == HostPin::unpinned)) uploader_->release_staging();
 }
 
-void Heap::park(cudaStream_t stream, HostPin pin) { set_resident(0, stream, pin); }
+void Heap::park(cudaStream_t stream, HostPin pin, HostBacking backing) { set_resident(0, stream, pin, backing); }
 
 void Heap::restore(cudaStream_t stream) { set_resident(used_, stream); }
 

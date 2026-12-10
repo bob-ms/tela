@@ -50,6 +50,7 @@ struct Encoder {
   std::filesystem::path checkpoint_path;
   Config cfg;
   detail::EmbedMeta embed;
+  std::unique_ptr<Pinned> embed_host;
   Tokenizer tokenizer;
   Host host;
   linear::Path nvfp4_proj_path = linear::Path::base;
@@ -649,7 +650,9 @@ void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, OnV
 class EmbedReader {
  public:
   explicit EmbedReader(const Encoder& e) : meta_(e.embed), hidden_(e.cfg.hidden) {
-    if (e.file) {
+    if (e.embed_host) {
+      mapped_ = e.embed_host->data();
+    } else if (e.file) {
       mapped_ = e.file->at(std::string(e.cfg.lm_root()) + "embed_tokens.weight").data;
     } else {
       stream_.open(meta_.shard_path, std::ios::binary);
@@ -1676,6 +1679,45 @@ void release_scratch(Encoder& encoder) {
   if (encoder.plato_key) encoder.plato_key->release_gpu();
   if (encoder.uploader) encoder.uploader->release_gpu();
   encoder.d2h_stage.reset();
+}
+
+std::size_t parking_bytes(const Encoder& e) noexcept {
+  std::size_t bytes = e.embed_host ? 0 : e.embed.bytes;
+  for (const auto& piece : e.host.pieces.copies)
+    for (const auto& copy : piece)
+      if (e.file || copy.file) bytes += copy.bytes;
+  return bytes;
+}
+
+void park(Encoder& e) {
+  release_scratch(e);
+  if (e.embed_host) return;
+  const auto embed_bytes = e.embed.bytes;
+  auto embedding = Pinned::unpinned(embed_bytes);
+  PinnedUploader uploader("text_park");
+  if (e.file) {
+    uploader.read_host(embedding->data(), e.file->slice(e.file->at(std::string(e.cfg.lm_root()) + "embed_tokens.weight")));
+    auto region = Pinned::unpinned(parking_bytes(e) - embed_bytes);
+    auto pieces = e.host.pieces;
+    std::vector<HostCopy> jobs;
+    auto* dst = region->data();
+    for (auto& piece : pieces.copies)
+      for (auto& copy : piece) {
+        jobs.push_back({dst, e.file->slice(copy.host, copy.bytes)});
+        copy = {dst, copy.offset, copy.bytes};
+        dst += copy.bytes;
+      }
+    uploader.read_host_batch(jobs);
+    e.file.reset();
+    e.host.pieces = std::move(pieces);
+    e.host.region = std::move(region);
+  } else {
+    H3_CHECK(e.host.region, "text parking requires dense text weights");
+    const os::MappedFile file(e.embed.shard_path);
+    uploader.read_host(embedding->data(), {file.data() + e.embed.offset_bytes, embed_bytes, &file, e.embed.offset_bytes});
+    e.host.region->unpin();
+  }
+  e.embed_host = std::move(embedding);
 }
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
