@@ -29,7 +29,9 @@ class ConvertComfyTe(unittest.TestCase):
             base + ".weight_scale": torch.tensor(0.25),
             base + ".comfy_quant": torch.tensor(list(b'{"format":"float8_e4m3fn","full_precision_matrix_mult":false}'),
                                                dtype=torch.uint8),
-            "model.visual.patch_embed.proj.weight": torch.ones(1, dtype=torch.bfloat16),
+            "model.visual.patch_embed.proj.weight": torch.ones((2, 3, 2, 16, 16), dtype=torch.bfloat16),
+            "model.visual.blocks.23.attn.qkv.bias": torch.arange(6, dtype=torch.bfloat16),
+            "model.visual.deepstack_merger_list.2.norm.weight": torch.ones(8, dtype=torch.bfloat16),
         }, path)
         return path
 
@@ -66,6 +68,25 @@ class ConvertComfyTe(unittest.TestCase):
                 negatives = ((i >> 6) == 3) + (((i >> 4) & 3) == 3) + (((i >> 2) & 3) == 3) + ((i & 3) == 3)
                 self.assertEqual(code, (-1) ** negatives * 127)
             self.assertEqual(result.get_tensor(prefix + "embed_tokens.weight").dtype, torch.bfloat16)
+
+    def assert_vision_preserved(self, precision):
+        source = self.source("model.")
+        path = self.dir / f"grounded_{precision}.safetensors"
+        convert(source, path, precision, vision=True)
+        hashes = json.loads(path.with_suffix(".sha256.json").read_text())
+        with safe_open(path, framework="pt") as result, safe_open(source, framework="pt") as stock:
+            for key in ("model.visual.patch_embed.proj.weight", "model.visual.blocks.23.attn.qkv.bias",
+                        "model.visual.deepstack_merger_list.2.norm.weight"):
+                weight = result.get_tensor(key)
+                self.assertEqual(weight.dtype, torch.bfloat16)
+                self.assertTrue(torch.equal(weight, stock.get_tensor(key)))
+                self.assertEqual(hashes[key], hashlib.sha256(weight.view(torch.uint8).numpy()).hexdigest())
+
+    def test_grounded_bf16_preserves_vision_weights_and_biases_with_hashes(self):
+        self.assert_vision_preserved("bf16")
+
+    def test_grounded_int8_preserves_vision_weights_and_biases_with_hashes(self):
+        self.assert_vision_preserved("int8_convrot")
 
 
 if __name__ == "__main__":

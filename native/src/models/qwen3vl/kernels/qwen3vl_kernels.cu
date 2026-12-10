@@ -1,5 +1,6 @@
 #include "models/qwen3vl/kernels/qwen3vl_kernels.h"
 
+#include "core/cast.cuh"
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
@@ -457,7 +458,12 @@ __device__ float sample_rgb(const std::uint8_t* rgb, int sh, int sw, int dh, int
   return (top + (bot - top) * wy) * (1.0f / 255.0f);
 }
 
-__global__ void patchify_span_kernel(const std::uint8_t* rgb0, int h0, int w0, const std::uint8_t* rgb1, int h1, int w1,
+__device__ float sample_rgb(const float* rgb, int, int w, int, int, int y, int x, int c) {
+  return rgb[(std::size_t(y) * w + x) * 3 + c];
+}
+
+template <typename Pixel>
+__global__ void patchify_span_kernel(const Pixel* rgb0, int h0, int w0, const Pixel* rgb1, int h1, int w1,
                                      int grid_h, int grid_w, int patch_size, int temporal_patch, int spatial_merge,
                                      float* out) {
   const int r = blockIdx.x;
@@ -500,6 +506,20 @@ __global__ void build_rope_kernel(const std::int32_t* segs, const int2* grids, i
   rope[std::size_t(r) * vision_half_dim + j] = make_float2(float(cos(angle)), float(sin(angle)));
 }
 
+template <PositionPrecision precision>
+__device__ float position_round(float x) {
+  if constexpr (precision == PositionPrecision::bf16) return __bfloat162float(__float2bfloat16_rn(x));
+  return x;
+}
+
+template <PositionPrecision precision>
+__device__ float interpolate_pos(float w00, float w01, float w10, float w11, float a, float b, float c, float d) {
+  const float p00 = position_round<precision>(w00 * a), p01 = position_round<precision>(w01 * b);
+  const float p10 = position_round<precision>(w10 * c), p11 = position_round<precision>(w11 * d);
+  return position_round<precision>(position_round<precision>(position_round<precision>(p00 + p01) + p10) + p11);
+}
+
+template <PositionPrecision precision>
 __global__ void add_pos_embed_kernel(const float* patch_out, const __nv_bfloat16* pos_table, const std::int32_t* segs,
                                      const int2* grids, int span_count, int vision_hidden, int pos_grid,
                                      int spatial_merge, float* x) {
@@ -516,10 +536,10 @@ __global__ void add_pos_embed_kernel(const float* patch_out, const __nv_bfloat16
   const int h0 = min(int(floor(fy)), pos_grid - 1), h1 = min(h0 + 1, pos_grid - 1);
   const int w0 = min(int(floor(fx)), pos_grid - 1), w1 = min(w0 + 1, pos_grid - 1);
   const double dh = fy - double(h0), dw = fx - double(w0);
-  const float wt00 = float((1.0 - dh) * (1.0 - dw));
-  const float wt01 = float((1.0 - dh) * dw);
-  const float wt10 = float(dh * (1.0 - dw));
-  const float wt11 = float(dh * dw);
+  const float wt00 = position_round<precision>(float((1.0 - dh) * (1.0 - dw)));
+  const float wt01 = position_round<precision>(float((1.0 - dh) * dw));
+  const float wt10 = position_round<precision>(float(dh * (1.0 - dw)));
+  const float wt11 = position_round<precision>(float(dh * dw));
 
   const auto* p00 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * pos_grid + w0) * vision_hidden);
   const auto* p01 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * pos_grid + w1) * vision_hidden);
@@ -534,8 +554,8 @@ __global__ void add_pos_embed_kernel(const float* patch_out, const __nv_bfloat16
     const float2 c01 = __bfloat1622float2(p01[c]);
     const float2 c10 = __bfloat1622float2(p10[c]);
     const float2 c11 = __bfloat1622float2(p11[c]);
-    const float px0 = wt00 * c00.x + wt01 * c01.x + wt10 * c10.x + wt11 * c11.x;
-    const float px1 = wt00 * c00.y + wt01 * c01.y + wt10 * c10.y + wt11 * c11.y;
+    const float px0 = interpolate_pos<precision>(wt00, wt01, wt10, wt11, c00.x, c01.x, c10.x, c11.x);
+    const float px1 = interpolate_pos<precision>(wt00, wt01, wt10, wt11, c00.y, c01.y, c10.y, c11.y);
     dst[c] = make_float2(a.x + px0, a.y + px1);
   }
 }
@@ -547,6 +567,12 @@ __global__ void add_residual_f32_kernel(float* x, const float* y, std::size_t ve
   const auto* yp = reinterpret_cast<const float4*>(y);
   const float4 a = xp[i], b = yp[i];
   xp[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+template <class Src, class Dst>
+__global__ void cast_kernel(const Src* __restrict__ src, Dst* __restrict__ dst, std::size_t n) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (i < n) dst[i] = from_f32<Dst>(to_f32(src[i]));
 }
 
 __global__ void widen_kernel(const __nv_bfloat16* src, float* dst, std::size_t vecs) {
@@ -706,6 +732,14 @@ void patchify_span(const std::uint8_t* rgb0, int h0, int w0, const std::uint8_t*
   CUDA_CHECK(cudaGetLastError());
 }
 
+void patchify_span(const float* rgb, int grid_h, int grid_w, int patch_size, int temporal_patch, int spatial_merge,
+                   float* out, cudaStream_t stream) {
+  const int h = grid_h * patch_size, w = grid_w * patch_size;
+  patchify_span_kernel<<<grid_h * grid_w, k_block_threads, 0, stream>>>(
+      rgb, h, w, rgb, h, w, grid_h, grid_w, patch_size, temporal_patch, spatial_merge, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void build_rope(const std::int32_t* segs, const int2* grids, int span_count, int patches, int vision_head_dim,
                 int spatial_merge, float2* rope, cudaStream_t stream) {
   if (patches == 0) return;
@@ -716,11 +750,15 @@ void build_rope(const std::int32_t* segs, const int2* grids, int span_count, int
 }
 
 void add_pos_embed(const float* patch_out, const __nv_bfloat16* pos_table, const std::int32_t* segs, const int2* grids,
-                   int span_count, int patches, int vision_hidden, int pos_grid, int spatial_merge, float* x,
-                   cudaStream_t stream) {
+                   int span_count, int patches, int vision_hidden, int pos_grid, int spatial_merge,
+                   PositionPrecision positions, float* x, cudaStream_t stream) {
   if (patches == 0) return;
-  add_pos_embed_kernel<<<patches, k_block_threads, 0, stream>>>(patch_out, pos_table, segs, grids, span_count,
-                                                                vision_hidden, pos_grid, spatial_merge, x);
+  if (positions == PositionPrecision::bf16)
+    add_pos_embed_kernel<PositionPrecision::bf16><<<patches, k_block_threads, 0, stream>>>(
+        patch_out, pos_table, segs, grids, span_count, vision_hidden, pos_grid, spatial_merge, x);
+  else
+    add_pos_embed_kernel<PositionPrecision::fp32><<<patches, k_block_threads, 0, stream>>>(
+        patch_out, pos_table, segs, grids, span_count, vision_hidden, pos_grid, spatial_merge, x);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -728,6 +766,18 @@ void add_residual(float* x, const float* y, std::size_t n, cudaStream_t stream) 
   if (n == 0) return;
   const std::size_t vecs = n / 4;
   add_residual_f32_kernel<<<blocks_for(vecs, k_block_threads), k_block_threads, 0, stream>>>(x, y, vecs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void cast(const float* src, __half* dst, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  cast_kernel<<<blocks_for(n, k_block_threads), k_block_threads, 0, stream>>>(src, dst, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void cast(const __half* src, float* dst, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  cast_kernel<<<blocks_for(n, k_block_threads), k_block_threads, 0, stream>>>(src, dst, n);
   CUDA_CHECK(cudaGetLastError());
 }
 

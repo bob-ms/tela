@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert ComfyUI Qwen3-VL fp8_scaled language weights; leave vision for stage 2."""
+"""Convert ComfyUI Qwen3-VL fp8_scaled language weights and optionally retain the BF16 vision tower."""
 
 import argparse
 import hashlib
@@ -18,6 +18,7 @@ from safetensors import safe_open
 
 DTYPE_BYTES = {"I8": 1, "BF16": 2, "F32": 4}
 LM_PREFIXES = ("model.language_model.", "model.")
+VISION_PREFIXES = ("model.visual.", "visual.")
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,20 @@ def tensors(source, int8):
                 yield Tensor(key + "_scale", "F32", [shape[0], 1], key)
         else:
             raise ValueError(f"{key}: unsupported source {dtype} {shape}")
+
+
+def vision_tensors(source):
+    keys = source.keys()
+    roots = [p for p in VISION_PREFIXES if p + "patch_embed.proj.weight" in keys]
+    if len(roots) != 1:
+        raise ValueError("expected exactly one Qwen3-VL vision tower")
+    for key in keys:
+        if not key.startswith(roots[0]):
+            continue
+        info = source.get_slice(key)
+        if info.get_dtype() != "BF16":
+            raise ValueError(f"{key}: expected BF16 vision weight")
+        yield Tensor(key, "BF16", info.get_shape(), key)
 
 
 def convrot():
@@ -113,14 +128,17 @@ def write_checkpoint(source, specs, output, rotation):
     return hashes
 
 
-def convert(source_path: Path, output: Path, precision: str):
+def convert(source_path: Path, output: Path, precision: str, *, vision=False):
     if sys.byteorder != "little":
         raise RuntimeError("safetensors conversion requires a little-endian host")
     int8 = precision == "int8_convrot"
     rotation = convrot() if int8 else None
     output.parent.mkdir(parents=True, exist_ok=True)
     with safe_open(source_path, framework="pt") as source:
-        specs = sorted(tensors(source, int8), key=lambda spec: (-DTYPE_BYTES[spec.dtype], spec.key))
+        specs = list(tensors(source, int8))
+        if vision:
+            specs.extend(vision_tensors(source))
+        specs.sort(key=lambda spec: (-DTYPE_BYTES[spec.dtype], spec.key))
         hashes = write_checkpoint(source, specs, output, rotation)
     output.with_suffix(".sha256.json").write_text(json.dumps(hashes, indent=2, sort_keys=True) + "\n")
     print(f"{source_path.name} -> {output}: {len(hashes)} tensors", flush=True)
@@ -131,12 +149,15 @@ def main():
     parser.add_argument("source", type=Path, nargs="+")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--precision", choices=("bf16", "int8_convrot", "both"), default="both")
+    parser.add_argument("--vision", action="store_true", help="include the BF16 vision tower")
     args = parser.parse_args()
     modes = ("bf16", "int8_convrot") if args.precision == "both" else (args.precision,)
     for mode in modes:
         for source in args.source:
             name = source.stem.removesuffix("-fp8_scaled").removesuffix("_fp8_scaled")
-            convert(source, args.output_dir / f"{name}_{mode}.safetensors", mode)
+            if args.vision:
+                name += "_grounded"
+            convert(source, args.output_dir / f"{name}_{mode}.safetensors", mode, vision=args.vision)
 
 
 if __name__ == "__main__":

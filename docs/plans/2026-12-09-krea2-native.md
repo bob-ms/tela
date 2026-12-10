@@ -206,10 +206,19 @@ error.
   334-336, 399-401`). `tools/convert_comfy_te.py` converts both ComfyUI fp8_scaled files (each prefix) to bf16 and
   to tela int8 convrot, with a per-tensor checksum log. Gates in order: token ids, bf16 taps against the fp8
   oracle, then int8 taps. Production weights are the converted Huihui file for the scene and the converted stock
-  file for regional and face pass; whether to switch either to a requantisation from the original bf16 weights is
-  decided on stage-1 measurements. The vision tower for the 4B (24 blocks, deepstack taps) is converted and gated
-  in stage 2. `convert_comfy_te.py --output-dir /data/rocket/models/krea <inputs>` writes the language weights
-  only, keeping embeddings and norms in bf16 in both formats. With PyTorch and safetensors installed, run
+  file for regional and face pass. BF16 is the Krea default; INT8 ConvRot is opt-in. The converter defaults to
+  language-only output, keeping embeddings and norms in BF16 in both formats. For grounded encode, use
+  `tools/convert_comfy_te.py --vision --precision bf16 --output-dir /data/rocket/models/krea <stock-fp8-file>`.
+  This adds the unmodified BF16 tower (24 blocks, deepstack at 5, 11, 17) to the stock language weights in
+  `qwen3vl_4b_grounded_bf16.safetensors` and checksums both. The existing qwen3vl vision forward and language
+  DeepStack injection use the checkpoint's 4B config. Grounded encode matches stock ComfyUI's BF16 vision position
+  interpolation and uses FP16 flash attention to preserve accuracy in the single-image DeepStack outputs. H3 retains
+  FP32 position interpolation and BF16 attention. The layout returns the caption offset relative to the retained
+  conditioning, including both delimiters for each image before the caption.
+  `tools/capture_krea_grounded.py` imports ComfyUI and Krea2EditGroundedEncode to capture the K2 caption with K1
+  at 1024 and with the canonical Mercy reference added at 768. The captures and FP32 perturbations for
+  `ctest -V -R '^krea_te_grounded$'` live under `$H3_DATA/goldens/krea/stage2/te/`.
+  With PyTorch and safetensors installed, run
   `python3 -m unittest discover -s tools -p test_convert_comfy_te.py` to check the converter fixtures.
   Run `H3_DATA=/data/rocket/models ctest --test-dir
   <build> -V -R '^krea_te_taps$'` under the GPU lease to measure the 2816x1584 K1 taps for both Huihui outputs.
@@ -305,7 +314,11 @@ error.
   `tools/convert_facemask.py`, plus `face_masks.py`'s post-processing for both modes and its error text.
 - **D11. Resampling primitives.** PIL Lanczos on uint8, torch bilinear (align_corners false), torch bicubic with
   antialias, area downscale and Qwen smart_resize, each a host or GPU primitive with CPU tests against PIL and torch
-  values.
+  values. Grounded encode caps the long side with torch-style area bins, then reuses Qwen smart_resize and
+  host bilinear (align_corners false). It sends packed RGB float pixels to patchification without a second
+  uint8 round trip. The regional caller supplies the scene after the canvas cover resize, as V9 does before
+  grounding; the standalone K1 encoder oracle takes the raw image instead. `krea_grounding` pins both resize
+  stages and the two-image token layout against values captured in ComfyUI on CPU.
 - **D12. Requests and jobs.** Submit Krea as an async image job: `POST /v1/images/generations` and
   `/v1/images/edits` accept `"async": true` and return `202` and a job id. `background` remains the ignored
   OpenAI style string. Poll `GET /v1/images/{id}`, fetch `/content` when complete, and `DELETE` to remove or

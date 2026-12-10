@@ -1,0 +1,22 @@
+#pragma once
+
+#include <span>
+#include <vector>
+
+namespace h3::media {
+
+struct ImageSize {
+  int h = 0, w = 0;
+  bool operator==(const ImageSize&) const = default;
+};
+
+struct RgbView {
+  std::span<const float> pixels;
+  ImageSize size;
+};
+
+ImageSize cap_long_side(ImageSize size, int max_px);
+std::vector<float> resize_area(RgbView input, ImageSize size);
+std::vector<float> resize_bilinear(RgbView input, ImageSize size);
+
+}

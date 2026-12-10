@@ -3,6 +3,7 @@
 #include "core/ring.h"
 #include "core/spill_file.h"
 #include "core/safetensors.h"
+#include "kernels/flash/flash.h"
 #include "kernels/linear/linear.h"
 
 #include <cuda_bf16.h>
@@ -260,6 +261,7 @@ struct Picture {
   int h = 0, w = 0;
   std::vector<std::uint8_t> vision_keep;
   int label_index = 0;
+  const float* rgb_f32 = nullptr;
 };
 
 struct Video {
@@ -305,6 +307,18 @@ struct Batch {
   std::vector<Prompt> prompts;
 };
 
+enum class PositionPrecision : std::uint8_t { fp32, bf16 };
+
+struct VisionPrecision {
+  PositionPrecision positions = PositionPrecision::fp32;
+  flash::Dtype attention = flash::Dtype::bf16;
+};
+
+struct VisionFeatures {
+  std::vector<__nv_bfloat16> merged;
+  std::array<std::vector<__nv_bfloat16>, 4> deepstack;
+};
+
 struct TokenBatch {
   std::span<const std::int32_t> ids;
   std::span<const float> positions = {};
@@ -313,6 +327,8 @@ struct TokenBatch {
   std::span<const std::pair<int, int>> vision_spans = {};
   bool apply_final_norm = true;
   std::span<const int> taps = {};
+  VisionFeatures* capture_vision = nullptr;
+  VisionPrecision vision_precision = {};
 };
 
 struct Encoder;
@@ -402,7 +418,8 @@ void patchify(std::span<const Span> spans, const Config& cfg, void* rgb_scratch,
 void run_vision(Ring& ring, const Config& cfg, std::span<const Span> spans, void* scratch, const VisionOut& out,
                 cudaStream_t stream);
 void run_vision_pieces(Ring& ring, const Config& cfg, int v_pieces, std::span<const Span> spans, void* scratch,
-                       const VisionOut& out, int max_chunk_patches, cudaStream_t stream);
+                       const VisionOut& out, int max_chunk_patches, cudaStream_t stream,
+                       VisionPrecision precision = {});
 
 namespace detail {
 

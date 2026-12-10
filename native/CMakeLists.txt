@@ -216,6 +216,7 @@ add_library(h3_common STATIC
   src/models/common/fit.cpp
   src/models/common/tile.cpp
   src/models/common/resample.cpp
+  src/models/common/image_resize.cpp
   src/models/common/torch_randn.cpp
 )
 target_link_libraries(h3_common PUBLIC h3_vram h3_nn h3_gpu h3_plan)
@@ -590,6 +591,7 @@ if(H3_TESTS)
   h3_add_test(cpu krea_sampler tests/cpu/krea_sampler.cpp h3_krea_pipeline)
   target_sources(test_krea_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu krea_text tests/cpu/krea_text.cpp h3_krea_pipeline)
+  h3_add_test(cpu krea_grounding tests/cpu/krea_grounding.cpp h3_krea_pipeline)
   h3_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp h3_engine_util)
   h3_add_test(cpu gpu_pick tests/cpu/gpu_pick.cpp h3_gpu h3_engine)
   h3_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels_linear_int4_hsvd.cpp h3_kernels)
@@ -685,6 +687,7 @@ if(H3_TESTS)
   h3_add_test(l1 krea_dit_forward tests/l1/krea_dit_forward.cpp h3_krea_dit)
   h3_add_test(l1 krea_dit_lora_forward tests/l1/krea_dit_lora_forward.cpp h3_krea_dit)
   h3_add_test(l1 krea_te_taps tests/l1/krea_te_taps.cpp h3_krea_pipeline)
+  h3_add_test(l1 krea_te_grounded tests/l1/krea_te_grounded.cpp h3_krea_pipeline)
   h3_add_test(l1 krea_scene_rest tests/l1/krea_scene_rest.cpp h3_krea_pipeline)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
