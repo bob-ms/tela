@@ -539,12 +539,12 @@ regional LoRA strengths are multiplied by 1.1.
 Attention routing is off by default to match deployed ComfyUI; region LoRA masks still apply.
 Use `--routing on` (or `"routing": true` in the edit spec) to enable routing explicitly.
 
-### Supplied-mask face pass (HTTP)
+### Face pass (HTTP)
 
-Post an async `/v1/images/edits` request with the completed keyframe at `image[0]` and one or two
-`characters` in left-to-right order. Each active character takes its `lora`, `strength`, `prompt`,
-its mask image index `mask`, and a `box` with pixel `x`, `y`, `w`, `h` describing that crop. Image
-indices are contiguous; each character mask and subject photo uses its own index.
+Post to `/v1/images/edits` with the completed keyframe at `image[0]` and one or two `characters`.
+Each entry takes its own `lora`, `strength`, and `prompt`. To supply a mask, include that character's
+`mask` image index and a `box` with pixel `x`, `y`, `w`, `h` describing its crop. Indexed images
+are contiguous; each supplied mask and subject photo uses its own index.
 
 | Field in `characters[i]` | Accepted | Default |
 |---|---|---|
@@ -559,7 +559,37 @@ The subject photo is encoded for that request as both Qwen3-VL grounding and a D
 Krea accepts no pre-encoded H3 RefPack. With `face_reference: false`, omit `ref`, `ref_boost`, and
 that photo. The original crop still supplies the initial latent and remains the sole image in
 both conditioning paths. Turning `color_match` off only bypasses Reinhard, not Lanczos or the
-masked paste. Unknown character fields and generation-only options on edits are rejected.
+masked paste. Unknown character fields and generation-only options on edits return HTTP 400.
+
+Omit a character's `mask` and `box` to detect and mask its face inside tela. Without regions,
+characters are assigned left to right. Set the optional top-level `face_masks` object to tune
+native detection; it is valid only on a Krea face pass with no supplied masks. In multipart,
+send `face_masks` as a JSON field. If a request mixes supplied and native masks without
+`face_masks`, the detector still expects one face per character, including supplied or inactive
+slots. Only active characters without a supplied mask use the generated masks.
+
+| Field in `face_masks` | Accepted | Default |
+|---|---|---|
+| `mask` | `parse` (head parser and person segmentation) or `ellipse` | `parse` |
+| `target` | Integer multiple of 16 in 16–16,384; target short side of the crop | 4096 |
+| `maxMp` | Number 0.1–16; caps the upscaled crop area in millions of pixels | 2 |
+| `allowFewer` | Boolean; skip missing faces rather than fail the pass | `false` |
+| `regions` | One normalized `[x0,y0,x1,y1]` box per character, in character order | None |
+
+With regions, a face center must lie inside its character's box. Tela chooses the closest
+one-to-one assignment by total distance and rejects an ambiguous match. With `allowFewer`, a
+region with no candidate stays empty, or, without regions, detected faces fill slots from the
+left. Small background faces are discarded. Additional foreground faces not selected by a
+region are counted; without regions they still cause a face-count error. Masks generated for
+two faces never overlap. Unknown fields or inapplicable `face_masks` return HTTP 400; face-count
+errors name the requested count, found count, and the detected boxes.
+
+A completed native detection supplies `faceCount`, `faceSlots` (zero-based character indices
+with a face), and `extraFaces` (unassigned foreground faces, zero without regions). These fields
+are top-level in the synchronous reply or the completed async `GET /v1/images/{id}` reply. A
+slot not listed in `faceSlots` was not found; a found slot can still have `denoise: 0`. Without
+`face_masks`, a pass with all zero denoises does not detect faces. Supplying `face_masks` runs
+detection even for an all-zero pass, reporting faces without changing the keyframe.
 
 ## RefMod, Storyboards & Localized Inpainting
 
@@ -758,7 +788,8 @@ Pass indexed inputs as JSON keys `"image[0]"`, `"image[1]"`, … or multipart fi
 - `regions`: one or two `{lora, strength, prompt, box}` objects. `lora` is a LoRA asset ID, `strength` is in `[0,2]` (zero disables a slot), and `prompt` is non-empty. At least one slot must be active. `box` has `x,y` in `[0,1]`, `w,h` in `(0,1]`, and non-empty `desc`. The box must fit the frame to within `1e-9`. Supply the scene as `image[0]` and a non-empty `description`. The regional edit takes no other images or masks. The `description` replaces the top-level `prompt`.
 - `crop`: columns to remove from **each** side after decoding, default `0`. A nonzero crop requires explicit dimensions (`size` or `width`/`height`). Crop is a non-negative integer with `2*crop < width`.
 - `routing`: boolean, default `false`. Masks still apply when routing is off.
-- `characters`: one or two `{lora, strength, prompt, denoise, ref, mask, box}` objects for a supplied-mask face pass. Put the finished keyframe at `image[0]`. `ref` and `mask` are distinct positive indices into the indexed images. `box` is `{x,y,w,h}` in keyframe pixels; the mask image must be exactly `w × h`. The mask's red channel is the blend weight (`0` preserves the keyframe; `255` uses the edited crop). `strength` is in `[0,2]`, and `denoise` is in `[0,1]`. A zero-denoise slot skips rendering and needs no `mask` or `box`. Do not combine this with regional edits or a nonzero `crop`. The result preserves keyframe dimensions. Face detection and `tela render --regional` support for face passes are not part of this path.
+- `characters`: one or two character entries for a [face pass](#face-pass-http). Put the completed keyframe at `image[0]`. `ref` and a supplied `mask` are distinct positive indices into the indexed images. A supplied `box` is `{x,y,w,h}` in keyframe pixels; the mask image must be exactly `w × h`. Its red channel is the blend weight (`0` preserves the keyframe; `255` uses the edited crop). `strength` is in `[0,2]`, and `denoise` is in `[0,1]`. Omit `mask` and `box` for native detection. A zero-denoise slot skips rendering. Do not combine face passes with regional edits or a nonzero `crop`. The result preserves keyframe dimensions.
+- `face_masks`: optional native mask options (`mask`, `target`, `maxMp`, `allowFewer`, `regions`). Use only on a Krea face pass without supplied masks. Read `faceCount`, `faceSlots`, and `extraFaces` from the completed response when detection ran.
 
 Unknown fields in the edit schema are refused. Validation errors return HTTP `400` with an `error.param` such as `regions[0].box.w`.
 

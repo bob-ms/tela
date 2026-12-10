@@ -25,6 +25,26 @@ struct Region {
   RegionBox box;
 };
 
+struct FaceRegion {
+  double x0, y0, x1, y1;
+  bool operator==(const FaceRegion&) const = default;
+};
+
+enum class FaceMaskMode { parse, ellipse };
+
+struct FaceMaskOptions {
+  FaceMaskMode mode = FaceMaskMode::parse;
+  int target = 4096;
+  double max_mp = 2.0;
+  bool allow_fewer = false;
+  std::vector<FaceRegion> regions;
+};
+
+struct FaceMaskReport {
+  std::vector<std::size_t> face_slots;
+  int extra_faces = 0;
+};
+
 struct CharacterMask {
   std::size_t image;
   PixelBox box;
@@ -46,8 +66,11 @@ struct Edits {
   int crop = 0;
   std::vector<Character> characters;
   bool routing = false;
+  std::optional<FaceMaskOptions> face_masks;
 
-  bool empty() const noexcept { return regions.empty() && description.empty() && crop == 0 && characters.empty() && !routing; }
+  bool empty() const noexcept {
+    return regions.empty() && description.empty() && crop == 0 && characters.empty() && !routing && !face_masks;
+  }
 };
 
 }

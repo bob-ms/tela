@@ -580,7 +580,8 @@ engine::RenderResult Scene::render(media::Rgb8View frame, std::span<const FaceCr
 }
 
 engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span<const engine::Character> characters,
-                                   const Lora& identity, cudaStream_t stream, SceneProgress progress) {
+                                   const Lora& identity, cudaStream_t stream, SceneProgress progress,
+                                   const std::optional<engine::FaceMaskOptions>& mask_options) {
   H3_CHECK(!images.empty(), "Krea face pass requires a keyframe");
   const auto frame = picture(images.front());
   const auto passes = face::plan(characters);
@@ -593,12 +594,12 @@ engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span
              "Krea face pass requires a valid crop mask image index");
   }
   const auto needs_mask = [&](const face::Pass& pass) { return !characters[pass.slot].mask; };
-  std::vector<face::Mask> generated;
-  if (std::ranges::any_of(passes, needs_mask)) {
+  std::optional<face::Masks> generated;
+  if (mask_options || std::ranges::any_of(passes, needs_mask)) {
     cancelled(progress);
     const auto& a = state_->assets;
-    generated = face::masks(frame, int(characters.size()), facemask::Mode::parse, a.masks,
-                             {a.device, a.vram_budget_bytes, stream});
+    generated = face::masks(frame, int(characters.size()), mask_options.value_or(engine::FaceMaskOptions{}),
+                             a.masks, {a.device, a.vram_budget_bytes, stream});
   }
   const auto supplied = [&](const engine::CharacterMask& binding) {
     const auto mask = picture(images[binding.image]);
@@ -620,8 +621,9 @@ engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span
   crops.reserve(passes.size());
   for (const auto& pass : passes) {
     const auto& ch = characters[pass.slot];
+    if (!ch.mask && !generated->slots[pass.slot]) continue;
     auto& data = storage[crops.size()];
-    data.mask = ch.mask ? supplied(*ch.mask) : std::move(generated[pass.slot]);
+    data.mask = ch.mask ? supplied(*ch.mask) : std::move(*generated->slots[pass.slot]);
     std::optional<media::RgbView> reference;
     if (pass.ref) {
       const auto ref = picture(images[*pass.ref]);
@@ -638,7 +640,9 @@ engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span
                       ch.steps.value_or(Config::regional_steps), ch.ref_boost.value_or(face::k_subject_weight)},
                      ch.color_match});
   }
-  return render(frame, crops, stream, progress);
+  auto result = render(frame, crops, stream, progress);
+  if (generated) result.face_masks = std::move(generated->report);
+  return result;
 }
 
 engine::HostWeights Scene::free_vram(cudaStream_t stream) {

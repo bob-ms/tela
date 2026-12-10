@@ -8,7 +8,7 @@
 namespace h3::cli::serve_detail {
 namespace {
 
-constexpr std::array k_edit_fields{"regions", "characters", "description", "crop", "routing"};
+constexpr std::array k_edit_fields{"regions", "characters", "description", "crop", "routing", "face_masks"};
 
 bool is_edit_field(std::string_view key) { return std::ranges::find(k_edit_fields, key) != k_edit_fields.end(); }
 

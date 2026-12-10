@@ -1,26 +1,32 @@
 #include "models/krea/face.h"
 
+#include "models/facemask/mask.h"
+
 namespace h3::models::krea::face {
 
-std::vector<Mask> masks(media::Rgb8View frame, int count, facemask::Mode mode, const facemask::Assets& assets,
-                        facemask::Execution run) {
-  const auto boxes = facemask::select(facemask::detect(frame, assets.face, run), count);
-  std::vector<Mask> result;
+Masks masks(media::Rgb8View frame, int count, const engine::FaceMaskOptions& options,
+            const facemask::Assets& assets, facemask::Execution run) {
+  const auto found = facemask::select(facemask::detect(frame, assets.face, run), count, frame.size, options);
+  Masks result{std::vector<std::optional<Mask>>(found.slots.size()), {{}, found.extra_faces}};
+  std::vector<facemask::Box> boxes;
   std::vector<engine::PixelBox> crops;
-  for (const auto box : boxes) {
-    const auto g = geometry({box.x0, box.y0, box.x1, box.y1}, frame.size);
-    result.push_back({box, g, {}});
+  for (std::size_t slot = 0; slot < found.slots.size(); ++slot) {
+    if (!found.slots[slot]) continue;
+    const auto box = *found.slots[slot];
+    const auto g = geometry({box.x0, box.y0, box.x1, box.y1}, frame.size, options.target, options.max_mp);
+    result.slots[slot] = Mask{box, g, {}};
+    result.report.face_slots.push_back(slot);
+    boxes.push_back(box);
     crops.push_back(g.crop);
   }
-  if (mode == facemask::Mode::ellipse) {
-    for (std::size_t i = 0; i < result.size(); ++i)
-      result[i].alpha = facemask::ellipse(boxes, i, frame.size, crops[i]);
-    return result;
+  if (boxes.empty()) return result;
+  std::vector<facemask::Plane> people, labels;
+  if (options.mode == engine::FaceMaskMode::parse) {
+    people = facemask::segment(frame, assets.person, run);
+    labels = facemask::labels(frame, crops, assets.parser, run);
   }
-  const auto people = facemask::segment(frame, assets.person, run);
-  const auto labels = facemask::labels(frame, crops, assets.parser, run);
-  for (std::size_t i = 0; i < result.size(); ++i)
-    result[i].alpha = facemask::parse(boxes, i, frame.size, crops[i], labels[i], people);
+  auto alpha = facemask::rasterize(boxes, frame.size, crops, options.mode, labels, people);
+  for (std::size_t i = 0; i < alpha.size(); ++i) result.slots[result.report.face_slots[i]]->alpha = std::move(alpha[i]);
   return result;
 }
 

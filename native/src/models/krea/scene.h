@@ -109,7 +109,8 @@ class Scene {
   engine::RenderResult render(media::Rgb8View frame, std::span<const FaceCrop> crops, cudaStream_t stream,
                               SceneProgress progress = {});
   engine::RenderResult render(std::span<const h3_picture> images, std::span<const engine::Character> characters,
-                              const Lora& identity, cudaStream_t stream, SceneProgress progress = {});
+                              const Lora& identity, cudaStream_t stream, SceneProgress progress = {},
+                              const std::optional<engine::FaceMaskOptions>& mask_options = std::nullopt);
   engine::HostWeights free_vram(cudaStream_t stream);
   void drop_weights() noexcept;
 

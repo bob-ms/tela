@@ -879,8 +879,8 @@ one-face and ten two-face), and gen-comfy's `two-faces` CPU fixture, in both mod
 reference boxes, geometry, masks and exact count errors. `bars/face-masks.json` (SHA-256
 `fa36545af43595e19e31647231780cc08e150213b183b3a364f4a2a8f0f803b7`) supplies the minimum box and mask IoU
 and maximum soft-mask L1. The gates use the full numeric limits; crop and upscale dimensions must match
-exactly. Replay the CPU intermediates with `test_krea_face_masks`; run live inference for an individual
-case with `test_krea_face_masks --native <case> <parse|ellipse|mismatch>` on the leased card.
+exactly. At `733d9ca`, replay the CPU intermediates with `test_krea_face_masks`; run live inference for an
+individual case with `test_krea_face_masks --native <case> <parse|ellipse|mismatch>` on the leased card.
 
 The native face pass also runs one Stage 3 case on each card (`KREA_FACE_MODE=native` with `KREA_FACE_CASE`
 set). Gate its image on the unchanged `face-image-v2.json`: only the P1, P2, P5 and P1xP5 oracle runs
@@ -926,10 +926,45 @@ The 4070 L0 run passed 41 of 44. `heap_fold_spill_under_cgroup` hit the same cac
 GELU/SiLU FP64 oracle relative L2 was 0.632149, and `vae_dec_attn` BF16 coherent-V at S=4096 failed
 against the FP64 oracle. Both are accepted baseline failures.
 
-Native masks match the frozen gen-comfy `ccb660b` oracle. Gen keeps its CPU mask sidecar until a follow-up
-ports gen-comfy `4206a03` (allow fewer faces), `383b37e` (cache face counts), `8036092` (select by character
-region), and `50b4400` (make overlapping masks exclusive), then verifies those changes against recaptured
-oracle goldens.
+Native masks match the frozen gen-comfy `ccb660b` oracle, including `fc5ab05`'s background passer-by rule.
+
+#### Stage 4b. Native detection with character regions
+
+The new oracle pins gen-comfy `50b4400` at `$H3_DATA/goldens/krea/stage4b/`, leaving Stage 4 untouched.
+It retains the 25 source images. It adds one-face inputs called with two expected characters, a rainy
+bus stop with a passer-by, three foreground faces selected in reverse region order, and the Mercy + b3rt0
+production keyframe from the likeness investigation. CPU replay gates continuous box identity, exact
+crop and upscale dimensions, exact absent slots and extra counts, verbatim count errors, and the full
+precision mask bars from `bars/face-masks.json`. `test_krea_face_masks --native <case> <parse|ellipse> [<call>]`
+runs the detector and mask models on the leased card; the omitted call defaults to `legacy`.
+
+The 28 inputs ran 218 oracle calls across the two mask modes on both CPU and 5090: no expectation or
+structural mismatches. The new bars file SHA-256 is
+`2b70603ae8bcd1e64916db6d6a1d15bd428895abb3c701b08168dafe5bb706a6`. The acceptance limits are
+box IoU ≥ 0.9998631614118187, mask IoU ≥ 0.999608451643778, and soft-mask L1 ≤ 0.0001945352560313499.
+
+| Run | Filled slots / null slots / exact count errors | Minimum box / mask IoU | Maximum soft-mask L1 |
+|---|---|---|---|
+| CPU replay | 272/272, 40/40, 48/48 | exact / 1.0 | 7.96286235e-8 |
+| RTX 5090 | 272/272, 40/40, 48/48 | 0.999997800983 / 1.0 | 7.98132236e-8 |
+| RTX 4070 | 272/272, 40/40, 48/48 | 0.999998380058 / 1.0 | 7.98132236e-8 |
+
+All crop and upscale dimensions and extra counts matched. CPU replay also refused both malformed-region
+calls before detection. The production keyframe now has zero pixels claimed by both masks, down from
+61,936 pixels at alpha ≥ 0.5 before exclusivity. The two-run native parse profile for that keyframe peaked
+at 1,364 MiB on the 5090 and 1,076 MiB on the 4070, with zero warm SSD writes and residual VRAM on both.
+The face-mask CUDA primitives passed both sanitizers on both cards. Strict style and performance lint
+passed. The strict full-build spill scan found the same 23 existing hot entries and none in facemask.
+The full CPU suite passed 64/66. Baseline `733d9ca` reproduced the two `O_DIRECT` failures in
+`concurrency` and `spill_file_lifecycle_and_stale_sweep`.
+
+Tela's [face-pass contract](../cli.md#face-pass-http) accepts native `face_masks` options without removing
+supplied masks. The completed response reports `faceCount`, `faceSlots`, and `extraFaces` from that job's
+render result. There is no Comfy node output cache to replay stale counts from (`383b37e`); absent
+metadata stays absent on requests without native detection. Gen should send the existing recipe's mask
+settings, regions and `allowFewer` in `face_masks` instead of calling the sidecar, and read the counts
+and slots from the completed async job before fetching its content. This stage does not change gen's
+backend defaults, infra pins, or the running tenants.
 
 ## Likeness investigation 2026-12-10
 

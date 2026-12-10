@@ -75,6 +75,12 @@ inline double since_ms(Clock::time_point t0) { return std::chrono::duration<doub
 nlohmann::json openai_error(int status, const std::string& message, std::optional<std::string> param = std::nullopt,
                             std::optional<std::string> code = std::nullopt);
 void send_json(httplib::Response& res, int status, const nlohmann::json& body);
+inline void add_face_mask_report(nlohmann::json& body, const std::optional<engine::FaceMaskReport>& report) {
+  if (!report) return;
+  body["faceCount"] = report->face_slots.size();
+  body["faceSlots"] = report->face_slots;
+  body["extraFaces"] = report->extra_faces;
+}
 
 struct ServerCore {
   RenderBackend backend;

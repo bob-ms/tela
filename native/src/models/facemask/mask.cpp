@@ -1,8 +1,11 @@
 #include "models/facemask/mask.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <numbers>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
 
@@ -34,6 +37,24 @@ int reflect(int i, int length) {
   return std::min(x, period - x);
 }
 
+PixelBox blur_support(std::span<const std::uint8_t> plane, ImageSize frame, PixelBox crop, int radius) {
+  int x0 = frame.w, y0 = frame.h, x1 = -1, y1 = -1;
+  for (int y = std::max(0, crop.y - radius); y < std::min(frame.h, crop.y + crop.h + radius); ++y) {
+    const auto row = plane.subspan(index(0, y, frame.w), frame.w);
+    const auto first = std::ranges::find_if(row, [](auto value) { return value != 0; });
+    if (first == row.end()) continue;
+    const auto last = std::ranges::find_if(row | std::views::reverse, [](auto value) { return value != 0; });
+    x0 = std::min(x0, int(first - row.begin()));
+    x1 = std::max(x1, int(last.base() - row.begin()));
+    y0 = std::min(y0, y);
+    y1 = y + 1;
+  }
+  if (y1 < 0) return {};
+  const int left = std::max(crop.x, x0 - radius), top = std::max(crop.y, y0 - radius);
+  return {left, top, std::max(0, std::min(crop.x + crop.w, x1 + radius) - left),
+                     std::max(0, std::min(crop.y + crop.h, y1 + radius) - top)};
+}
+
 std::vector<float> gaussian(std::span<const std::uint8_t> plane, ImageSize frame, PixelBox crop,
                             double sigma, bool byte_output = false) {
   const int taps = int(std::nearbyint(sigma * (byte_output ? 6 : 8) + 1)) | 1;
@@ -59,23 +80,26 @@ std::vector<float> gaussian(std::span<const std::uint8_t> plane, ImageSize frame
     }
     weights[radius] = double(scale - 2 * used) / scale;
   }
-  std::vector<float> rows(std::size_t(crop.w) * (crop.h + 2 * radius));
-  for (int row = 0; row < crop.h + 2 * radius; ++row) {
-    const int y = reflect(crop.y + row - radius, frame.h);
-    for (int col = 0; col < crop.w; ++col) {
-      const int x = crop.x + col;
+  std::vector<float> mask(std::size_t(crop.w) * crop.h);
+  const auto support = blur_support(plane, frame, crop, radius);
+  if (support.w == 0 || support.h == 0) return mask;
+  std::vector<float> rows(std::size_t(support.w) * (support.h + 2 * radius));
+  for (int row = 0; row < support.h + 2 * radius; ++row) {
+    const int y = reflect(support.y + row - radius, frame.h);
+    for (int col = 0; col < support.w; ++col) {
+      const int x = support.x + col;
       double value = 0;
       for (int i = -radius; i <= radius; ++i)
         value += weights[i + radius] * plane[index(reflect(x + i, frame.w), y, frame.w)];
-      rows[index(col, row, crop.w)] = float(value);
+      rows[index(col, row, support.w)] = float(value);
     }
   }
-  std::vector<float> mask(std::size_t(crop.w) * crop.h);
-  for (int y = 0; y < crop.h; ++y)
-    for (int x = 0; x < crop.w; ++x) {
+  for (int y = 0; y < support.h; ++y)
+    for (int x = 0; x < support.w; ++x) {
       double value = 0;
-      for (int i = 0; i < taps; ++i) value += weights[i] * rows[index(x, y + i, crop.w)];
-      mask[index(x, y, crop.w)] = byte_output ? float(std::floor(value + .5)) / 255.f : float(value);
+      for (int i = 0; i < taps; ++i) value += weights[i] * rows[index(x, y + i, support.w)];
+      mask[index(support.x - crop.x + x, support.y - crop.y + y, crop.w)] =
+          byte_output ? float(std::floor(value + .5)) / 255.f : float(value);
     }
   return mask;
 }
@@ -126,26 +150,20 @@ float sin_degree(int degrees) {
   return float(std::round(std::sin(std::numbers::pi * degrees / 180.) * 1e7) / 1e7);
 }
 
-Plane oval(Box box, ImageSize frame) {
-  const float x0 = float(box.x0), x1 = float(box.x1), y0 = float(box.y0), y1 = float(box.y1);
-  const int cx = int((x0 + x1) / 2), cy = int((y0 + y1) / 2 - .06f * (y1 - y0));
-  const int rx = int(.72f * (x1 - x0)), ry = int(.62f * (y1 - y0));
-  const int largest = std::max(rx, ry);
-  const int step = largest < 3 ? 90 : largest < 10 ? 30 : largest < 15 ? 18 : 5;
-  std::vector<Point> vertices;
-  for (int angle = 0; angle <= 360; angle += step) {
-    vertices.emplace_back(cx * k_subpixel + std::int64_t(std::nearbyint(rx * k_subpixel * double(sin_degree(450 - angle)))),
-                          cy * k_subpixel + std::int64_t(std::nearbyint(ry * k_subpixel * double(sin_degree(angle)))));
-  }
+Plane convex_fill(std::span<const Point> vertices, ImageSize frame) {
   Plane mask(std::size_t(frame.w) * frame.h);
+  if (vertices.empty()) return mask;
   std::vector<int> left(frame.h, frame.w), right(frame.h, -1);
-  for (std::size_t i = 1; i < vertices.size(); ++i) {
-    auto a = vertices[i - 1], b = vertices[i];
-    edge(mask, frame, a, b);
-    if (a.second > b.second) std::swap(a, b);
-    const int y0 = pixel(a.second), y1 = pixel(b.second);
+  auto b = vertices.back();
+  for (const auto& vertex : vertices) {
+    auto a = b;
+    b = vertex;
+    auto end = b;
+    edge(mask, frame, a, end);
+    if (a.second > end.second) std::swap(a, end);
+    const int y0 = pixel(a.second), y1 = pixel(end.second);
     if (y1 == y0) continue;
-    const auto slope = (2 * (b.first - a.first) + y1 - y0) / (2 * (y1 - y0));
+    const auto slope = (2 * (end.first - a.first) + y1 - y0) / (2 * (y1 - y0));
     for (int y = std::max(y0, 0); y < std::min(y1, frame.h); ++y) {
       const int x = pixel(a.first + slope * (y - y0));
       left[y] = std::min(left[y], x);
@@ -157,6 +175,20 @@ Plane oval(Box box, ImageSize frame) {
     if (end > first) std::fill_n(mask.begin() + index(first, y, frame.w), end - first, std::uint8_t{255});
   }
   return mask;
+}
+
+Plane oval(Box box, ImageSize frame) {
+  const float x0 = float(box.x0), x1 = float(box.x1), y0 = float(box.y0), y1 = float(box.y1);
+  const int cx = int((x0 + x1) / 2), cy = int((y0 + y1) / 2 - .06f * (y1 - y0));
+  const int rx = int(.72f * (x1 - x0)), ry = int(.62f * (y1 - y0));
+  const int largest = std::max(rx, ry);
+  const int step = largest < 3 ? 90 : largest < 10 ? 30 : largest < 15 ? 18 : 5;
+  std::vector<Point> vertices;
+  for (int angle = 0; angle < 360; angle += step) {
+    vertices.emplace_back(cx * k_subpixel + std::int64_t(std::nearbyint(rx * k_subpixel * double(sin_degree(450 - angle)))),
+                          cy * k_subpixel + std::int64_t(std::nearbyint(ry * k_subpixel * double(sin_degree(angle)))));
+  }
+  return convex_fill(vertices, frame);
 }
 
 Plane neighbors(std::span<const Box> boxes, std::size_t slot, ImageSize frame) {
@@ -267,6 +299,158 @@ void retain_head(Plane& mask, ImageSize frame, Box face) {
   for (std::size_t i = 0; i < mask.size(); ++i) mask[i] = labels[i] == keep;
 }
 
+bool feature_label(std::uint8_t label) {
+  return label == 2 || (label >= 4 && label <= 7) || (label >= 10 && label <= 12);
+}
+
+std::vector<Point> feature_points(const MaskLayer& mask) {
+  const auto [x, y, w, h] = mask.crop;
+  const auto [x0, y0, x1, y1] = mask.box;
+  const int left = std::clamp(int(std::ceil(x0)) - x, 0, w), right = std::clamp(int(std::ceil(x1)) - x, 0, w);
+  const int top = std::clamp(int(std::ceil(y0)) - y, 0, h), bottom = std::clamp(int(std::ceil(y1)) - y, 0, h);
+  std::vector<Point> points;
+  for (int row = top; row < bottom; ++row) {
+    const auto line = mask.labels.subspan(index(left, row, w), right - left);
+    const auto first = std::ranges::find_if(line, feature_label);
+    if (first == line.end()) continue;
+    const auto last = std::ranges::find_if(line | std::views::reverse, feature_label).base() - 1;
+    points.emplace_back(left + (first - line.begin()), row);
+    if (first != last) points.emplace_back(left + (last - line.begin()), row);
+  }
+  return points;
+}
+
+std::vector<Point> hull(std::vector<Point> points) {
+  std::ranges::sort(points);
+  std::vector<Point> vertices;
+  auto extend = [&](auto points_order) {
+    const auto start = vertices.size();
+    for (const auto& p : points_order) {
+      while (vertices.size() >= start + 2) {
+        const auto& a = vertices[vertices.size() - 2];
+        const auto& b = vertices.back();
+        if ((b.first - a.first) * (p.second - a.second) > (b.second - a.second) * (p.first - a.first)) break;
+        vertices.pop_back();
+      }
+      vertices.push_back(p);
+    }
+    vertices.pop_back();
+  };
+  if (points.size() < 2) vertices = std::move(points);
+  else {
+    extend(std::span(points));
+    extend(points | std::views::reverse);
+  }
+  for (auto& [x, y] : vertices) { x *= k_subpixel; y *= k_subpixel; }
+  return vertices;
+}
+
+float short_side(Box box) {
+  return std::min(float(box.x1) - float(box.x0), float(box.y1) - float(box.y0));
+}
+
+Plane core(const MaskLayer& mask, ImageSize frame) {
+  constexpr std::uint8_t k_box_core = 1, k_feature_core = 2;
+  const float x0 = float(mask.box.x0), y0 = float(mask.box.y0), x1 = float(mask.box.x1), y1 = float(mask.box.y1);
+  constexpr float inset = .08f;
+  const int left = int(std::ceil(x0 + inset * (x1 - x0))), right = int(std::ceil(x1 - inset * (x1 - x0)));
+  const int top = int(std::ceil(y0 + inset * (y1 - y0))), bottom = int(std::ceil(y1 - inset * (y1 - y0)));
+  Plane result(std::size_t(frame.w) * frame.h);
+  for (int y = top; y < bottom; ++y)
+    std::fill_n(result.begin() + index(left, y, frame.w), right - left, k_box_core);
+  if (mask.labels.empty()) return result;
+  const auto vertices = hull(feature_points(mask));
+  if (vertices.empty()) return result;
+  const auto [x, y, w, h] = mask.crop;
+  const ImageSize size{h, w};
+  const int pad = std::max(2, int(std::nearbyint(.03f * short_side(mask.box))));
+  const auto features = morphology(convex_fill(vertices, size), size, 2 * pad + 1, true);
+  for (int dy = 0; dy < h; ++dy)
+    for (int dx = 0; dx < w; ++dx)
+      if (features[index(dx, dy, w)]) result[index(x + dx, y + dy, frame.w)] = k_feature_core;
+  return result;
+}
+
+struct FaceDistance {
+  double cx, cy, w, h;
+  explicit FaceDistance(Box box) {
+    const float x0 = float(box.x0), x1 = float(box.x1), y0 = float(box.y0), y1 = float(box.y1);
+    cx = (x0 + x1) / 2.f;
+    cy = (y0 + y1) / 2.f;
+    w = x1 - x0;
+    h = y1 - y0;
+  }
+  double squared(int x, int y) const {
+    const double dx = (x - cx) / w, dy = (y - cy) / h;
+    return dx * dx + dy * dy;
+  }
+};
+
+void feather(std::span<float> alpha, std::span<const std::uint8_t> protected_core,
+             std::span<float> distance, ImageSize size, float width) {
+  constexpr float axis = .955f, diagonal = 1.3693f;
+  const auto visit = [&](int x, int y, int step) {
+    const auto i = index(x, y, size.w);
+    const int px = x - step, py = y - step;
+    if (0 <= px && px < size.w) distance[i] = std::min(distance[i], distance[index(px, y, size.w)] + axis);
+    if (0 <= py && py < size.h) {
+      const auto row = distance.subspan(index(0, py, size.w), size.w);
+      distance[i] = std::min(distance[i], row[x] + axis);
+      if (x > 0) distance[i] = std::min(distance[i], row[x - 1] + diagonal);
+      if (x + 1 < size.w) distance[i] = std::min(distance[i], row[x + 1] + diagonal);
+    }
+  };
+  for (int y = 0; y < size.h; ++y)
+    for (int x = 0; x < size.w; ++x) visit(x, y, 1);
+  for (int y = size.h - 1; y >= 0; --y)
+    for (int x = size.w - 1; x >= 0; --x) {
+      visit(x, y, -1);
+      const auto i = index(x, y, size.w);
+      if (!protected_core[i] && distance[i] < width) alpha[i] *= distance[i] / width;
+    }
+}
+
+bool overlaps(std::span<const float> first, std::span<const float> second) {
+  for (std::size_t i = 0; i < first.size(); ++i)
+    if (first[i] > 0.f && second[i] > 0.f) return true;
+  return false;
+}
+
+}
+
+void separate(MaskLayer first, MaskLayer second, ImageSize frame) {
+  const std::array boxes{first.box, second.box};
+  const std::array masks{first, second};
+  const auto pixels = std::size_t(frame.w) * frame.h;
+  for (std::size_t i = 0; i < masks.size(); ++i) {
+    const auto& [box, crop, labels, alpha] = masks[i];
+    validate(boxes, i, frame, crop);
+    if (alpha.size() != pixels || (!labels.empty() && labels.size() != std::size_t(crop.w) * crop.h))
+      throw std::runtime_error("Face mask layers require frame-sized alpha and crop-sized labels");
+  }
+  if (!overlaps(first.alpha, second.alpha)) return;
+  const std::array cores{core(first, frame), core(second, frame)};
+  const std::array distances{FaceDistance(first.box), FaceDistance(second.box)};
+  const float seam = std::max(2.f, .02f * std::min(short_side(first.box), short_side(second.box)));
+  const auto infinity = std::numeric_limits<float>::infinity();
+  std::array lost{std::vector<float>(pixels, infinity), std::vector<float>(pixels, infinity)};
+  std::array changed{false, false};
+  for (int y = 0; y < frame.h; ++y)
+    for (int x = 0; x < frame.w; ++x) {
+      const auto i = index(x, y, frame.w);
+      const auto a = first.alpha[i] > 0.f, b = second.alpha[i] > 0.f;
+      const auto c0 = cores[0][i], c1 = cores[1][i];
+      if (!(a && b) && !(a && c1) && !(b && c0)) continue;
+      const bool first_wins = c0 == c1 ? distances[0].squared(x, y) <= distances[1].squared(x, y) : c0 > c1;
+      const auto loser = std::size_t(first_wins);
+      auto& alpha = masks[loser].alpha[i];
+      if (alpha <= 0.f) continue;
+      alpha = 0.f;
+      lost[loser][i] = 0.f;
+      changed[loser] = true;
+    }
+  for (std::size_t i = 0; i < masks.size(); ++i)
+    if (changed[i]) feather(masks[i].alpha, cores[i], lost[i], frame, seam);
 }
 
 std::vector<float> ellipse(std::span<const Box> boxes, std::size_t slot, ImageSize frame, PixelBox crop) {
@@ -281,7 +465,7 @@ std::vector<float> ellipse(std::span<const Box> boxes, std::size_t slot, ImageSi
 }
 
 std::vector<float> parse(std::span<const Box> boxes, std::size_t slot, ImageSize frame, PixelBox crop,
-                         std::span<const std::uint8_t> labels, std::span<const Plane> people) {
+                         std::span<const std::uint8_t> labels, std::span<const Plane> people, bool full_frame) {
   validate(boxes, slot, frame, crop);
   if (labels.size() != std::size_t(crop.w) * crop.h) throw std::runtime_error("Face parser labels must match the crop");
   const auto box = boxes[slot];
@@ -294,7 +478,40 @@ std::vector<float> parse(std::span<const Box> boxes, std::size_t slot, ImageSize
     for (std::size_t i = 0; i < head.size(); ++i) head[i] &= !others[i];
   }
   retain_head(head, frame, box);
-  return gaussian(morphology(head, frame, feather, false), frame, crop, .5 * feather);
+  const auto output = full_frame ? PixelBox{0, 0, frame.w, frame.h} : crop;
+  return gaussian(morphology(head, frame, feather, false), frame, output, .5 * feather);
+}
+
+std::vector<std::vector<float>> rasterize(std::span<const Box> boxes, ImageSize frame,
+                                          std::span<const PixelBox> crops, engine::FaceMaskMode mode,
+                                          std::span<const Plane> labels, std::span<const Plane> people) {
+  const bool parsed = mode == engine::FaceMaskMode::parse;
+  if (boxes.size() > 2 || boxes.size() != crops.size() || (parsed && boxes.size() != labels.size()))
+    throw std::runtime_error("Face masks require geometry and parser labels for each selected face");
+  std::vector<std::vector<float>> masks;
+  const bool paired = boxes.size() == 2;
+  for (std::size_t i = 0; i < boxes.size(); ++i) {
+    const PixelBox output = paired ? PixelBox{0, 0, frame.w, frame.h} : crops[i];
+    masks.push_back(parsed ? parse(boxes, i, frame, crops[i], labels[i], people, paired) : ellipse(boxes, i, frame, output));
+  }
+  if (paired) {
+    const auto layer = [&](std::size_t slot) {
+      return MaskLayer{boxes[slot], crops[slot], parsed ? std::span<const std::uint8_t>(labels[slot]) :
+                                                         std::span<const std::uint8_t>{}, masks[slot]};
+    };
+    separate(layer(0), layer(1), frame);
+    for (std::size_t i = 0; i < masks.size(); ++i) {
+      const auto [x, y, w, h] = crops[i];
+      auto& mask = masks[i];
+      std::vector<float> cropped(std::size_t(w) * h);
+      for (int row = 0; row < h; ++row)
+        std::copy_n(mask.begin() + index(x, y + row, frame.w), w, cropped.begin() + index(0, row, w));
+      mask = std::move(cropped);
+    }
+  }
+  for (auto& mask : masks)
+    for (auto& value : mask) value = std::clamp(value, 0.f, 1.f);
+  return masks;
 }
 
 }

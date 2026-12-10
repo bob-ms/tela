@@ -150,7 +150,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   struct Detach { h3_engine* eng; ~Detach() { h3_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
 
   h3_outputs out{};
-  if (engine::render(st.engine, &inputs, &out, &job.edits)) throw std::runtime_error(h3_error(st.engine));
+  std::optional<engine::FaceMaskReport> face_masks;
+  if (engine::render(st.engine, &inputs, &out, &job.edits, &face_masks)) throw std::runtime_error(h3_error(st.engine));
   h3_output_spec ospec{};
   h3_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
@@ -159,7 +160,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
-                      out.audio_samples, out.audio_rate};
+                      out.audio_samples, out.audio_rate, std::move(face_masks)};
 }
 
 }

@@ -12,8 +12,6 @@ inline constexpr std::string_view k_face_file = "face.safetensors";
 inline constexpr std::string_view k_person_file = "person.safetensors";
 inline constexpr std::string_view k_parser_file = "parser.safetensors";
 
-enum class Mode { parse, ellipse };
-
 struct Execution {
   int device;
   std::size_t cap_bytes;

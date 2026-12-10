@@ -549,8 +549,10 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     item = {{"url", base + "/v1/images/" + img_id + "/content"}};
   } else item = {{"b64_json", base64::encode(read_file_bytes(out_path))}};
 
-  send_json(res, 200, {{"created", unix_now()}, {"data", nlohmann::json::array({std::move(item)})},
-                       {"output_format", output_format}, {"size", std::to_string(rr.width) + "x" + std::to_string(rr.height)}});
+  nlohmann::json reply = {{"created", unix_now()}, {"data", nlohmann::json::array({std::move(item)})},
+                          {"output_format", output_format}, {"size", std::to_string(rr.width) + "x" + std::to_string(rr.height)}};
+  serve_detail::add_face_mask_report(reply, rr.face_masks);
+  send_json(res, 200, reply);
 }
 
 void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res) {

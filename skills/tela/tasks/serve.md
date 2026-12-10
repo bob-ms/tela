@@ -70,8 +70,13 @@ Send `"async": true`, poll `GET /v1/images/{id}`, fetch `/content` on completion
 Sick Ollie generations accept `steps`, `scheduler`, `rediverse`, and `scene_text_encoder`. Krea face edits
 accept `denoise`, `steps`, `identity_strength`, `face_reference`, `ref_boost`, and `color_match` inside each
 `characters` entry, not as generation options. `face_reference: false` omits the subject photo; it is not an
-H3 RefPack switch. See [Krea 2 keyframes](../../../docs/cli.md#krea-2-keyframes) for ranges, defaults, and
-indexed image and mask fields.
+H3 RefPack switch. Put the keyframe at `image[0]`. Omit each character's `mask` and `box` to detect
+faces natively. The optional `face_masks` object accepts `mask`, `target`, `maxMp`, `allowFewer`, and
+`regions` (one normalized `[x0,y0,x1,y1]` per character). Do not send `face_masks` with supplied
+masks or on a non-face request; these uses and unknown fields are HTTP 400. When native detection
+runs, the completed job reports `faceCount`, `faceSlots` (which zero-based character indices were
+found), and `extraFaces`. See [the face-pass contract](../../../docs/cli.md#face-pass-http) for ranges,
+defaults, and missing-face behavior.
 
 ### 4. Async video lifecycle (`/v1/videos`)
 

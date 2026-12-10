@@ -162,7 +162,7 @@ class KreaPipeline final : public engine::Pipeline {
     for (auto& ch : characters)
       if (ch.denoise > 0. && ch.look.strength != 0. && ch.look.lora != "None")
         ch.look.lora = resolve_lora(fs::path(ch.look.lora), options_.roots).string();
-    return scene_->render({in.sheets, std::size_t(in.sheet_count)}, characters, options_.identity, stream, progress);
+    return scene_->render({in.sheets, std::size_t(in.sheet_count)}, characters, options_.identity, stream, progress, edits.face_masks);
   }
 
   void check_inputs(const h3_inputs& in) const {

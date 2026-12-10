@@ -29,6 +29,11 @@ struct Mask {
   std::vector<float> alpha;
 };
 
+struct Masks {
+  std::vector<std::optional<Mask>> slots;
+  engine::FaceMaskReport report;
+};
+
 struct Pass {
   std::size_t slot;
   std::optional<std::size_t> ref;
@@ -40,8 +45,8 @@ struct Pass {
 Geometry geometry(Detection box, media::ImageSize frame, int target = 4096, double max_mp = 2.0);
 media::ImageSize upscale(engine::PixelBox crop, int target = 4096, double max_mp = 2.0);
 std::vector<Pass> plan(std::span<const engine::Character> characters);
-std::vector<Mask> masks(media::Rgb8View frame, int count, facemask::Mode mode, const facemask::Assets& assets,
-                        facemask::Execution run);
+Masks masks(media::Rgb8View frame, int count, const engine::FaceMaskOptions& options,
+            const facemask::Assets& assets, facemask::Execution run);
 std::vector<float> reinhard(media::RgbView palette, media::RgbView rendered);
 void paste(std::span<float> composite, media::ImageSize frame, media::RgbView matched,
            engine::PixelBox crop, std::span<const float> mask);

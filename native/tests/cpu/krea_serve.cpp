@@ -389,6 +389,77 @@ Json poll(httplib::Client& http, const std::string& path, std::string_view state
   throw std::runtime_error("job did not reach " + std::string(state));
 }
 
+void test_native_face_mask_options() {
+  RequestFixture f;
+  f.inspect = [](const cli::RenderSpec& s) {
+    require(s.edits.face_masks.has_value(), "pass native mask options to rendering");
+    const auto& mask = *s.edits.face_masks;
+    require(mask.allow_fewer && mask.mode == engine::FaceMaskMode::ellipse && mask.target == 512 && mask.max_mp == 1.5 &&
+                mask.regions == std::vector<engine::FaceRegion>{{.5, 0, 1, 1}, {0, 0, .5, 1}},
+            "native mask options preserve character order and sidecar settings");
+  };
+  cli::HttpServer server(f.krea_backend());
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+  auto j = face_request();
+  const auto options = Json{{"mask", "ellipse"}, {"allowFewer", true}, {"target", 512}, {"maxMp", 1.5},
+                            {"regions", {{.5, 0, 1, 1}, {0, 0, .5, 1}}}};
+  j["face_masks"] = options;
+  f.accept(http, j, "\n\n\nABC");
+  const auto reject = [&](std::string_view key, const Json& value) {
+    auto invalid = j;
+    invalid["face_masks"][key] = value;
+    f.reject(http, invalid, "face_masks." + std::string(key));
+  };
+  reject("allowFewer", "true");
+  reject("target", 513);
+  reject("maxMp", 0);
+  reject("mask", "none");
+  reject("regions", {{0, 0, 1, 1}});
+  reject("extraFaces", 1);
+  auto invalid = j;
+  invalid["face_masks"]["regions"][0] = {1, 0, .5, 1};
+  f.reject(http, invalid, "face_masks.regions[0]");
+  invalid = j;
+  invalid["image[3]"] = "data:image/png;base64,RA==";
+  invalid["characters"][1]["mask"] = 3;
+  invalid["characters"][1]["box"] = {{"x", 0}, {"y", 1}, {"w", 2}, {"h", 3}};
+  f.reject(http, invalid, "face_masks");
+  auto regional = region_request();
+  regional["face_masks"] = options;
+  f.reject(http, regional, "face_masks");
+  f.reject(http, {{"prompt", "p"}, {"face_masks", options}}, "face_masks", 400, k_generate);
+  require(f.failures.empty(), f.failures);
+}
+
+void test_native_face_mask_report() {
+  RequestFixture f;
+  auto backend = f.krea_backend();
+  const auto render = backend.render;
+  backend.render = [render](const cli::RenderSpec& spec, const cli::ProgressFn& progress) {
+    auto result = render(spec, progress);
+    result.face_masks = engine::FaceMaskReport{{1}, 2};
+    return result;
+  };
+  cli::HttpServer server(std::move(backend));
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+  auto j = face_request();
+  const auto check_report = [](const Json& reply) {
+    require(reply["faceCount"] == 1 && reply["faceSlots"] == Json::array({1}) && reply["extraFaces"] == 2,
+            "completed response reports found slot 1 and two extra faces: " + reply.dump());
+  };
+  const auto sync = http.Post(k_edits, j.dump(), "application/json");
+  require(sync && sync->status == 200, "sync native face edit succeeds");
+  check_report(Json::parse(sync->body));
+  j["async"] = true;
+  const auto async = http.Post(k_edits, j.dump(), "application/json");
+  require(async && async->status == 202, "async native face edit queues");
+  const auto queued = Json::parse(async->body);
+  require(!queued.contains("faceSlots"), "do not report face slots before this job completes");
+  check_report(poll(http, "/v1/images/" + queued["id"].get<std::string>(), "completed"));
+}
+
 void test_scene_options() {
   RequestFixture f;
   cli::RenderSpec local;
@@ -524,5 +595,7 @@ int main() {
   const int jobs = check::run("krea_serve jobs", test_image_cancellation_and_failure);
   const int scene = check::run("krea_serve scene options", test_scene_options);
   const int reference = check::run("krea_serve face reference", test_face_reference);
-  return assets || regions || routing || characters || jobs || scene || reference;
+  const int mask_options = check::run("krea_serve native face mask options", test_native_face_mask_options);
+  const int mask_report = check::run("krea_serve native face mask report", test_native_face_mask_report);
+  return assets || regions || routing || characters || jobs || scene || reference || mask_options || mask_report;
 }

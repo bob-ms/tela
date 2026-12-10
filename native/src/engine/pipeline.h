@@ -2,6 +2,7 @@
 
 #include "core/parse.h"
 #include "core/safetensors.h"
+#include "engine/image_edit.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"
 
@@ -22,7 +23,6 @@
 namespace h3::engine {
 
 struct Options;
-struct Edits;
 
 enum class OptionKind : std::uint8_t { flag, integer, number, text, model_asset, media_input, host_path };
 enum class HttpPolicy : std::uint8_t { deny, allow, bare_model_id, asset_id, upload_only };
@@ -81,11 +81,13 @@ struct RenderResult {
   double restore_ms = 0.0;
   std::vector<double> step_ms;
   std::size_t peak_bytes = 0;
+  std::optional<FaceMaskReport> face_masks;
 };
 
 enum class HostWeights { parked, dropped };
 
-int render(h3_engine* engine, const h3_inputs* in, h3_outputs* out, const Edits* edits);
+int render(h3_engine* engine, const h3_inputs* in, h3_outputs* out, const Edits* edits,
+           std::optional<FaceMaskReport>* face_masks = nullptr);
 HostWeights free_vram(h3_engine& engine, bool drop = false);
 
 struct Pipeline {

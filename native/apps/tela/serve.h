@@ -57,6 +57,7 @@ struct RenderResult {
   int height = 0;
   int audio_samples = 0;
   int audio_rate = 0;
+  std::optional<engine::FaceMaskReport> face_masks;
 };
 
 using ProgressFn = std::function<void(int)>;

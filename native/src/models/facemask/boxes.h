@@ -1,5 +1,9 @@
 #pragma once
 
+#include "engine/image_edit.h"
+#include "models/common/image_resize.h"
+
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -10,6 +14,12 @@ struct Box {
   bool operator==(const Box&) const = default;
 };
 
-std::vector<Box> select(std::span<const Box> boxes, int count);
+struct Selection {
+  std::vector<std::optional<Box>> slots;
+  int extra_faces = 0;
+};
+
+Selection select(std::span<const Box> boxes, int count, media::ImageSize frame = {},
+                 const engine::FaceMaskOptions& options = {});
 
 }

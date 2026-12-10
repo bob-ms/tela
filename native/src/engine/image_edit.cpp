@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <set>
+#include <span>
 
 namespace h3::engine {
 namespace {
@@ -114,11 +115,49 @@ Character character(const Fields& slot, std::size_t images, std::set<std::size_t
   return ch;
 }
 
+FaceMaskOptions face_masks(const Fields& fields, std::span<const Character> characters) {
+  fields.object({"mask", "target", "maxMp", "allowFewer", "regions"});
+  if (characters.empty() || std::ranges::any_of(characters, [](const Character& ch) { return ch.mask.has_value(); }))
+    invalid(fields.path, "requires a face pass without supplied masks");
+  FaceMaskOptions options;
+  if (fields.value.contains("mask")) {
+    const auto mask = fields.at("mask");
+    const auto name = mask.text();
+    if (name == "ellipse") options.mode = FaceMaskMode::ellipse;
+    else if (name != "parse") invalid(mask.path, "must be parse or ellipse");
+  }
+  if (fields.value.contains("target")) {
+    const auto target = fields.at("target");
+    options.target = target.integer(16);
+    if (options.target > 16384 || options.target % 16 != 0)
+      invalid(target.path, "must be a multiple of 16 in [16, 16384]");
+  }
+  if (fields.value.contains("maxMp")) {
+    const auto max_mp = fields.at("maxMp");
+    options.max_mp = max_mp.number(16);
+    if (options.max_mp < .1) invalid(max_mp.path, "must be in [0.1, 16]");
+  }
+  if (fields.value.contains("allowFewer")) options.allow_fewer = fields.at("allowFewer").boolean();
+  if (fields.value.contains("regions")) {
+    const auto regions = fields.at("regions");
+    if (!regions.value.is_array() || regions.value.size() != characters.size())
+      invalid(regions.path, "must have one normalized [x0, y0, x1, y1] per character");
+    for (std::size_t i = 0; i < characters.size(); ++i) {
+      const auto box = regions.at(i);
+      if (!box.value.is_array() || box.value.size() != 4) invalid(box.path, "must be [x0, y0, x1, y1]");
+      const FaceRegion b{box.at(0).number(1), box.at(1).number(1), box.at(2).number(1), box.at(3).number(1)};
+      if (b.x0 > b.x1 || b.y0 > b.y1) invalid(box.path, "must have ordered corners");
+      options.regions.push_back(b);
+    }
+  }
+  return options;
+}
+
 }
 
 Edits parse_edits(const nlohmann::json& fields, int width, std::size_t images) {
   const Fields request{fields, {}};
-  request.object({"regions", "description", "crop", "characters", "routing"});
+  request.object({"regions", "description", "crop", "characters", "routing", "face_masks"});
   Edits result;
   if (fields.contains("regions")) {
     const auto regions = request.at("regions");
@@ -142,6 +181,11 @@ Edits parse_edits(const nlohmann::json& fields, int width, std::size_t images) {
     const auto routing = request.at("routing");
     result.routing = routing.boolean();
     if (result.regions.empty()) invalid(routing.path, "requires regions");
+  }
+  if (fields.contains("face_masks")) {
+    if (!result.regions.empty() || result.crop || result.routing)
+      invalid("face_masks", "cannot be used with regional edits or crop");
+    result.face_masks = face_masks(request.at("face_masks"), result.characters);
   }
   return result;
 }

@@ -26,11 +26,13 @@ int guarded(std::string& error, Call&& call) {
 
 namespace h3::engine {
 
-int render(h3_engine* engine, const h3_inputs* in, h3_outputs* out, const Edits* edits) {
+int render(h3_engine* engine, const h3_inputs* in, h3_outputs* out, const Edits* edits,
+           std::optional<FaceMaskReport>* face_masks) {
   if (!engine) return guarded(open_error, [] { throw std::runtime_error("h3_render: no engine"); });
   return guarded(engine->error, [&] {
     if (!in || !out) throw std::runtime_error("h3_render: inputs and outputs must not be NULL");
     detail::render(*engine, *in, *out, edits);
+    if (face_masks) *face_masks = std::move(engine->last_result.face_masks);
   });
 }
 

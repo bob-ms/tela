@@ -61,6 +61,7 @@ nlohmann::json format_job(const JobRecord& rec) {
   }
   if (rec.result) {
     j["width"] = rec.result->width, j["height"] = rec.result->height;
+    serve_detail::add_face_mask_report(j, rec.result->face_masks);
     j["tela"] = {{"wall_ms", rec.result->wall_ms}, {"dit_ms", rec.result->dit_ms}, {"encode_ms", rec.result->encode_ms},
                  {"decode_ms", rec.result->decode_ms}, {"io_ms", rec.result->io_ms}, {"cache_hit", rec.result->cache_hit}};
   }

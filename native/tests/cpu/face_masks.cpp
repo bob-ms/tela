@@ -14,12 +14,12 @@ constexpr Box k_right{1231, 264, 1407, 513};
 
 void drops_bystander() {
   constexpr Box boxes[]{k_background, k_left, k_right};
-  check::require(select(boxes, 2) == std::vector{k_left, k_right}, "a small background face must not take a slot");
+  check::require(select(boxes, 2).slots == std::vector<std::optional<Box>>{k_left, k_right}, "a small background face must not take a slot");
 }
 
 void orders_kept_faces() {
   constexpr Box boxes[]{k_right, k_background, k_left};
-  check::require(select(boxes, 2) == std::vector{k_left, k_right}, "characters must be assigned left to right");
+  check::require(select(boxes, 2).slots == std::vector<std::optional<Box>>{k_left, k_right}, "characters must be assigned left to right");
 }
 
 void rejects_extra_face() {
@@ -39,7 +39,105 @@ void rejects_missing_face() {
 void accepts_an_exact_quarter() {
   constexpr Box small{4, 5, 24, 25}, large{12, 0, 52, 40};
   constexpr Box boxes[]{small, large};
-  check::require(select(boxes, 1) == std::vector{large}, "quarter-area extra face is a bystander");
+  check::require(select(boxes, 1).slots == std::vector<std::optional<Box>>{large}, "quarter-area extra face is a bystander");
+}
+
+constexpr Box k_left_region_face{44, 104, 84, 152};
+constexpr Box k_right_region_face{172, 104, 212, 152};
+constexpr h3::engine::FaceRegion k_left_region{0, 0, .5, 1}, k_right_region{.5, 0, 1, 1};
+constexpr h3::media::ImageSize k_square{256, 256};
+
+void allows_missing_legacy_slots() {
+  constexpr Box boxes[]{k_left_region_face};
+  const h3::engine::FaceMaskOptions options{.allow_fewer = true};
+  const auto one = select(boxes, 2, k_square, options);
+  check::require(one.slots == std::vector<std::optional<Box>>{k_left_region_face, std::nullopt} && one.extra_faces == 0,
+                 "keep a detected face in the first slot");
+  const auto none = select({}, 2, k_square, options);
+  check::require(none.slots == std::vector<std::optional<Box>>(2) && none.extra_faces == 0, "keep two absent slots");
+}
+
+void assigns_regions_without_counting_bystanders() {
+  constexpr Box boxes[]{k_left_region_face, k_right_region_face, {112, 104, 152, 152}, {10, 10, 20, 20}};
+  const auto result = select(boxes, 2, k_square, {.regions = {k_right_region, k_left_region}});
+  check::require(result.slots == std::vector<std::optional<Box>>{k_right_region_face, k_left_region_face} &&
+                     result.extra_faces == 1, "keep character order and count only the extra foreground face");
+}
+
+void retains_an_empty_region_in_character_order() {
+  constexpr Box boxes[]{k_left_region_face, {76, 104, 116, 152}};
+  const auto result = select(boxes, 2, k_square, {.allow_fewer = true, .regions = {k_right_region, k_left_region}});
+  check::require(result.slots == std::vector<std::optional<Box>>{std::nullopt, k_left_region_face} &&
+                     result.extra_faces == 1, "leave the first slot empty rather than shifting the second");
+}
+
+void refuses_to_reuse_a_region_face() {
+  constexpr Box boxes[]{k_left_region_face, k_right_region_face};
+  const auto error = check::error_of([&] {
+    select(boxes, 2, k_square, {.allow_fewer = true, .regions = {k_left_region, k_left_region}});
+  });
+  check::require(error == "BobmsFaceMasks expected 2 faces, found 2: boxes [[44, 104, 84, 152], [172, 104, 212, 152]]",
+                 "overlapping regions cannot claim the same face: " + error);
+}
+
+void minimizes_joint_region_distance() {
+  constexpr Box boxes[]{k_left_region_face, {76, 104, 116, 152}};
+  const auto result = select(boxes, 2, k_square, {.regions = {{0, 0, .55, 1}, {0, 0, .3, 1}}});
+  check::require(result.slots == std::vector<std::optional<Box>>{boxes[1], boxes[0]}, "assign both faces jointly");
+}
+
+void refuses_nearly_tied_regions() {
+  constexpr Box boxes[]{k_left_region_face, k_right_region_face};
+  const auto error = check::error_of([&] { select(boxes, 2, k_square, {.regions = {{0, 0, 1, 1}, {.01, 0, 1, 1}}}); });
+  check::require(error == "BobmsFaceMasks expected 2 faces, found 2: boxes [[44, 104, 84, 152], [172, 104, 212, 152]]",
+                 "near-tied region assignment must fail: " + error);
+}
+
+void measures_region_distance_in_normalized_coordinates() {
+  constexpr Box boxes[]{{143, 54, 163, 74}, {118, 69, 138, 89}};
+  const auto result = select(boxes, 1, {128, 256}, {.regions = {{0, 0, 1, 1}}});
+  check::require(result.slots == std::vector<std::optional<Box>>{boxes[0]} && result.extra_faces == 1,
+                 "do not measure distance in pixels on a non-square frame");
+}
+
+void makes_masks_exclusive_at_the_seam() {
+  constexpr h3::media::ImageSize frame{170, 190};
+  constexpr h3::engine::PixelBox full{0, 0, frame.w, frame.h};
+  const auto i = [&](int x, int y) { return std::size_t(y) * frame.w + x; };
+  std::vector<float> left(i(0, frame.h)), right(left.size());
+  for (int y = 52; y < 117; ++y) {
+    std::fill_n(left.begin() + i(50, y), 74, 1.f);
+    std::fill_n(right.begin() + i(82, y), 73, 1.f);
+  }
+  left[i(52, 80)] = .25f;
+  right[i(151, 80)] = .35f;
+  std::fill_n(right.begin() + i(108, 80), 8, 0.f);
+  separate({{60, 60, 100, 110}, full, {}, left}, {{106, 60, 146, 110}, full, {}, right}, frame);
+  for (std::size_t px = 0; px < left.size(); ++px)
+    check::require(left[px] == 0.f || right[px] == 0.f, "a pixel belongs to at most one mask");
+  check::require(left[i(103, 80)] > 0.f && left[i(103, 80)] < 1.f && right[i(104, 80)] > 0.f &&
+                     right[i(104, 80)] < 1.f, "feather both sides of the seam");
+  check::require(left[i(109, 80)] > 0.f && left[i(109, 80)] < 1.f && left[i(110, 80)] == 0.f,
+                 "remove claims inside the other core even where its alpha is zero");
+  check::require(left[i(52, 80)] == .25f && right[i(151, 80)] == .35f, "leave outside feather unchanged");
+}
+
+void protects_tilted_parser_features() {
+  constexpr h3::media::ImageSize frame{170, 190};
+  constexpr h3::engine::PixelBox full{0, 0, frame.w, frame.h};
+  const auto i = [&](int x, int y) { return std::size_t(y) * frame.w + x; };
+  std::vector<float> left(i(0, frame.h)), right(left.size());
+  for (int y = 52; y < 117; ++y) {
+    std::fill_n(left.begin() + i(50, y), 74, 1.f);
+    std::fill_n(right.begin() + i(82, y), 73, 1.f);
+  }
+  Plane head(left.size());
+  head[i(89, 79)] = 4;
+  head[i(104, 85)] = 5;
+  head[i(107, 101)] = 10;
+  separate({{60, 60, 108, 110}, full, head, left}, {{96, 60, 144, 110}, full, {}, right}, frame);
+  check::require(left[i(108, 99)] == 1.f && right[i(108, 99)] == 0.f, "padded hull protects features past the box core");
+  check::require(left[i(116, 90)] == 0.f && right[i(116, 90)] == 1.f, "keep the neighbor's fallback core");
 }
 
 void resizes_parser_rgb() {
@@ -103,6 +201,15 @@ int main() {
   status |= check::run("face masks / rejects extra face", rejects_extra_face);
   status |= check::run("face masks / rejects missing face", rejects_missing_face);
   status |= check::run("face masks / keeps one face", accepts_an_exact_quarter);
+  status |= check::run("face masks / allows missing slots", allows_missing_legacy_slots);
+  status |= check::run("face masks / regions select foreground", assigns_regions_without_counting_bystanders);
+  status |= check::run("face masks / regions retain empty slots", retains_an_empty_region_in_character_order);
+  status |= check::run("face masks / regions never reuse a face", refuses_to_reuse_a_region_face);
+  status |= check::run("face masks / regions minimize joint distance", minimizes_joint_region_distance);
+  status |= check::run("face masks / regions reject ambiguity", refuses_nearly_tied_regions);
+  status |= check::run("face masks / regions normalize distance", measures_region_distance_in_normalized_coordinates);
+  status |= check::run("face masks / separate overlap with seam feather", makes_masks_exclusive_at_the_seam);
+  status |= check::run("face masks / protect parser feature hull", protects_tilted_parser_features);
   status |= check::run("face masks / parser RGB8 antialias", resizes_parser_rgb);
   status |= check::run("face masks / ellipse excludes neighbor", excludes_neighbor_from_ellipse);
   status |= check::run("face masks / parse keeps attached head", drops_unattached_labels);
