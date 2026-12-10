@@ -479,6 +479,31 @@ tela render \
 
 ---
 
+## Krea 2 scenes
+
+Use the Sick Ollie INT8 ConvRot checkpoint with a single PNG output. The scene uses 9 Euler steps
+on the beta schedule with CFG 1. Set `--size` to dimensions divisible by 16; the default is 1632×1264.
+The default text encoder is `Huihui-Qwen3-VL-4B-Instruct-abliterated_bf16.safetensors`, discovered under
+`krea/` or `text_encoders/` in the model roots. Pass the converted `_int8_convrot.safetensors` file explicitly
+with `--text-encoder` to use less host memory and bandwidth; its taps can shift scene composition at the same
+seed. The decoder uses `vae/qwen_image_vae.safetensors`.
+
+```bash
+tela render --checkpoint "$SICK_OLLIE_CHECKPOINT" --size 2816x1584 --seed 7 \
+  --prompt @k1-prompt.txt -o scene.png
+```
+
+Use the prompt from [canonical scene K1](calibration/canonical_scenes.md#krea-k1-hut-scene-gen-generate-sickollie).
+The CLI's `--noise <file.safetensors>` overrides seeded noise for parity. It requires F32 `noise` with
+shape `[1,16,1,height/8,width/8]` and is not an HTTP option. Explicit `--seed 0` is deterministic;
+omitting the seed chooses a random one.
+
+For a server started with the Sick Ollie checkpoint, post `prompt`, `size`, `seed`, and `"async": true`
+to `/v1/images/generations`. Poll `/v1/images/{id}`, fetch `/content` when complete, then delete the
+job. Krea scene rendering does not implement image edits. Optional concept LoRAs (`--lora` or HTTP `lora`)
+apply across both passes. `loras/Krea 2/rediverse/krea-2-rediverse-comfy.safetensors` is required in a model
+root and applies only on the first step.
+
 ## RefMod, Storyboards & Localized Inpainting
 
 ### Reusable Latent Modules (`tela refmod` & `--refmod`)

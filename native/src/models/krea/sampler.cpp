@@ -45,13 +45,6 @@ void initialize(std::span<float> latent, std::size_t channel_elems, std::span<co
   }
 }
 
-void process_out(std::span<float> latent, std::size_t channel_elems) {
-  for (std::size_t i = 0; i < latent.size(); ++i) {
-    const auto channel = i / channel_elems % Config::latent_channels;
-    latent[i] = latent[i] * k_wan_std[channel] + k_wan_mean[channel];
-  }
-}
-
 void run_pass(std::span<float> latent, std::size_t channel_elems, std::span<const float> noise,
               std::span<const float> sigmas, const Evaluate& evaluate, std::span<float> velocity) {
   initialize(latent, channel_elems, noise, sigmas.front());
@@ -85,6 +78,15 @@ std::vector<float> schedule(Scheduler kind, int steps, double denoise) {
   return sigmas;
 }
 
+void to_vae(std::span<float> latent, std::size_t channel_elems) {
+  if (channel_elems == 0 || latent.size() % channel_elems || latent.size() / channel_elems % Config::latent_channels)
+    throw std::runtime_error("Krea normalization requires contiguous Wan latents");
+  for (std::size_t i = 0; i < latent.size(); ++i) {
+    const auto channel = i / channel_elems % Config::latent_channels;
+    latent[i] = latent[i] * k_wan_std[channel] + k_wan_mean[channel];
+  }
+}
+
 void sample(std::span<float> latent, std::size_t channel_elems, std::span<const float> noise,
             std::span<const float> sigmas, const Evaluate& evaluate) {
   validate(latent, channel_elems, noise, sigmas);
@@ -100,7 +102,7 @@ void sample_rediverse(std::span<float> latent, std::size_t channel_elems, std::s
     throw std::runtime_error("Krea ReDiverse requires RandomNoise and two passes split below sigma 1");
   std::vector<float> velocity(latent.size());
   run_pass(latent, channel_elems, noise, sigmas.first(2), first, velocity);
-  process_out(latent, channel_elems);
+  to_vae(latent, channel_elems);
   run_pass(latent, channel_elems, {}, sigmas.subspan(1), rest, velocity);
 }
 

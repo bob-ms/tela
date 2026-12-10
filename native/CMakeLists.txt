@@ -367,11 +367,12 @@ add_library(h3_krea_pipeline STATIC
   src/models/krea/options.cpp
   src/models/krea/pipeline.cpp
   src/models/krea/sampler.cpp
+  src/models/krea/scene.cpp
   src/models/krea/text.cpp
 )
-target_link_libraries(h3_krea_pipeline PUBLIC h3_engine_util h3_qwen3vl h3_krea_dit)
+target_link_libraries(h3_krea_pipeline PUBLIC h3_engine_util h3_qwen3vl h3_krea_dit h3_wan_vae)
 target_include_directories(h3_krea_pipeline SYSTEM PRIVATE third_party)
-target_compile_definitions(h3_krea_pipeline PRIVATE H3_STATIC)
+target_compile_definitions(h3_krea_pipeline PRIVATE H3_STATIC H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 h3_apply_warnings(h3_krea_pipeline)
 
 add_library(h3_engine_core_obj OBJECT
@@ -684,6 +685,7 @@ if(H3_TESTS)
   h3_add_test(l1 krea_dit_forward tests/l1/krea_dit_forward.cpp h3_krea_dit)
   h3_add_test(l1 krea_dit_lora_forward tests/l1/krea_dit_lora_forward.cpp h3_krea_dit)
   h3_add_test(l1 krea_te_taps tests/l1/krea_te_taps.cpp h3_krea_pipeline)
+  h3_add_test(l1 krea_scene_rest tests/l1/krea_scene_rest.cpp h3_krea_pipeline)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
   h3_add_test(l1 krea_sampler_replay tests/l1/krea_sampler_replay.cpp h3_krea_pipeline)

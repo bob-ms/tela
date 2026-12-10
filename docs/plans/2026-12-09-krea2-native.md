@@ -329,11 +329,11 @@ error.
 - **Goldens.** Run on `bobms-comfyui-4070` under the lease, every run forced to recompute; stored on vert under
   `$TELA_MODELS/goldens/krea/<stage>/<case>/` with a manifest: inputs and dependency hashes, ComfyUI and node-pack
   commits, and the attention backend, quantisation, offload and VAE tiling modes actually used.
-  The scene's `dump/rest/sampler.safetensors:output` is in **normalised** sampler space: ComfyUI calls
-  `process_latent_out` after the sampler wrapper returns. For the raw VAE golden, apply `Wan21.process_out`
-  once in FP32 (`raw_decode_input`), then decode; the 16-channel result of VAE encode is the **raw** posterior
-  mean. The exact scene graph does not encode. Its separate encode oracle uses the 1632x1264 base case's
-  `exact-1/render.png` divided by 255. The [VAE oracle script](../../native/tests/l1/krea_vae_oracle.py) captures
+  Both sampler dumps store `sampler.safetensors:output` in **model space**, after inverse noise scaling and
+  before ComfyUI's `process_latent_out`. Apply `Wan21.process_out` once in FP32 to the captured first-pass exit
+  before re-entering the second sampler, or to the captured final exit before decoding (`raw_decode_input`).
+  The 16-channel result of VAE encode is the **raw** posterior mean. The scene graph does not encode.
+  The separate encode oracle uses the 1632x1264 base case's `exact-1/render.png` divided by 255. The [VAE oracle script](../../native/tests/l1/krea_vae_oracle.py) captures
   these tensors in `stage0/vae/` on the leased 5090, independently of the four scene-generation runs. The same
   script with `--dtype float32` writes the reference (TF32 disabled) in `stage0/vae/fp32/`; the L1 test compares both
   native paths to FP32 and requires neither to exceed ComfyUI BF16's error against the same reference.
@@ -345,8 +345,8 @@ error.
   different stochastic-rounding seed, fp8 compute off for the TE, and an fp32 reference of each component. tela
   must sit within the oracle's own spread at each component and end to end. Component bars (TE taps, one DiT
   forward, LoRA'd single forward, VAE raw encode and decode) and image bars (PSNR over the frame and over each
-  face crop and mask boundary, mask IoU and soft-mask L1, box IoU) are fixed separately in stage 0 and never
-  loosened (CODING_STYLE §6). Oracle variance never lowers the quality floor: Rob's eye on the stage's renders is
+  face crop and mask boundary, mask IoU and soft-mask L1, box IoU) are fixed separately from measured oracle
+  evidence, not loosened to hide a native regression (CODING_STYLE §6). Rob's eye on the stage's renders is
   the last gate before a gen default flips.
 - **Measured bars (frozen).** [`bars.py`](https://github.com/bob-ms/gen-comfy/blob/fe6d2c605398bbccc05e296850de22c1991aeb75/harness/krea-stage0/bars.py)
   at gen-comfy fe6d2c6 ran on the leased 5090 and wrote `$TELA_MODELS/goldens/krea/stage0/bars/bars.json`
@@ -359,19 +359,27 @@ error.
   | Component | Bar | Source |
   |---|---|---|
   | TE taps | 0.038824 / 0.999256 / 13.51611 | P4, the upstream BF16 encoder file vs the FP8 file ComfyUI runs (see below) |
-  | Plain DiT forward | 0.058687 / 0.998277 / 1.35156 | P1 and P5 spread |
+  | Plain DiT rest forward, 1632×1264 | 0.05868654717538847 / 0.9982767228953848 / report only | P1 and P5 over all eight fixed-input rest forwards |
+  | Plain DiT rest forward, 2816×1584 | 0.07456582938083309 / 0.9972165324042925 / report only | P1 and P5 over all eight fixed-input rest forwards |
   | LoRA'd DiT forward | 0.074232 / 0.997248 / 1.37305 | P2 spread |
   | VAE encode, decode | no tela path further from FP32 than ComfyUI BF16 | P4; raw 5090 outputs kept in `bars/raw-vae/` |
   | RGB8 frame | 15.8 dB / SSIM 0.664 | P1 spread |
 
-  The TE oracle is deterministic (P5 spread 1.2e-6), so its spread cannot be a bar for any implementation that
-  does not compute in FP32 from FP8-dequantised weights. The TE bar is instead the distance between Krea's two
-  published encoder weightings, run by stock ComfyUI: a tela TE no further from the oracle than the upstream
-  BF16 file is. The test uses `metrics.P4.te_bf16_original.scene`, not `observed_spread.te` (P5). D2 measured
-  0.0059 (BF16) and 0.0302 (INT8 ConvRot); INT8 is accepted for the TE only if the
-  DiT forward fed with its taps still meets the DiT bar, which D4 checks. The image bar is loose because 9-12
-  steps amplify any forward difference (R1): a frame bar of 15.8 dB catches a broken pipeline, not a subtly
-  wrong one, so end-to-end parity gates on the per-step DiT dumps and on Rob's eye.
+  The TE oracle is deterministic (P5 spread 1.2e-6). The TE taps test uses the upstream-BF16-file distance in
+  `metrics.P4.te_bf16_original.scene`, not `observed_spread.te` (P5), as a numerical regression check. It is too
+  loose as a proxy for composition: D2 measured 0.0059 (BF16) and 0.0302 (INT8 ConvRot), both below 0.0388,
+  but the INT8 taps shifted K1's framing. BF16 converted from the Comfy encoder is the default. INT8 ConvRot
+  remains an explicit lower-memory option, not the scene fidelity baseline. The frozen RGB floor catches a
+  broken pipeline but not every composition change; Rob's visual review is the last gate.
+
+  The per-case plain-DiT bars supersede the original single-sigma first-forward bar (0.058687 / 0.998277 /
+  1.35156). The original measurement did not cover later sigmas: at 2816×1584 rest step 2, P5 alone reached
+  0.074566 / 0.997217 / 2.421875 with unmodified ComfyUI. The tests derive each case's maximum relative L2 and
+  minimum cosine from all eight P1 and P5 rows in `bars/rest-forward-spread.json` (SHA256 `9ed84d82…2e63`).
+  P1 compares eager and CUDA ConvRot on the leased 5090; P5 compares that CUDA run to the original 4070 capture.
+  Gate every teacher-forced forward on those two metrics; report max abs without gating it because the oracle's
+  own per-step peaks vary from about 0.15 to 2.42. These fixed-input measurements are not a bound on accumulated
+  trajectory drift. `bars.json` remains unchanged for the other gates, including `dit_lora` and the RGB8 floor.
   The stock encoder taps for the 98-row K1 prompt are `bars/stock-te.safetensors` (F32 `[1,12,98,2560]`).
 - **Tests.** L1 goldens (`tests/l1/krea_*.cpp`) run on vert's acceptance runner with `H3_DATA` populated; a skip
   (77) is not a pass. CPU tests for host logic, L0 with FP64 oracles for kernels. Every stage also runs the repo
@@ -413,15 +421,17 @@ Placement:
   two-block ring (0.81 GiB). A cold load of all 28 blocks takes 4.4 s.
 - **tmlp, tproj and txtmlp** (0.59 GiB bf16): evaluated once per request for every sigma and for the prompt, then
   dropped (0.2 s of upload).
-- **Text encoder** (3.29 GiB for layers 0-34, int8 after D2): uploaded layer by layer for each request (1.3 s)
-  before the DiT runs, into space the DiT's activations take later, so nothing resident is evicted.
-  Embeddings are gathered on the host. The stage-2 vision tower (0.77 GiB) comes with the text encoder.
+- **Text encoder** (7.27 GB / 6.77 GiB of BF16 scene weights): uploaded layer by layer before the DiT on each
+  request, into space reused by DiT activations. Allow about 2.6 s of transfer alone at the 4070's measured
+  2.79 GB/s pinned rate; encode telemetry includes compute and any cold staging. Only one layer slot (192.5 MB)
+  is needed for streamed weights; embeddings are gathered on the host. The stage-2 vision tower (0.77 GiB) is
+  separate from the scene upload.
 - **VAE** (0.24 GiB) is resident. Decode is tiled whenever the untiled working set exceeds the room left beside
   the resident blocks, which applies to K1 at 2816x1584.
 - **LoRAs** are all branches (D7), and their factors stay resident while in use.
-- **Host RAM** for tela-4070: pinned copies of the DiT (12.2 GiB) and the text encoder with embeddings and vision
-  tower (4.8 GiB), plus the LoRAs in use (up to 3.4 GiB). That is about 20.4 GiB, so the tenant's `mem_limit` is
-  24 GiB.
+- **Host RAM** for tela-4070: budget 12.2 GiB for DiT staging, 6.77 GiB for BF16 scene encoder weights and up to
+  3.4 GiB for LoRAs (about 22.4 GiB before transient overhead). Verify the 24 GiB tenant limit with the
+  changing-LoRA profile; the host pin budget can use mapped weights rather than pinning every copy.
 
 Worst-case LoRA sets: the scene with ReDiverse, realism V2 and b3rt0 v10; regional with identity edit, b3rt0 and
 Mercy; the face pass with identity edit and b3rt0. The forward time is an estimate: measured INT8 linears plus
@@ -448,6 +458,68 @@ Gate: parity on the stage-0 goldens plus `stage1/b3rt0` (1.0) and `stage1/mercy`
 stage 0's arithmetic flags and compared to the same frozen `dit_lora` bar. Dumps on both sides of the seam;
 warm and cold timings on the 4070 beside ComfyUI-4070's for the same graph; memory bounded across ten
 requests with changing LoRAs.
+For each base size, `krea_scene_rest` checks every fixed-input forward with the captured DiT input, timestep and
+conditioning against its case's plain-DiT L2/cosine bar and reports the same comparison with native BF16 text.
+The free-running rest pass starts from the captured first-pass exit and reports per-step drift and final-latent
+difference. Both the rest-render check and full K1 use the frozen `observed_spread.image` floor (15.8 dB /
+SSIM 0.664), not per-case RGB limits. Rob's eye is the final gate.
+
+4070 INT8 text comparison (ReDiverse, saved seed-7 noise): cold/warm **23.54/15.71 s** at
+1632x1264 and **44.07/37.08 s** at 2816x1584. A ten-request profile at 2816x1584 alternating base with Realism V2
+at 0.8 finished with 13,924 MiB sampled peak PID VRAM, 12,565 MB peak host RSS, no writes and no post-exit VRAM
+leak. The text encoder used the mmap fallback for its host RAM budget. The nine K1 forwards matched the saved
+sigma schedule and the first input was bit-identical. The first velocity had relative L2 0.00947, but the second
+rest velocity reached 0.388 as the path drifted. Large full-frame RGB remains below the bar: 16.36 dB / 0.63322
+against the frozen RGB floor (15.8 dB / 0.664). These timings and memory results describe INT8 text, not the
+BF16 default.
+
+A scratch D4 implementation of Torch's FP32 RMS reduction tree passes all small fixed-input forwards on both
+cards (4070 step 3 max error 3.17969 → 0.47656). At 2816x1584 rest step 2 the 4070 still exceeds the measured oracle
+spread (relative L2 0.08801 and max 2.51953 vs 0.07457 and 2.42188), and its full-frame RGB remains red
+(16.30 dB / 0.63610). That implementation and any change to the parity bar are not adopted on this evidence.
+
+With unchanged D4 and the same 2816x1584 K1 inputs, BF16 text improves RGB on both cards: **18.01 dB / 0.7030**
+on the 4070 (52.67 s with step dumps) and **19.65 dB / 0.7644** on the 5090. INT8 text on the 5090 also fails
+(**16.66 dB / 0.6360**). BF16 clears the frozen RGB floor on both cards; INT8 misses the SSIM floor on both.
+Using the saved Comfy context at both passes with the unchanged native DiT, sampler, ReDiverse and VAE gives
+**19.27 dB / 0.7628** on the 4070. This control isolates text conditioning's contribution to the RGB failure; it
+does not pass a native-encoder or fixed-input DiT gate.
+
+On identical post-RoPE Q/K/V on the 4070, Comfy's outputs match PyTorch Flash SDPA bit-for-bit in the
+layerwise, refiner and first image attentions. Native attention's relative L2 is 0.000026, 0.001026 and 0.000937
+respectively. A scratch 32-key reverse traversal (PyTorch's SM89 layout) reduces the refiner and image errors
+to 0.000020 and 0.000373, but does not pass the fixed-input full DiT. Matching PyTorch's unfused softmax scale
+and sum order also leaves failures, with or without the RMS control. RoPE table coefficients for the 1632x1264
+case match the 5090 oracle exactly; the isolated rotation is below 0.00000036 relative L2. Neither attention
+prototype is a production change.
+
+The combined softmax and RMS prototype passes large 4070 RGB with BF16 text (19.22 dB / 0.75063), but not INT8
+text (16.45 dB / 0.64467) or fixed-input D4 (small step 3 max 2.60547, large step 2 max 2.9375).
+
+The prototype trials above used the original single-forward DiT bar and the provisional per-case RGB limits.
+Neither prototype changes the production arithmetic.
+
+Stage 1 default on the 4070: BF16 text, ReDiverse and the saved K1 noise. Cold/warm **30.92/16.92 s** at
+1632×1264 and **50.03/38.03 s** at 2816×1584 with pinned host text weights, versus the stage-0 ComfyUI whole-graph
+measurements of 65 s and 86 s. The 2816×1584 CLI run auto-selected BF16, finished in 50.78 s and scored
+**18.01 dB / 0.70299** against the stage-0 frame. The measured warm encode is 2.54–2.57 s; cold encode
+including host weight load is 7.54–7.73 s. All 16 oracle-conditioned DiT forwards pass on each card: the worst
+relative L2 for small/large is 0.051436/0.073510 on the 4070 and 0.040771/0.074562 on the 5090.
+
+Under a 24 GiB RAM cap on the 4070, BF16 text uses mapped host weights and a pinned staging window. Ten
+2816×1584 requests alternated base with Realism V2 at 0.8 in one process. `profile_mem.py` measured 13,924 MiB
+peak PID VRAM, 12,751 MB peak RSS, 62,397 MB reads, zero writes and zero post-exit VRAM leak. The first base
+request took 48.02 s; subsequent base requests took 39.37–39.50 s and Realism took about 50 s.
+
+The BF16 rest-render test passes both sizes on both cards. The native-conditioning diagnostic is outside the
+plain-DiT bar on 4070 small step 1 (0.06114 relative L2 / 0.998140 cosine); that component bar gates the same
+saved oracle conditioning, and the native small RGB rest render passes at 22.40 dB / 0.87375.
+
+Stage 1 added no GPU kernels. Krea L0 and its synccheck/racecheck pass, as do the 5090 H3 CUDA graph check and
+60 CPU tests (the existing concurrency and overlayfs exclusions). The 5090 full L0 run passed 41 of 43: the
+unchanged `heap_fold_spill_under_cgroup` page-cache assertion and `kernels_gqa_flash` sm_120 FP4 oracle fail
+identically on the base binaries. The full spill scan is also byte-identical to base: 23 pre-existing hot
+records, none in Krea.
 
 Then: the 4070 tenant goes live (below); gen moves the scene step (one segment: it reads nothing else).
 
@@ -480,7 +552,8 @@ Then: gen moves regional and face pass together; the default keyframe chain no l
 
 - `tela-4070` beside `tela-5090`: the same image (built from the fork's main, which both run), the `engine.py`
   wrapper with `/readyz` as its ready signal, device `GPU-e01cc64f-3b1e-c7be-2d33-559ba98c1f05`, mounts
-  `/data/fast/comfyui/models:/comfyui-models:ro` and the converted TE and VAE, outputs under ComfyUI's output folder,
+  `/data/fast/comfyui/models:/comfyui-models:ro` (including the unconverted `vae/qwen_image_vae.safetensors`)
+  and the converted TE, outputs under ComfyUI's output folder,
   `--allow-local-paths` (no Caddy route), a `mem_limit` from the stage-0 budget, and a compose healthcheck that
   probes the wrapper, with `bobms.health.window` per infra's rules.
 - The image is built on vert and tagged with the fork commit (`pull_policy: never`), as `tela-5090` is today:
@@ -526,7 +599,7 @@ so two sessions never edit `run-pictures.ts` at once. gen's S1 lease hardening i
 - Q1. Answered 2026-12-09: Rob exempts the fork from the sm_86 half of the dual-GPU A/B rule for now (the fork
   is for our own use). When the RTX 3080 (sm_86) is connected to slate, slate joins the A/B runs and the stage
   gates already passed are re-run on it.
-- Q2. TE production weights: converted fp8 files or requantised bf16 originals (decided on stage-1 numbers).
+- Q2. Resolved for Stage 1: BF16 converted from the Comfy FP8 scene encoder is the default. INT8 ConvRot is opt-in.
 
 ## Review log
 

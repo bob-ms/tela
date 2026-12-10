@@ -302,6 +302,31 @@ Json poll(httplib::Client& http, const std::string& path, std::string_view state
   throw std::runtime_error("job did not reach " + std::string(state));
 }
 
+void test_scene_options() {
+  RequestFixture f;
+  cli::RenderSpec local;
+  const auto* family = &models::krea::family();
+  cli::apply_spec_field(local, "noise", "captured.safetensors", cli::SpecPolicy::local_fs, family);
+  cli::preflight_validate_options(local.options, family);
+  require(cli::find_option_value(local.options, "noise") == "captured.safetensors", "CLI keeps saved noise path");
+  cli::apply_spec_field(local, "seed", "0", cli::SpecPolicy::local_fs, family);
+  require(local.has_seed && local.seed == 0 && !cli::RenderSpec{}.has_seed, "CLI seed zero differs from absent seed");
+
+  auto backend = f.krea_backend();
+  f.inspect = [&](const cli::RenderSpec& spec) {
+    if (spec.prompt == "zero") require(spec.has_seed && spec.seed == 0, "HTTP keeps explicit seed zero");
+    if (spec.prompt == "absent") require(!spec.has_seed, "HTTP keeps absent seed unset");
+  };
+  cli::HttpServer server(std::move(backend));
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+  f.accept(http, {{"prompt", "zero"}, {"seed", 0}}, "\n\n\n", k_generate);
+  f.accept(http, {{"prompt", "absent"}}, "\n\n\n", k_generate);
+  f.reject(http, {{"prompt", "p"}, {"noise", "captured.safetensors"}}, "noise", 400, k_generate);
+  f.reject(http, {{"prompt", "p"}, {"steps", 8}}, "steps", 400, k_generate);
+  require(f.failures.empty(), f.failures);
+}
+
 void test_image_cancellation_and_failure() {
   check::ScratchDir tmp("image_jobs");
   std::mutex mu;
@@ -371,5 +396,6 @@ int main() {
   const int regions = check::run("krea_serve regions", test_regions);
   const int characters = check::run("krea_serve characters", test_characters);
   const int jobs = check::run("krea_serve jobs", test_image_cancellation_and_failure);
-  return assets || regions || characters || jobs;
+  const int scene = check::run("krea_serve scene options", test_scene_options);
+  return assets || regions || characters || jobs || scene;
 }

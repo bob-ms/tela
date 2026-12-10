@@ -1,6 +1,7 @@
 #include "models/krea/options.h"
 
 #include "engine/options.h"
+#include "models/krea/config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -124,13 +125,27 @@ Edits parse_edits(const nlohmann::json& fields, int width, std::size_t images) {
   return result;
 }
 
-std::span<const engine::OptionDef> option_defs() noexcept { return {}; }
+std::span<const engine::OptionDef> option_defs() noexcept {
+  static constexpr engine::OptionDef k_options[] = {{"noise", engine::OptionKind::host_path}};
+  return k_options;
+}
+
+std::filesystem::path scene_noise(const engine::Options& opts) {
+  std::filesystem::path noise;
+  for (const auto& raw : opts.extra) {
+    const auto [key, value, _] = parse::split_pair(raw, true);
+    if (key != "noise") invalid(key, "is not a Krea option");
+    if (noise.empty()) parse::set_path(noise, key, value);
+    else invalid(key, "may only be set once");
+  }
+  return noise;
+}
 
 void validate(const engine::Options& opts) {
-  if (!opts.extra.empty()) {
-    const auto key = parse::split_pair(opts.extra.front(), true).key;
-    throw engine::ValidationError("unknown Krea option '" + key + "'", key);
-  }
+  (void)scene_noise(opts);
+  if (opts.steps != 0 && opts.steps != Config::scene_steps) invalid("steps", "must be 9 for Krea scenes");
+  if (opts.has_explicit_sampler && opts.sampler_name != "euler") invalid("sampler", "must be euler for Krea scenes");
+  if (opts.cfg_scale > 1.f || !opts.prompt_neg.empty()) invalid("cfg", "does not support negative guidance for Krea scenes");
 }
 
 std::filesystem::path find_default_ckpt(std::span<const parse::ModelRoot> roots, bool) {

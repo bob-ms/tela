@@ -1,6 +1,7 @@
 #include "check.h"
 #include "core/sha256.h"
 #include "models/common/schedule.h"
+#include "models/krea/config.h"
 #include "models/krea/sampler.h"
 
 #include <algorithm>
@@ -68,6 +69,18 @@ void expect_partial() {
   check::require(calls == 1, "partial pass must evaluate once");
 }
 
+void expect_vae_space() {
+  constexpr std::size_t channels = h3::models::krea::Config::latent_channels;
+  std::array<float, 2 * channels * k_channel_elems> latent{};
+  latent[1] = 1.f;
+  latent[3] = -1.f;
+  to_vae(latent, k_channel_elems);
+  check::require(latent[0] == -0.7571f && latent[1] == 2.8184f - 0.7571f, "first channel uses Wan 2.1 mean and std");
+  check::require(latent[2] == -0.7089f && latent[3] == -1.4541f - 0.7089f, "second channel uses its own stats");
+  check::require(latent[k_channel_elems * (channels - 1)] == -0.2921f, "last channel mean");
+  check::require(latent[k_channel_elems * channels] == latent[0], "normalization repeats per batch");
+}
+
 void expect_split() {
   const auto sigmas = floats(k_beta9);
   const auto noise = floats(k_noise);
@@ -100,5 +113,6 @@ int main() {
   const int schedules = check::run("krea_schedules", expect_schedules);
   const int partial = check::run("krea_partial_sampler", expect_partial);
   const int split = check::run("krea_rediverse_sampler", expect_split);
-  return flux || schedules || partial || split;
+  const int vae = check::run("krea_vae_space", expect_vae_space);
+  return flux || schedules || partial || split || vae;
 }

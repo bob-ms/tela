@@ -101,13 +101,17 @@ void test_krea(const fs::path& dir) {
   require(!probed->family->probe(st), "Krea block shapes without projector do not identify Krea");
 
   auto pipeline = probed->family->create();
+  const std::uint8_t pixel = 0;
+  h3_inputs edit{};
+  edit.sheet = &pixel;
   try {
-    (void)pipeline->render({}, nullptr, nullptr, nullptr);
+    (void)pipeline->render(edit, nullptr, nullptr, nullptr);
   } catch (const std::runtime_error& e) {
-    require(std::string_view(e.what()) == "krea rendering is not implemented yet", "Krea stub error");
+    require(std::string_view(e.what()).find("Krea scene edits and references are not supported yet") != std::string_view::npos,
+            "Krea rejects references before loading scene weights");
     return;
   }
-  require(false, "Krea stub must refuse rendering");
+  require(false, "Krea scene must refuse image edits");
 }
 
 }

@@ -11,6 +11,9 @@ struct Config {
   static constexpr int patch = 2;
   static constexpr int latent_channels = 16;
   static constexpr int text_layers = 12;
+  static constexpr int scene_steps = 9;
+  static constexpr int scene_width = 1632;
+  static constexpr int scene_height = 1264;
   static constexpr int text_width = 2560;
   static constexpr int swiglu_width = 16384;
   static constexpr int text_swiglu_width = 6912;
