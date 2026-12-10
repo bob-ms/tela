@@ -26,6 +26,15 @@ Every House persona reads `docs/CODING_STYLE.md` first (never external `~/.agent
 
 vert's 16 cores also run gen, ComfyUI, the router and live agents. Run every native build, test build, golden capture and timed bench through `scripts/build_slot.sh <command...>`: at most two hold a slot at once (flock under `/tmp/tela-build-slots`), each under `nice -n 15` with 6 jobs (`cmake --build` and `ctest` pick up `CMAKE_BUILD_PARALLEL_LEVEL`/`CTEST_PARALLEL_LEVEL`; pass `-j6` to a bare `ninja` or `make`). `docker run` through it gets `--cpus 6` and low CPU shares; run it attached (not `-d`), since the slot lasts as long as the client. A `docker build` passes 6 jobs to the build itself. Benches take a slot so their timings do not measure contention.
 
+## Shared GPUs on vert: `scripts/gpu_dev_lease.sh`
+
+Rob's live renders come first. gen, ComfyUI and the tela tenants serve live renders on the 5090 and the 4070. Every dev GPU run (capture, bench, profile, GPU test) goes through `scripts/gpu_dev_lease.sh --card 5090|4070 --client <name> [--max <seconds>] -- <command...>` (`tela-gpu-dev` on vert's PATH), never a bare `gpu-lease-run`:
+
+- **10 minutes per hold at most.** `--max` defaults to 600 and cannot go higher. The command is killed at the limit and the lease is released. `docker exec` does not forward signals, so also put `timeout` at most `--max` inside the container.
+- **Never take a card a gen step is waiting for.** The script reads gpu-lease's state (`curl -s --noproxy '*' http://127.0.0.1:8190/v1/cards`) and waits while the card has a lease waiter or its ComfyUI has queued or running work.
+- **Long work runs in resumable chunks.** Split a long capture or bench into pieces, one per case, mode or character. Call the script once per chunk, so the card is released between holds and waiting work goes first.
+- Never interrupt another session's GPU job or Rob's own runs, such as `qwen4u-4070-tune`.
+
 ## Pre-Merge Verification Gates
 
 ```bash
