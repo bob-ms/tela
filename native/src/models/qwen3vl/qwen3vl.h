@@ -236,21 +236,20 @@ void export_w4a8(const std::filesystem::path& checkpoint, const std::filesystem:
                  const W4A8ExportOptions& opts = {});
 void export_nvfp4(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path, cudaStream_t stream,
                   int hadamard = 0, bool search_4over6 = true);
-std::size_t layer_slot_bytes(WeightPrecision precision, const Config& cfg = Config::qwen3vl_32b(),
+std::size_t layer_slot_bytes(WeightPrecision precision, const Config& cfg,
                              int w4a8_group_size = linear::int4::default_group_size,
                              int w4a8_rank = linear::int4::default_rank, bool w4a8_has_smooth = true,
                              bool nvfp4_has_pre_scale = false);
-Layer layer_at(const std::byte* slot, const Config& cfg = Config::qwen3vl_32b());
+Layer layer_at(const std::byte* slot, const Config& cfg);
 Layer layer_bf16_at(const std::byte* slot, const Config& cfg);
-LayerW4 layer_w4_at(const std::byte* slot, const Config& cfg = Config::qwen3vl_32b());
-LayerW4A8 layer_w4a8_at(const std::byte* slot, int group_size, int rank, bool has_smooth, bool prepared = true,
-                        const Config& cfg = Config::qwen3vl_32b());
-LayerNvfp4 layer_nvfp4_at(const std::byte* slot, int hadamard = 0, bool scales_packed = true,
-                          bool has_pre_scale = false, const Config& cfg = Config::qwen3vl_32b());
+LayerW4 layer_w4_at(const std::byte* slot, const Config& cfg);
+LayerW4A8 layer_w4a8_at(const std::byte* slot, int group_size, int rank, bool has_smooth, bool prepared,
+                        const Config& cfg);
+LayerNvfp4 layer_nvfp4_at(const std::byte* slot, int hadamard, bool scales_packed, bool has_pre_scale,
+                          const Config& cfg);
 std::vector<VisionStage> vision_schedule(const Config& cfg, int v_pieces);
-Vision vision_at(std::span<const std::byte* const> slot_ptrs, const Config& cfg = Config::qwen3vl_32b());
-Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2,
-                 const Config& cfg = Config::qwen3vl_32b());
+Vision vision_at(std::span<const std::byte* const> slot_ptrs, const Config& cfg);
+Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2, const Config& cfg);
 
 struct Grid {
   int h = 0, w = 0;
@@ -313,6 +312,7 @@ struct TokenBatch {
   std::span<const Grid> grids = {};
   std::span<const std::pair<int, int>> vision_spans = {};
   bool apply_final_norm = true;
+  std::span<const int> taps = {};
 };
 
 struct Encoder;
@@ -332,8 +332,7 @@ void set_vram_budget(Encoder& encoder, std::size_t bytes);
 void release_scratch(Encoder& encoder);
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
-                                std::size_t vram_budget = 0, bool save_prefix = true,
-                                const Config& cfg = Config::qwen3vl_32b());
+                                std::size_t vram_budget, bool save_prefix, const Config& cfg);
 
 std::vector<__nv_bfloat16> encode(Encoder& encoder, const TokenBatch& batch, cudaStream_t stream);
 
@@ -396,9 +395,8 @@ struct VisionOut {
   std::array<__nv_bfloat16*, 4> deepstack = {};
 };
 
-std::size_t vision_bytes(std::span<const Span> spans, const Config& cfg = Config::qwen3vl_32b());
-std::size_t vision_bytes_budgeted(std::span<const Span> spans, int max_chunk_patches,
-                                  const Config& cfg = Config::qwen3vl_32b());
+std::size_t vision_bytes(std::span<const Span> spans, const Config& cfg);
+std::size_t vision_bytes_budgeted(std::span<const Span> spans, int max_chunk_patches, const Config& cfg);
 void patchify(std::span<const Span> spans, const Config& cfg, void* rgb_scratch, float* out, cudaStream_t stream);
 
 void run_vision(Ring& ring, const Config& cfg, std::span<const Span> spans, void* scratch, const VisionOut& out,

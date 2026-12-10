@@ -199,7 +199,7 @@ void run_synth_bf16_parity(const SynthSpec& sp, const fs::path& tok_dir, cudaStr
       0, 1, 2, 3, 2, 3, 5, 6, 7,
   };
 
-  auto cpu_forward = [&](const te::Config& cfg, std::span<const float> positions, bool apply_final) {
+  auto cpu_forward = [&](const te::Config& cfg, std::span<const float> positions, int layers, bool apply_final) {
     std::vector<double> h(std::size_t(rows) * sp.hidden);
     for (int r = 0; r < rows; ++r) {
       for (int c = 0; c < sp.hidden; ++c) h[std::size_t(r) * sp.hidden + c] = bf(embed[std::size_t(ids[r]) * sp.hidden + c]);
@@ -210,7 +210,7 @@ void run_synth_bf16_parity(const SynthSpec& sp, const fs::path& tok_dir, cudaStr
     const double attn_scale = 1.0 / std::sqrt(double(hd));
 
     std::vector<double> normed, q, k, v, attn_out, delta, gate, up, act;
-    for (int l = 0; l < sp.layers; ++l) {
+    for (int l = 0; l < layers; ++l) {
       const auto& w = lw[std::size_t(l)];
       rms_norm_cpu(h.data(), w.ln1.data(), rows, sp.hidden, cfg.rms_eps, normed);
       matmul_cpu(normed.data(), w.wq.data(), sp.has_qkv_bias ? w.bq.data() : nullptr, rows, q_dim, sp.hidden, q);
@@ -286,13 +286,13 @@ void run_synth_bf16_parity(const SynthSpec& sp, const fs::path& tok_dir, cudaStr
 
     const auto gpu_3d_norm = te::encode(
         *enc, {.ids = ids, .positions = pos3d, .apply_final_norm = true}, stream);
-    const auto ref_3d_norm = cpu_forward(cfg, pos3d, true);
+    const auto ref_3d_norm = cpu_forward(cfg, pos3d, cfg.layers, true);
     const double cos_3d_norm = cosine_bf16_vs_f64(gpu_3d_norm, ref_3d_norm);
     const auto p_3d_norm = test_gpu::compare_parity(gpu_3d_norm.data(), ref_3d_norm.data(), ref_3d_norm.size(), true);
 
     const auto gpu_3d_raw = te::encode(
         *enc, {.ids = ids, .positions = pos3d, .apply_final_norm = false}, stream);
-    const auto ref_3d_raw = cpu_forward(cfg, pos3d, false);
+    const auto ref_3d_raw = cpu_forward(cfg, pos3d, cfg.layers, false);
     const double cos_3d_raw = cosine_bf16_vs_f64(gpu_3d_raw, ref_3d_raw);
     const auto p_3d_raw = test_gpu::compare_parity(gpu_3d_raw.data(), ref_3d_raw.data(), ref_3d_raw.size(), true);
 
@@ -300,7 +300,7 @@ void run_synth_bf16_parity(const SynthSpec& sp, const fs::path& tok_dir, cudaStr
     for (int a = 0; a < 3; ++a)
       for (int r = 0; r < rows; ++r) pos1d[std::size_t(a) * rows + r] = float(r);
     const auto gpu_1d = te::encode(*enc, {.ids = ids, .apply_final_norm = true}, stream);
-    const auto ref_1d = cpu_forward(cfg, pos1d, true);
+    const auto ref_1d = cpu_forward(cfg, pos1d, cfg.layers, true);
     const double cos_1d = cosine_bf16_vs_f64(gpu_1d, ref_1d);
     const auto p_1d = test_gpu::compare_parity(gpu_1d.data(), ref_1d.data(), ref_1d.size(), true);
 
@@ -316,6 +316,16 @@ void run_synth_bf16_parity(const SynthSpec& sp, const fs::path& tok_dir, cudaStr
     require_parity(cos_3d_norm, p_3d_norm, "3d_norm");
     require_parity(cos_3d_raw, p_3d_raw, "3d_raw");
     require_parity(cos_1d, p_1d, "1d");
+
+    const int layers[] = {0, 1};
+    const auto taps = te::encode(*enc, {.ids = ids, .positions = pos3d, .apply_final_norm = false, .taps = layers}, stream);
+    const auto ref_embed = cpu_forward(cfg, pos3d, 0, false);
+    const auto ref_layer1 = cpu_forward(cfg, pos3d, 1, false);
+    require(taps.size() == 2 * ref_embed.size(), "expected two stacked pre-block taps");
+    const auto first = test_gpu::compare_parity(taps.data(), ref_embed.data(), ref_embed.size(), true);
+    require(first.max_abs == 0.0, "tap 0 must equal token embeddings");
+    const auto second = test_gpu::compare_parity(taps.data() + ref_embed.size(), ref_layer1.data(), ref_layer1.size(), true);
+    require_parity(second.cosine, second, "tap 1");
   }
   require(Pinned::total_pinned_bytes() == pins_before,
           std::string(sp.name) + ": Pinned::total_pinned_bytes() leaked after Encoder close");

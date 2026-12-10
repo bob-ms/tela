@@ -119,9 +119,10 @@ void test_nvfp4_layout() {
   const auto pre_end_ptr = reinterpret_cast<std::uintptr_t>(lp.down.smooth_scale) + std::size_t(cfg.ffn) * 2;
   require(pre_end_ptr - base_ptr == pre_slot, "pre_scale layer_nvfp4_at end offset mismatch");
 
-  const std::size_t vram_w4 = te::estimate_vram_bytes(te::WeightPrecision::int4, 512, 0, 0, std::size_t(24) << 30, false);
+  const std::size_t vram_w4 =
+      te::estimate_vram_bytes(te::WeightPrecision::int4, 512, 0, 0, std::size_t(24) << 30, false, cfg);
   const std::size_t vram_nvfp4 =
-      te::estimate_vram_bytes(te::WeightPrecision::nvfp4, 512, 0, 0, std::size_t(24) << 30, false);
+      te::estimate_vram_bytes(te::WeightPrecision::nvfp4, 512, 0, 0, std::size_t(24) << 30, false, cfg);
   if (gpu::has_fp4_device(0)) {
     require(vram_nvfp4 < vram_w4, "sm120 nvfp4 peak VRAM estimate must be smaller than int4 (no unpack scratch)");
   } else {

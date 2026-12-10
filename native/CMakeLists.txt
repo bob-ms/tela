@@ -356,8 +356,9 @@ add_library(h3_krea_pipeline STATIC
   src/models/krea/options.cpp
   src/models/krea/pipeline.cpp
   src/models/krea/sampler.cpp
+  src/models/krea/text.cpp
 )
-target_link_libraries(h3_krea_pipeline PUBLIC h3_engine_util)
+target_link_libraries(h3_krea_pipeline PUBLIC h3_engine_util h3_qwen3vl)
 target_include_directories(h3_krea_pipeline SYSTEM PRIVATE third_party)
 target_compile_definitions(h3_krea_pipeline PRIVATE H3_STATIC)
 h3_apply_warnings(h3_krea_pipeline)
@@ -573,6 +574,7 @@ if(H3_TESTS)
   h3_add_test(cpu krea_serve tests/cpu/krea_serve.cpp h3_engine httplib::httplib)
   h3_add_test(cpu krea_sampler tests/cpu/krea_sampler.cpp h3_krea_pipeline)
   target_sources(test_krea_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
+  h3_add_test(cpu krea_text tests/cpu/krea_text.cpp h3_krea_pipeline)
   h3_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp h3_engine_util)
   h3_add_test(cpu gpu_pick tests/cpu/gpu_pick.cpp h3_gpu h3_engine)
   h3_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels_linear_int4_hsvd.cpp h3_kernels)
@@ -663,6 +665,7 @@ if(H3_TESTS)
   h3_add_test(l1 kernels_linear_bf16_golden tests/l1/kernels_linear_bf16_golden.cu h3_kernels)
   h3_add_test(l1 kernels_linear_int8_golden tests/l1/kernels_linear_int8_golden.cpp h3_kernels)
   h3_add_test(l1 kernels_norm_golden tests/l1/kernels_norm_golden.cpp h3_kernels)
+  h3_add_test(l1 krea_te_taps tests/l1/krea_te_taps.cpp h3_krea_pipeline)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
   h3_add_test(l1 krea_sampler_replay tests/l1/krea_sampler_replay.cpp h3_krea_pipeline)

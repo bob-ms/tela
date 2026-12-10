@@ -89,12 +89,15 @@ A stage that finds one of these wrong corrects this section in the same commit.
 
 - Qwen3-VL 4B (hidden 2560, 36 layers, ffn 9728, rope theta 5e6). **Two weight files are in use:**
   `Huihui-Qwen3-VL-4B-Instruct-abliterated-fp8_scaled` for the `sickollie` scene (`renderers.ts:15-38`) and
-  `qwen3vl_4b_fp8_scaled` for regional and face pass (`pipeline.ts:57-60`). Their key prefixes differ. On the 4070
-  ComfyUI runs them fp16 with native fp8 W8A8 (`comfy/quant_ops.py:211-245`).
+  `qwen3vl_4b_fp8_scaled` for regional and face pass (`pipeline.ts:57-60`). Their language prefixes are
+  `model.language_model.` and `model.` respectively. The stage-0 ComfyUI conditioning path loads nonquantized
+  parameters as fp16, but uses fp32 activations and fp32 linear compute with dequantized fp8 weights
+  (`sd1_clip.py`, `full_precision_mm=True`); native fp8 matmul is not the conditioning oracle.
 - Template: `<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text,
   spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n
-  <|im_start|>assistant\n`; everything through the second `<|im_start|>user\n` is dropped (`krea2.py:43-57`). No
-  BOS, padding or truncation.
+  <|im_start|>assistant\n`. Encode the whole template, then strip through the user opener (the second
+  `<|im_start|>`), keeping the assistant suffix (`krea2.py:43-57`). K1 has 132 input tokens and 98 conditioning
+  rows. No BOS, padding or truncation.
 - Taps: the hidden state entering blocks 2, 5, ..., 35 (12 taps, HF `hidden_states[i]`), no final norm, stacked
   layer-major (`krea2.py:17, 59-61`; `llama.py:1058-1113`).
 - Grounded encode (lbouaraba `comfyui-krea2edit/__init__.py:428-513`): a system text, one
@@ -196,7 +199,11 @@ error.
   oracle, then int8 taps. Production weights are the converted Huihui file for the scene and the converted stock
   file for regional and face pass; whether to switch either to a requantisation from the original bf16 weights is
   decided on stage-1 measurements. The vision tower for the 4B (24 blocks, deepstack taps) is converted and gated
-  in stage 2.
+  in stage 2. `convert_comfy_te.py --output-dir /data/rocket/models/krea <inputs>` writes the language weights
+  only, keeping embeddings and norms in bf16 in both formats. With PyTorch and safetensors installed, run
+  `python3 -m unittest discover -s tools -p test_convert_comfy_te.py` to check the converter fixtures.
+  Run `H3_DATA=/data/rocket/models ctest --test-dir
+  <build> -V -R '^krea_te_taps$'` under the GPU lease to measure the 2816x1584 K1 taps for both Huihui outputs.
 - **D3. VAE: a Wan 2.1 graph.** Not a generalisation of the Wan 2.2 code: a 2.1 weight walker and forward
   (flat upsample blocks that halve channels, `comfy/ldm/wan/vae.py:339`), encode and decode, tiled for 2048x1152
   and 2 MP crops, beside the 2.2 code in `models/wan_vae/`, sharing conv kernels. Stats are a table selected by

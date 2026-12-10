@@ -34,6 +34,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -905,6 +906,14 @@ PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_
   return cands[chosen.index >= 0 ? std::size_t(chosen.index) : (cands.size() - 1)];
 }
 
+struct StateOutput {
+  bool apply_final_norm;
+  std::span<const int> taps = {};
+
+  int layers_to_run(const Config& cfg) const { return taps.empty() ? cfg.layers : taps.back(); }
+  std::size_t tap_bytes(const Config& cfg, int rows) const { return taps.size() * rows * row_bytes_of(cfg); }
+};
+
 struct Layout {
   enum Id {
     ring,
@@ -918,6 +927,7 @@ struct Layout {
     h,
     lm_work,
     final_norm,
+    taps,
     attn_l24,
     attn_l40,
     rope,
@@ -928,7 +938,7 @@ struct Layout {
   Placement placed;
 };
 
-Layout lay_out(const Encoder& e, const Stack& s, int cached_rows, const PassPlan& plan, bool apply_final_norm) {
+Layout lay_out(const Encoder& e, const Stack& s, int cached_rows, const PassPlan& plan, StateOutput output) {
   const Config& cfg = e.cfg;
   const Host& host = e.host;
   Layout l;
@@ -952,7 +962,8 @@ Layout lay_out(const Encoder& e, const Stack& s, int cached_rows, const PassPlan
       host.w4a8_rank, host.w4a8_has_smooth, host.w4a8_weights_prepared, e.nvfp4_proj_path, e.nvfp4_down_path,
       host.nvfp4_scales_packed, e.act_observer.observe ? &e.act_observer : nullptr));
   l.slots[Layout::final_norm] =
-      lm((apply_final_norm && cfg.has_final_norm && !host.final_norm.empty()) ? rbytes : 0);
+      lm((output.apply_final_norm && cfg.has_final_norm && !host.final_norm.empty()) ? rbytes : 0);
+  l.slots[Layout::taps] = lm(output.tap_bytes(cfg, s.rows));
   const std::size_t attn_bytes = s.capture_saliency ? std::size_t(cached_rows + s.capture_clip_rows) * sizeof(float) : 0;
   l.slots[Layout::attn_l24] = lm(attn_bytes);
   l.slots[Layout::attn_l40] = lm(attn_bytes);
@@ -968,8 +979,8 @@ struct PassOut {
 };
 
 template <class RunLayerFn>
-void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_slots, cudaStream_t compute,
-                            RunLayerFn&& run_layer_fn) {
+void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_slots, int layer_count,
+                            cudaStream_t compute, RunLayerFn&& run_layer_fn) {
   if (ring_slots < 1 || ring_slots > 2)
     throw std::invalid_argument("stream_layers_pageable: ring_slots must be 1 or 2");
   const std::size_t slot_bytes = e.host.pieces.slot_bytes;
@@ -1004,7 +1015,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
       const bool from_mmap = e.file.has_value();
       bool used_mmap = false;
       std::vector<DevCopy> batch;
-      for (int layer = 0; layer < e.cfg.layers; ++layer) {
+      for (int layer = 0; layer < layer_count; ++layer) {
         const int s = layer % ring_slots;
         if (layer >= ring_slots) {
           std::unique_lock<std::mutex> lk(mu);
@@ -1065,7 +1076,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
 
   {
     gpu::PaceWindow pace_window;
-    for (int layer = 0; layer < e.cfg.layers; ++layer) {
+    for (int layer = 0; layer < layer_count; ++layer) {
       const int s = layer % ring_slots;
       {
         std::unique_lock<std::mutex> lk(mu);
@@ -1114,7 +1125,7 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
                    const PassPlan& plan, const VisionOut& vout, const std::int32_t* segments,
                    const std::int32_t* vision, const AttnCapture* cap, const std::vector<__nv_bfloat16>& ds1_host,
                    const std::vector<__nv_bfloat16>& ds2_host, std::unique_ptr<Ring>& pinned_ring, int lm_piece_offset,
-                   cudaStream_t stream) {
+                   StateOutput output, cudaStream_t stream) {
   const Config& cfg = e.cfg;
   const auto at = [&](int id) { return arena.at(l.placed.offsets[id]); };
   const auto bf = [&](int id) { return reinterpret_cast<__nv_bfloat16*>(at(id)); };
@@ -1131,7 +1142,18 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
                   .clips = int(s.segments.size()) - 1,
                   .rope = upload(s.rope, at(Layout::rope), stream)};
 
+  auto pending = output.taps;
+  auto* tap_dst = bf(Layout::taps);
+  const std::size_t tap_elems = std::size_t(s.rows) * cfg.hidden;
+  const auto capture_tap = [&](int layer) {
+    if (pending.empty() || pending.front() != layer) return;
+    to_bf16(h_ptr, tap_dst, tap_elems, stream);
+    tap_dst += tap_elems;
+    pending = pending.subspan(1);
+  };
+
   const auto exec_layer = [&](int layer, const std::byte* slot) {
+    capture_tap(layer);
     nn::Ctx ctx = nn::Ctx::over(lm_base, lm_bytes, stream);
     const WeightPrecision prec = e.host.precision;
     if (prec == WeightPrecision::bf16) {
@@ -1168,37 +1190,40 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
     }
   };
 
+  const int layer_count = output.layers_to_run(cfg);
   if (pinned_ring) {
     gpu::PaceWindow pace_window;
-    for (int layer = 0; layer < cfg.layers; ++layer) {
+    for (int layer = 0; layer < layer_count; ++layer) {
       auto slot = pinned_ring->lease(lm_piece_offset + layer);
       exec_layer(layer, slot.ptr);
       slot.release();
       gpu::pace(stream);
     }
     pinned_ring.reset();
-  } else {
-    stream_layers_pageable(e, at(Layout::ring), std::clamp(plan.ring_slots, 1, 2), stream, exec_layer);
+  } else if (layer_count > 0) {
+    stream_layers_pageable(e, at(Layout::ring), std::clamp(plan.ring_slots, 1, 2), layer_count, stream, exec_layer);
   }
+  capture_tap(layer_count);
 }
 
 PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, const Stack& s, int cached_rows,
                               const AttnCapture& cap, std::vector<__nv_bfloat16>& prefix_kv, bool need_kv,
-                              bool apply_final_norm, cudaStream_t stream) {
+                              cudaStream_t stream) {
   const Config& cfg = e.cfg;
   const auto at = [&](int id) { return arena.at(l.placed.offsets[id]); };
   auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
   auto* const kv_ptr = reinterpret_cast<__nv_bfloat16*>(at(Layout::prefix_kv));
-  auto* const final_out = reinterpret_cast<__nv_bfloat16*>(at(Layout::lm_work));
-  if (apply_final_norm && cfg.has_final_norm && !e.host.final_norm.empty()) {
+  const std::size_t tap_bytes = l.slots[Layout::taps].bytes;
+  auto* const final_out = reinterpret_cast<__nv_bfloat16*>(at(tap_bytes > 0 ? Layout::taps : Layout::lm_work));
+  if (l.slots[Layout::final_norm].bytes > 0) {
     auto* d_norm = reinterpret_cast<__nv_bfloat16*>(at(Layout::final_norm));
     CUDA_CHECK(cudaMemcpyAsync(d_norm, e.host.final_norm.data(), row_bytes_of(cfg), cudaMemcpyHostToDevice, stream));
     rms_norm_f32_to_bf16(h_ptr, d_norm, s.rows, cfg.hidden, cfg.rms_eps, final_out, stream);
-  } else {
+  } else if (tap_bytes == 0) {
     to_bf16(h_ptr, final_out, std::size_t(s.rows) * cfg.hidden, stream);
   }
 
-  const std::size_t states_bytes = std::size_t(s.rows) * row_bytes_of(cfg);
+  const std::size_t states_bytes = tap_bytes > 0 ? tap_bytes : std::size_t(s.rows) * row_bytes_of(cfg);
   const std::size_t kv_bytes = (s.prefix_rows > 0 && need_kv) ? l.slots[Layout::prefix_kv].bytes : 0;
   const std::size_t need_d2h = states_bytes + kv_bytes;
   if (need_d2h > 0 && (!e.d2h_stage || e.d2h_stage->size() < need_d2h)) {
@@ -1217,7 +1242,7 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
   }
 
   PassOut out;
-  out.states.resize(std::size_t(s.rows) * cfg.hidden);
+  out.states.resize(states_bytes / sizeof(__nv_bfloat16));
   if (kv_bytes > 0) prefix_kv.resize(kv_bytes / sizeof(__nv_bfloat16));
   if (s.capture_saliency) {
     const std::size_t n = std::size_t(cached_rows) + s.capture_clip_rows;
@@ -1250,7 +1275,7 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
 }
 
 PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows,
-                 std::vector<__nv_bfloat16>& prefix_kv, bool need_kv, bool apply_final_norm, cudaStream_t stream) {
+                 std::vector<__nv_bfloat16>& prefix_kv, bool need_kv, StateOutput output, cudaStream_t stream) {
   const Config& cfg = e.cfg;
   if (!s.spans.empty() && e.host.vision_piece_count == 0)
     throw std::runtime_error("text encoder: vision inputs provided but vision tower is not loaded");
@@ -1258,11 +1283,12 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   int total_patches = 0;
   for (const Span& sp : s.spans) total_patches += sp.grid.h * sp.grid.w;
   const std::size_t cap_bytes = resolve_vram_budget(e.vram_budget);
-  const std::size_t usable = query_text_usable_bytes(arena.capacity(), cap_bytes);
+  const std::size_t usable = vram::sat_sub(query_text_usable_bytes(arena.capacity(), cap_bytes),
+                                           output.tap_bytes(cfg, s.rows));
   const PassPlan plan = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, s.rows, int(s.vision.size()),
                                        total_patches, cached_rows, 1, need_kv, usable, e.nvfp4_mode);
 
-  const Layout l = lay_out(e, s, cached_rows, plan, apply_final_norm);
+  const Layout l = lay_out(e, s, cached_rows, plan, output);
   if (arena.capacity() < l.placed.peak || (cap_bytes > 0 && arena.capacity() > l.placed.peak))
     arena.resize(l.placed.peak);
   const auto at = [&](int id) { return arena.at(l.placed.offsets[id]); };
@@ -1275,28 +1301,25 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   if (s.prefix_rows == 0 && cached_rows > 0) upload(prefix_kv, at(Layout::prefix_kv), stream);
 
   const VisionOut vout{bf(Layout::merged), {bf(Layout::ds0), bf(Layout::ds1), bf(Layout::ds2), nullptr}};
+  Pieces limited_pieces;
   std::unique_ptr<Ring> pinned_ring;
-  std::unique_ptr<Pieces> lm_only_pieces;
-  int lm_piece_offset = e.host.vision_piece_count;
-  if (s.spans.empty()) {
-    if (e.host.is_pinned()) {
-      if (e.host.vision_piece_count > 0) {
-        lm_only_pieces = std::make_unique<Pieces>(
-            Pieces{{e.host.pieces.copies.begin() + e.host.vision_piece_count, e.host.pieces.copies.end()},
-                   e.host.pieces.slot_bytes});
-        pinned_ring = std::make_unique<Ring>(*lm_only_pieces, plan.ring_slots, at(Layout::ring), stream);
-      } else {
-        pinned_ring = std::make_unique<Ring>(e.host.pieces, plan.ring_slots, at(Layout::ring), stream);
-      }
-      pinned_ring->prefetch();
-      lm_piece_offset = 0;
+  const int vision_count = e.host.vision_piece_count;
+  const int begin_piece = s.spans.empty() ? vision_count : 0;
+  const int end_piece = vision_count + output.layers_to_run(cfg);
+  if (e.host.is_pinned() && begin_piece < end_piece) {
+    const auto& all = e.host.pieces;
+    const Pieces* pieces = &all;
+    if (begin_piece > 0 || std::size_t(end_piece) < all.copies.size()) {
+      limited_pieces = {{all.copies.begin() + begin_piece, all.copies.begin() + end_piece}, all.slot_bytes};
+      pieces = &limited_pieces;
     }
-  } else if (e.host.is_pinned()) {
-    pinned_ring = std::make_unique<Ring>(e.host.pieces, plan.ring_slots, at(Layout::ring), stream);
+    pinned_ring = std::make_unique<Ring>(*pieces, plan.ring_slots, at(Layout::ring), stream);
     pinned_ring->prefetch();
-    run_vision_pieces(*pinned_ring, cfg, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
+  }
+  if (!s.spans.empty() && pinned_ring) {
+    run_vision_pieces(*pinned_ring, cfg, vision_count, s.spans, at(Layout::vision_scratch), vout,
                       plan.max_vision_patches, stream);
-  } else {
+  } else if (!s.spans.empty()) {
     if (!e.uploader) e.uploader = std::make_unique<PinnedUploader>("text_layer_unpinned");
     PinnedUploader::DrainGuard v_drain(*e.uploader);
     Pieces v_only{{e.host.pieces.copies.begin(), e.host.pieces.copies.begin() + e.host.vision_piece_count},
@@ -1335,8 +1358,8 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
     scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), cfg.hidden, stream);
 
   run_lm_layers(e, arena, l, s, cached_rows, plan, vout, segments, vision, s.capture_saliency ? &cap : nullptr,
-                ds1_host, ds2_host, pinned_ring, lm_piece_offset, stream);
-  return readback_pass_outputs(e, arena, l, s, cached_rows, cap, prefix_kv, need_kv, apply_final_norm, stream);
+                ds1_host, ds2_host, pinned_ring, vision_count - begin_piece, output, stream);
+  return readback_pass_outputs(e, arena, l, s, cached_rows, cap, prefix_kv, need_kv, stream);
 }
 
 std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std::size_t clips, bool save_prefix) {
@@ -1636,6 +1659,13 @@ std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStrea
   if (batch.ids.empty()) return {};
   const Config& cfg = e.cfg;
   const int rows = int(batch.ids.size());
+  if (!batch.taps.empty()) {
+    if (batch.apply_final_norm || e.plato_key)
+      throw std::invalid_argument("text_encoder::encode: taps require raw states without final norm or Plato projection");
+    if (batch.taps.front() < 0 || batch.taps.back() > cfg.layers ||
+        std::adjacent_find(batch.taps.begin(), batch.taps.end(), std::greater_equal<int>{}) != batch.taps.end())
+      throw std::invalid_argument("text_encoder::encode: taps must be strictly increasing layer indices");
+  }
   if (batch.pictures.size() != batch.grids.size() || batch.pictures.size() != batch.vision_spans.size()) {
     throw std::invalid_argument("text_encoder::encode: pictures, grids, and vision_spans sizes must match");
   }
@@ -1686,7 +1716,7 @@ std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStrea
   s.rope = rope(pos_span, rows, cfg);
 
   std::vector<__nv_bfloat16> empty_kv;
-  PassOut pass = run_pass(e, e.arena, s, 0, empty_kv, false, batch.apply_final_norm, stream);
+  PassOut pass = run_pass(e, e.arena, s, 0, empty_kv, false, {batch.apply_final_norm, batch.taps}, stream);
   if (e.plato_key) {
     std::vector<std::uint8_t> tags(std::size_t(rows), 1);
     for (int r = 0; r < rows; ++r)
@@ -1782,7 +1812,7 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
       s.capture_clip_rows = int(clip_kept[first].tags.size());
     }
     const bool need_kv = eff_save_prefix || (first + step < clips.size());
-    const PassOut pass = run_pass(e, e.arena, s, out.prefix.rows, out.prefix.kv, need_kv, false, stream);
+    const PassOut pass = run_pass(e, e.arena, s, out.prefix.rows, out.prefix.kv, need_kv, {false}, stream);
     if (computes_prefix) {
       const std::span<const __nv_bfloat16> prefix_raw(pass.states.data(), std::size_t(s.prefix_rows) * cfg.hidden);
       out.prefix.states = e.plato_key ? e.plato_key->project(prefix_raw, out.prefix.tags, stream, true)

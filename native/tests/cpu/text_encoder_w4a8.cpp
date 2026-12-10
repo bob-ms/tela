@@ -50,9 +50,9 @@ void check_slot_layout_and_views() {
               l0.qkv.smooth_scale == nullptr,
           "W4A8 r=0 no-smooth optional pointers must be null");
 
-  const std::size_t vram_w4a8 = te::estimate_vram_bytes(te::WeightPrecision::w4a8, 512, 0, 0, 0, false);
-  const std::size_t vram_w4a16 = te::estimate_vram_bytes(te::WeightPrecision::int4, 512, 0, 0, 0, false);
-  const std::size_t vram_i8 = te::estimate_vram_bytes(te::WeightPrecision::int8, 512, 0, 0, 0, false);
+  const std::size_t vram_w4a8 = te::estimate_vram_bytes(te::WeightPrecision::w4a8, 512, 0, 0, 0, false, cfg);
+  const std::size_t vram_w4a16 = te::estimate_vram_bytes(te::WeightPrecision::int4, 512, 0, 0, 0, false, cfg);
+  const std::size_t vram_i8 = te::estimate_vram_bytes(te::WeightPrecision::int8, 512, 0, 0, 0, false, cfg);
   require(vram_w4a8 < vram_w4a16 && vram_w4a8 < vram_i8,
           "W4A8 VRAM estimate must beat both W4A16 (unpack scratch) and INT8");
   std::printf("  slot_mb: int8=%.2f w4a16=%.2f w4a8(g256,r0)=%.2f w4a8(g256,r32)=%.2f w4a8(g128,r32)=%.2f\n",
