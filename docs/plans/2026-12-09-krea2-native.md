@@ -869,6 +869,36 @@ mask tests (`custom_nodes/tests/test_face_masks.py`) ported as fixtures.
 
 Then: gen moves regional and face pass together; the default keyframe chain no longer touches ComfyUI-4070.
 
+## Likeness investigation 2026-12-10
+
+On the 4070, the same [production keyframe](https://gen.bob.ms/image/C9An7ulhwqu6PpsOhYA3T) gave
+visually matching [native](https://gen.bob.ms/image/QdbcYqWKi4BuyQL6GjdlH) and
+[ComfyUI](https://gen.bob.ms/image/0KMXF2t3hDD7y4CKNwhmC) face passes. The mean per-pixel maximum RGB
+channel delta was 0.14/255 overall, 0.93 in Mercy-only mask core and 1.20 in b3rt0-only mask core.
+This pair did not reproduce a native-only likeness loss. Stage 3 tested one active face with float
+masks on landscape regional keyframes; it did not cover two active, overlapping paste masks at
+effective strength 0.7, 1584×2816 portrait, 8-bit sidecar masks, or the live b3rt0 reference.
+
+Native matches gen's ComfyUI face-pass recipe: 12 Euler/simple steps, CFG 1, `exp(1.15)` shift, seed
+`7 + slot`, denoise 0.75, character strength `1.0 × 0.7`, identity-edit LoRA 0.68, stock Qwen3-VL 4B
+(native BF16 conversion of the Comfy FP8 checkpoint), and two fitted grounded inputs at 768 px (target
+aligned, identity reference on the right with boost 0.5). Both paths use Lanczos up and down and full
+Reinhard colour matching. Neither uses refpacks or ReDiverse in face pass. Native's BF16 adapter
+branches and ComfyUI's fold/requantise are numerically different, but the finished pair does not
+implicate that difference in the likeness complaint.
+
+Native bound all production adapter tensors: Mercy 512/512, b3rt0 v10 768/768, Realism V2 768/768,
+ReDiverse 432/432 and identity-edit 512/512. Krea now rejects partial binds ([`e3c48e9`](https://github.com/bob-ms/tela/commit/e3c48e9),
+tested red then green); it does not change weights or fix likeness on these checkpoints.
+
+The pinned CPU sidecar reproduced a shared `BobmsFaceMasks` defect: one person segment covered 4.28%
+of Mercy's face box and 96.68% of b3rt0's, yet both slots claimed it. With no neighbour excluded, the
+b3rt0 paste covered Mercy's eye, nose and mouth; 61,936 pixels had alpha ≥ 0.5 in both masks.
+[gen-comfy `50b4400`](https://github.com/bob-ms/gen-comfy/commit/50b4400) makes the masks exclusive;
+infra rolls that node version into the native sidecar through its pin. The seeded Mercy prompt fix is
+in [gen `4a41ea4`](https://github.com/bob-ms/gen/commit/4a41ea4); face-pass strength remains a gen S16 lever.
+No backend default was changed by this investigation.
+
 ## The 4070 tenant (bob-ms/infra)
 
 - `tela-4070` beside `tela-5090`: the same image (built from the fork's main, which both run), the `engine.py`
