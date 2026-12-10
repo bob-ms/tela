@@ -370,10 +370,24 @@ target_link_libraries(h3_krea_dit PUBLIC h3_nn h3_vram)
 target_include_directories(h3_krea_dit SYSTEM PRIVATE third_party)
 h3_apply_warnings(h3_krea_dit)
 
+add_library(h3_facemask STATIC
+  src/models/facemask/boxes.cpp
+  src/models/facemask/image.cpp
+  src/models/facemask/kernels.cu
+  src/models/facemask/mask.cpp
+  src/models/facemask/network.cpp
+  src/models/facemask/segformer.cpp
+  src/models/facemask/yolo.cpp
+)
+target_link_libraries(h3_facemask PUBLIC h3_common)
+target_include_directories(h3_facemask SYSTEM PRIVATE third_party)
+h3_apply_warnings(h3_facemask)
+
 add_library(h3_krea_pipeline STATIC
   src/models/krea/edit.cpp
   src/models/krea/face.cpp
   src/models/krea/face/color.cpp
+  src/models/krea/face/masks.cpp
   src/models/krea/options.cpp
   src/models/krea/pipeline.cpp
   src/models/krea/regional.cpp
@@ -383,7 +397,7 @@ add_library(h3_krea_pipeline STATIC
   src/models/krea/scene.cpp
   src/models/krea/text.cpp
 )
-target_link_libraries(h3_krea_pipeline PUBLIC h3_engine_util h3_qwen3vl h3_krea_dit h3_wan_vae)
+target_link_libraries(h3_krea_pipeline PUBLIC h3_engine_util h3_qwen3vl h3_krea_dit h3_wan_vae h3_facemask)
 target_include_directories(h3_krea_pipeline SYSTEM PRIVATE third_party)
 target_compile_definitions(h3_krea_pipeline PRIVATE H3_STATIC H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 h3_apply_warnings(h3_krea_pipeline)
@@ -602,6 +616,7 @@ if(H3_TESTS)
   h3_add_test(cpu krea_serve tests/cpu/krea_serve.cpp h3_engine httplib::httplib)
   h3_add_test(cpu krea_regional tests/cpu/krea_regional.cpp h3_krea_pipeline)
   h3_add_test(cpu krea_face tests/cpu/krea_face.cpp h3_krea_pipeline)
+  h3_add_test(cpu face_masks tests/cpu/face_masks.cpp h3_facemask)
   h3_add_test(cpu krea_sampler tests/cpu/krea_sampler.cpp h3_krea_pipeline)
   target_sources(test_krea_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu krea_text tests/cpu/krea_text.cpp h3_krea_pipeline)
@@ -659,6 +674,7 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp h3_kernels h3_dit)
   h3_add_test(l0 flash_adjacent tests/l0/flash_adjacent.cpp h3_kernels)
   h3_add_test(l0 krea_kernels tests/l0/krea_kernels.cpp h3_krea_dit)
+  h3_add_test(l0 facemask_kernels tests/l0/facemask_kernels.cpp h3_facemask)
   h3_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp h3_kernels)
   h3_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp h3_kernels h3_dit)
   h3_add_test(l0 kernels_linear_bf16 tests/l0/kernels_linear_bf16.cu h3_kernels)
@@ -706,6 +722,7 @@ if(H3_TESTS)
   h3_add_test(l1 krea_scene_parking tests/l1/krea_scene_parking.cpp h3_krea_pipeline)
   h3_add_test(l1 krea_regional_keyframe tests/l1/krea_regional_keyframe.cpp h3_krea_pipeline)
   h3_add_test(l1 krea_face_render tests/l1/krea_face_render.cpp h3_krea_pipeline)
+  h3_add_test(l1 krea_face_masks tests/l1/krea_face_masks.cpp h3_krea_pipeline)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
   h3_add_test(l1 krea_sampler_replay tests/l1/krea_sampler_replay.cpp h3_krea_pipeline)

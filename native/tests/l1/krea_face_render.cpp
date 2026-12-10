@@ -204,7 +204,7 @@ void replay(krea::Scene& scene, const fs::path& dump, const krea::FaceCrop& patc
 }
 
 void render_case(krea::Scene& scene, const fs::path& path, std::string_view mode, const ImageBars& bars,
-                 const ForwardBars& forward_bars, bool forward_only, cudaStream_t stream) {
+                 const ForwardBars& forward_bars, bool forward_only, bool native_masks, cudaStream_t stream) {
   const auto manifest = read(path / "manifest.json");
   const auto keyframe = h3::engine::read_picture(path / "keyframe.png");
   const auto base = rgb8(keyframe);
@@ -241,7 +241,16 @@ void render_case(krea::Scene& scene, const fs::path& path, std::string_view mode
     static_cast<std::vector<h3_progress_event>*>(ctx)->push_back(*event);
   };
   const auto start = std::chrono::steady_clock::now();
-  const auto result = scene.render(base, std::span(&patch, 1), stream, {nullptr, observe, &events});
+  const krea::SceneProgress progress{nullptr, observe, &events};
+  const std::array inputs{h3_picture{base.pixels.data(), base.size.w, base.size.h, 0, 0},
+                          h3_picture{ref8.pixels.data(), ref8.size.w, ref8.size.h, 0, 0}};
+  const std::array characters{
+      h3::engine::Character{.look = {loras[1].path.string(), face.at("strength"), prompt}, .denoise = patch.cond.denoise,
+                            .ref = 1, .mask = {}},
+      h3::engine::Character{.look = {}, .denoise = 0., .ref = 0, .mask = {}},
+  };
+  const auto result = native_masks ? scene.render(inputs, characters, loras[0], stream, progress)
+                                   : scene.render(base, std::span(&patch, 1), stream, progress);
   const auto wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   std::printf("face pass wall=%.3f s encode=%.3f s sample=%.3f s decode=%.3f s planned_peak=%.1f MiB\n",
               wall_s, result.encode_ms / 1000., result.sample_ms / 1000., result.decode_ms / 1000.,
@@ -267,24 +276,31 @@ int main() {
     const auto filter = h3::os::env_var("KREA_FACE_CASE");
     const auto mask_filter = h3::os::env_var("KREA_FACE_MASK");
     const bool forward_only = mode == "replay" || mode == "replay-measure";
+    const bool native_masks = mode == "native";
     const auto image = (forward_only || mode == "measure") ? ImageBars{} : ImageBars{
         read_image_gate(root / "bars/face-image-v2.json"), read(root / "bars/face-image.json")};
-    const auto forward = mode.ends_with("measure") ? ForwardBars{} : ForwardBars{
+    const auto forward = (mode.ends_with("measure") || native_masks) ? ForwardBars{} : ForwardBars{
         read(root / "bars/face-forward-envelope.json").at("per_step"),
         read(root / "bars/face-forward-spread.json").at("per_step")};
     const auto checkpoint = check::model("diffusion_models/Krea 2/realistic/SICK_OLLIE_Krea2-int8_convrot.safetensors");
+    h3::models::facemask::Assets masks;
+    if (native_masks) {
+      const auto dir = check::models_dir() / "facemask";
+      using namespace h3::models::facemask;
+      masks = {dir / k_face_file, dir / k_person_file, dir / k_parser_file};
+    }
     auto stream = h3::gpu::Stream::create(true, true);
     krea::Scene scene({checkpoint, {}, check::repo("native/assets/qwen2-tokenizer"),
                        check::model("vae/qwen_image_vae.safetensors"), 0, 0,
-                       check::data(fs::path("krea") / krea::k_grounded_encoder)});
+                       check::data(fs::path("krea") / krea::k_grounded_encoder), masks});
     int evaluated = 0;
     for (const auto* name : {"k2-lf1-s7", "k3-lf2b-s7", "k2-lf1-s23", "k3-lf2b-s23"}) {
       if (!filter.empty() && filter != name) continue;
       for (const auto* mask : {"parse", "ellipse"}) {
-        if (!mask_filter.empty() && mask_filter != mask) continue;
+        if ((!mask_filter.empty() && mask_filter != mask) || (native_masks && std::string_view(mask) != "parse")) continue;
         const auto bars = image.gate.is_null() ? ImageBars{} : ImageBars{
             image.gate.at(name).at(mask), image.diagnostic.at(name).at(mask)};
-        render_case(scene, root / name, mask, bars, forward, forward_only, stream);
+        render_case(scene, root / name, mask, bars, forward, forward_only, native_masks, stream);
         ++evaluated;
       }
     }

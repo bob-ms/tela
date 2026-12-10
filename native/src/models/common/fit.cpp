@@ -14,7 +14,7 @@
 namespace h3::vae {
 namespace {
 
-constexpr int k_precision_bits = 32 - 8 - 2;
+constexpr int k_pillow_bits = 22;
 
 template <class F>
 void parallel_for(int n, F&& body) {
@@ -39,14 +39,21 @@ void run_rows(int n, bool parallel, F&& body) {
 
 double sinc(double x) { return x == 0.0 ? 1.0 : std::sin(x * std::numbers::pi) / (x * std::numbers::pi); }
 double lanczos(double x) { return -3.0 <= x && x < 3.0 ? sinc(x) * sinc(x / 3) : 0.0; }
+double triangle(double x) { return std::max(0., 1. - std::abs(x)); }
+
+enum class Coefficients { pillow, torch };
+struct Filter { double support; double (*sample)(double); Coefficients coefficients; };
+constexpr Filter k_lanczos{3., lanczos, Coefficients::pillow};
+constexpr Filter k_bilinear{1., triangle, Coefficients::torch};
 
 struct Taps {
-  int size = 0;
+  int size = 0, precision = k_pillow_bits;
   std::vector<int> first, count, weight;
 };
 
-Taps make_taps(int in, int out) {
-  const double scale = static_cast<double>(in) / out, filterscale = std::max(scale, 1.0), support = 3.0 * filterscale;
+Taps make_taps(int in, int out, Filter filter) {
+  const double scale = static_cast<double>(in) / out, filterscale = std::max(scale, 1.0);
+  const double support = filter.support * filterscale;
   Taps t;
   const double taps = std::ceil(support) * 2 + 1;
   if (taps * out * sizeof(double) > std::numeric_limits<int>::max())
@@ -54,23 +61,34 @@ Taps make_taps(int in, int out) {
   t.size = int(taps);
   t.first.resize(out), t.count.resize(out), t.weight.assign(std::size_t(out) * t.size, 0);
   std::vector<double> k(t.size);
-  for (int i = 0; i < out; ++i) {
+  auto normalize = [&](int i) {
     const double center = (i + 0.5) * scale, ss = 1.0 / filterscale;
     const int lo = int(std::max(center - support + 0.5, 0.0));
     const int n = int(std::min(center + support + 0.5, double(in))) - lo;
     double total = 0.0;
-    for (int x = 0; x < n; ++x) total += k[x] = lanczos((x + lo - center + 0.5) * ss);
-    for (int x = 0; x < n; ++x) {
-      const double v = total != 0.0 ? k[x] / total : k[x];
-      t.weight[std::size_t(i) * t.size + x] =
-          static_cast<int>(v < 0 ? -0.5 + v * (1 << k_precision_bits) : 0.5 + v * (1 << k_precision_bits));
-    }
+    for (int x = 0; x < n; ++x) total += k[x] = filter.sample((x + lo - center + 0.5) * ss);
+    if (total != 0.0) for (int x = 0; x < n; ++x) k[x] /= total;
     t.first[i] = lo, t.count[i] = n;
+    return std::span(k).first(n);
+  };
+  if (filter.coefficients == Coefficients::torch) {
+    double peak = 0.;
+    for (int i = 0; i < out; ++i) peak = std::max(peak, std::ranges::max(normalize(i)));
+    int bits = 0;
+    while (bits < k_pillow_bits && int(.5 + peak * (1 << (bits + 1))) < (1 << 15)) ++bits;
+    t.precision = bits;
+  }
+  for (int i = 0; i < out; ++i) {
+    const auto weights = normalize(i);
+    for (int x = 0; x < t.count[i]; ++x) {
+      const double v = weights[x] * (1 << t.precision);
+      t.weight[std::size_t(i) * t.size + x] = static_cast<int>(v < 0 ? v - 0.5 : v + 0.5);
+    }
   }
   return t;
 }
 
-std::uint8_t clip8(int v) { return static_cast<std::uint8_t>(std::clamp(v >> k_precision_bits, 0, 255)); }
+std::uint8_t clip8(int v, int precision) { return static_cast<std::uint8_t>(std::clamp(v >> precision, 0, 255)); }
 
 void resample_rows(const std::uint8_t* in, int in_w, int rows, const Taps& t, int out_w, std::uint8_t* out, bool parallel) {
   run_rows(rows, parallel, [&](int y) {
@@ -79,9 +97,9 @@ void resample_rows(const std::uint8_t* in, int in_w, int rows, const Taps& t, in
     for (int x = 0; x < out_w; ++x) {
       const int* k = &t.weight[std::size_t(x) * t.size];
       for (int c = 0; c < k_rgb_channels; ++c) {
-        int sum = 1 << (k_precision_bits - 1);
+        int sum = 1 << (t.precision - 1);
         for (int i = 0; i < t.count[x]; ++i) sum += src[(t.first[x] + i) * k_rgb_channels + c] * k[i];
-        dst[x * k_rgb_channels + c] = clip8(sum);
+        dst[x * k_rgb_channels + c] = clip8(sum, t.precision);
       }
     }
   });
@@ -92,9 +110,9 @@ void resample_columns(const std::uint8_t* in, int w, const Taps& t, int out_h, s
     const int* k = &t.weight[std::size_t(y) * t.size];
     std::uint8_t* dst = out + std::size_t(y) * w * k_rgb_channels;
     for (int x = 0; x < w * k_rgb_channels; ++x) {
-      int sum = 1 << (k_precision_bits - 1);
+      int sum = 1 << (t.precision - 1);
       for (int i = 0; i < t.count[y]; ++i) sum += in[std::size_t(t.first[y] + i) * w * k_rgb_channels + x] * k[i];
-      dst[x] = clip8(sum);
+      dst[x] = clip8(sum, t.precision);
     }
   });
 }
@@ -105,12 +123,13 @@ struct LanczosPlan {
   Taps tx, ty;
 };
 
-LanczosPlan make_lanczos_plan(int width, int height, int w, int h) {
+LanczosPlan make_lanczos_plan(int width, int height, int w, int h, Filter filter = k_lanczos) {
   LanczosPlan p;
   p.width = width, p.height = height, p.w = w, p.h = h;
-  p.rows_first = !(height - h > 0 && height - h > std::int64_t(width - w) * 2);
-  if (w != width) p.tx = make_taps(width, w);
-  if (h != height) p.ty = make_taps(height, h);
+  p.rows_first = filter.coefficients == Coefficients::torch ||
+                 !(height - h > 0 && height - h > std::int64_t(width - w) * 2);
+  if (w != width) p.tx = make_taps(width, w, filter);
+  if (h != height) p.ty = make_taps(height, h, filter);
   return p;
 }
 
@@ -234,12 +253,22 @@ std::vector<std::uint8_t> fit_cover(const std::uint8_t* rgb, int width, int heig
 
 namespace h3::media {
 
-std::vector<std::uint8_t> resize_lanczos(Rgb8View input, ImageSize size) {
-  if (input.pixels.size() != rgb_elements(input.size)) throw std::runtime_error("Lanczos expects packed RGB pixels");
+namespace {
+std::vector<std::uint8_t> resize_rgb8(Rgb8View input, ImageSize size, vae::Filter filter) {
+  if (input.pixels.size() != rgb_elements(input.size)) throw std::runtime_error("Resize expects packed RGB pixels");
   std::vector<std::uint8_t> out(rgb_elements(size)), scratch;
-  const auto plan = vae::make_lanczos_plan(input.size.w, input.size.h, size.w, size.h);
+  const auto plan = vae::make_lanczos_plan(input.size.w, input.size.h, size.w, size.h, filter);
   vae::lanczos_into(input.pixels.data(), plan, out.data(), scratch, false);
   return out;
+}
+}
+
+std::vector<std::uint8_t> resize_lanczos(Rgb8View input, ImageSize size) {
+  return resize_rgb8(input, size, vae::k_lanczos);
+}
+
+std::vector<std::uint8_t> resize_bilinear_aa(Rgb8View input, ImageSize size) {
+  return resize_rgb8(input, size, vae::k_bilinear);
 }
 
 }

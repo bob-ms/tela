@@ -63,9 +63,11 @@ SceneAssets assets(const engine::Options& opts, std::span<const parse::ModelRoot
   const auto scene = text.empty() ? find_encoder(filename, roots) : text;
   if (encoder == SceneEncoder::stock && scene.empty())
     throw engine::ValidationError("Krea scene encoder is unavailable: " + std::string(filename), "scene-text-encoder");
+  const auto mask = [&](std::string_view name) { return parse::find_first_file(roots, "facemask", std::span(&name, 1)); };
   return {opts.checkpoint, scene, tokenizer_path(opts.tokenizer, roots),
           parse::resolve_model("qwen_image_vae.safetensors", "vae", roots, "image VAE", false),
-          opts.device, opts.vram_budget_bytes, text.empty() ? find_encoder(k_grounded_encoder, roots) : text};
+          opts.device, opts.vram_budget_bytes, text.empty() ? find_encoder(k_grounded_encoder, roots) : text,
+          {mask(facemask::k_face_file), mask(facemask::k_person_file), mask(facemask::k_parser_file)}};
 }
 
 fs::path resolve_lora(fs::path path, std::span<const parse::ModelRoot> roots) {

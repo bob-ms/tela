@@ -800,6 +800,9 @@ across the complete parity run. The fresh-process timings below are a separate m
 adds the same P1xP5 oracle comparison as the forward envelope: eager 5090 vs the exact 4070 oracle. Image v2
 uses the per-metric minimum across P1, P2, P5 and P1xP5. P1xP5 sets 12 of 24 PSNR floors and lowers LF1 floors
 by up to 5.8 dB. The two v1 misses were frame and crop only; the boundary passed and its floor did not change.
+Image v2 was introduced after the two 0.2–0.5 dB LF1 parse misses against v1 and frozen before the re-gate using
+only the forward envelope's oracle runs (P1, P2, P5 and P1xP5), not fitted to native outputs.
+That oracle set is the image acceptance rule from Stage 4 onward.
 
 | Former miss | v1 floor (dB) | v2 floor (dB) | v2 `set_by` |
 |---|---|---|---|
@@ -863,11 +866,70 @@ process high-water RSS, in MiB. PSNR is `frame / crop / fractional mask boundary
 
 ### Stage 4. Face masks (D10)
 
-Gate: box IoU, mask IoU and soft-mask L1 against `BobmsFaceMasks` on the stage-3 inputs and 20 library keyframes
-with one and two faces, both modes, exact crop and upscale sizes, the count-mismatch error text; gen-comfy's CPU
-mask tests (`custom_nodes/tests/test_face_masks.py`) ported as fixtures.
+When an active character has no supplied mask and crop, the native face pass uses `parse`, the gen default.
+The models run one at a time: detect faces, segment people, then parse the selected crops. Supplied masks
+remain supported, and an all-zero denoise request does not look for faces or load weights.
 
-Then: gen moves regional and face pass together; the default keyframe chain no longer touches ComfyUI-4070.
+Convert the pinned ComfyUI checkpoints offline with `python3 tools/convert_facemask.py <comfy-models> "$TELA_MODELS/facemask"`
+using `ultralytics` 8.4.192, `torch` 2.14.1 and `safetensors` 0.8.0. The converter checks the checkpoint and
+config digests before loading the `.pt` files. Tela reads only the three converted `.safetensors` files.
+
+Acceptance uses `$H3_DATA/goldens/krea/stage4/`: the four Stage 3 keyframes, twenty library keyframes (ten
+one-face and ten two-face), and gen-comfy's `two-faces` CPU fixture, in both modes. `cpu/run.json` supplies the
+reference boxes, geometry, masks and exact count errors. `bars/face-masks.json` (SHA-256
+`fa36545af43595e19e31647231780cc08e150213b183b3a364f4a2a8f0f803b7`) supplies the minimum box and mask IoU
+and maximum soft-mask L1. The gates use the full numeric limits; crop and upscale dimensions must match
+exactly. Replay the CPU intermediates with `test_krea_face_masks`; run live inference for an individual
+case with `test_krea_face_masks --native <case> <parse|ellipse|mismatch>` on the leased card.
+
+The native face pass also runs one Stage 3 case on each card (`KREA_FACE_MODE=native` with `KREA_FACE_CASE`
+set). Gate its image on the unchanged `face-image-v2.json`: only the P1, P2, P5 and P1xP5 oracle runs
+set image limits from Stage 4 onward.
+
+#### Acceptance measurements
+
+The CPU replay passed all 80 mask slots and both count errors. Three additional byte-for-byte fixtures
+exercise the SegFormer processor resize (downsample, upsample and mixed-axis resize). Horizontal-then-vertical
+resampling with Torchvision's per-axis coefficient precision fixes the M4KO parse miss without changing
+any bar. The CPU suite passed 64/66 with only the two documented O_DIRECT cold-page-cache failures.
+
+Strict style and performance lint passed. The face-mask CUDA object has zero spills on sm_89 and sm_120.
+The full strict spill scan reports the same 23 hot-spill rows as the identical build of baseline `f0a7545`;
+none is in a changed object. The face-mask kernel tests and H3 CUDA graph checks passed on both cards
+(`max_abs_diff=0` for the graph checks).
+
+| Card | Mask slots / exact count errors | Min box / mask IoU | Max soft L1 | Median ellipse / parse ms | Peak ellipse / parse MiB |
+|---|---|---|---|---|---|
+| 5090 | 80/80, 2/2 | 0.999997801 / 1.0 | 2.20e-8 | 532.8 / 701.7 | 810 / 1364 |
+| 4070 | 80/80, 2/2 | 0.999998380 / 1.0 | 2.20e-8 | 548.6 / 855.8 | 522 / 1076 |
+
+Mask medians span the 25 inputs in each mode, not repeated trials of one shape. Peaks are NVML process VRAM.
+Mask profile residual VRAM was 0 MiB on the 5090 and at most 1 MiB on the 4070. Slate was not run.
+The 5090 LF1 seed-7 native parse image passed both profile repetitions at 65.12814 / 48.73175 / 51.22601 dB
+(frame / crop / fractional boundary), 66.15 / 62.64 s cold / warm and 17,434 MiB peak process VRAM.
+Warm SSD writes and residual GPU VRAM were zero at the profiler's reporting precision.
+The 4070 LF1 seed-7 native parse image passed both repetitions after rebasing onto `9d1d4d0`, at
+65.49678 / 49.10039 / 50.63559 dB, 115.67 / 104.36 s cold / warm, and 13,822 MiB peak process VRAM.
+Warm SSD writes and residual GPU VRAM were both 0. The focused face-mask, Krea LoRA and serving CPU tests
+also passed after the rebase.
+
+The full 5090 L0 run passed 42 of 44. On exact base `f0a7545`, the same container and card reproduced
+`heap_fold_spill_under_cgroup` (O_DIRECT page cache) and `kernels_gqa_flash` (Blackwell FP4 oracle error
+0.008221 versus the 0.008000 limit). The full 5090 sanitizer run passed 24 of 27 entries. Two failed
+with the same Blackwell NVFP4 LoRA hazards as exact base (six warnings in `head_group_attn`, four in
+`kernels_linear_nvfp4`); `kernels_attn_reblock_large --fast` racecheck timed out on both builds within
+separate bounded leases. These five outcomes are accepted as pre-existing 5090 baseline results, not
+Stage 4 regressions.
+
+The 4070 L0 run passed 41 of 44. `heap_fold_spill_under_cgroup` hit the same cache assertion as on the
+5090. Paired 4070 replays on exact base `f0a7545` and Stage 4 failed identically: `nn_primitives`
+GELU/SiLU FP64 oracle relative L2 was 0.632149, and `vae_dec_attn` BF16 coherent-V at S=4096 failed
+against the FP64 oracle. Both are accepted baseline failures.
+
+Native masks match the frozen gen-comfy `ccb660b` oracle. Gen keeps its CPU mask sidecar until a follow-up
+ports gen-comfy `4206a03` (allow fewer faces), `383b37e` (cache face counts), `8036092` (select by character
+region), and `50b4400` (make overlapping masks exclusive), then verifies those changes against recaptured
+oracle goldens.
 
 ## Likeness investigation 2026-12-10
 

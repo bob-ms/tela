@@ -3,6 +3,7 @@
 #include "engine/image_edit.h"
 #include "engine/pipeline.h"
 #include "models/common/image_resize.h"
+#include "models/facemask/infer.h"
 #include "models/krea/config.h"
 #include "models/krea/dit.h"
 #include "models/krea/face.h"
@@ -21,6 +22,7 @@ struct SceneAssets {
   int device = 0;
   std::size_t vram_budget_bytes = 0;
   std::filesystem::path grounded_encoder{};
+  facemask::Assets masks{};
   bool operator==(const SceneAssets&) const = default;
 };
 

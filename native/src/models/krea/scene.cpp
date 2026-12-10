@@ -584,8 +584,35 @@ engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span
   H3_CHECK(!images.empty(), "Krea face pass requires a keyframe");
   const auto frame = picture(images.front());
   const auto passes = face::plan(characters);
+  for (const auto& pass : passes) {
+    const auto& slot = characters[pass.slot];
+    H3_CHECK(!pass.ref || (*pass.ref > 0 && *pass.ref < images.size()), "Krea face pass requires a reference image");
+    H3_CHECK(slot.identity_strength.value_or(identity.strength) == 0.f || !identity.path.empty(),
+             "Krea face pass requires an identity-edit LoRA");
+    H3_CHECK(!slot.mask || (slot.mask->image > 0 && slot.mask->image < images.size()),
+             "Krea face pass requires a valid crop mask image index");
+  }
+  const auto needs_mask = [&](const face::Pass& pass) { return !characters[pass.slot].mask; };
+  std::vector<face::Mask> generated;
+  if (std::ranges::any_of(passes, needs_mask)) {
+    cancelled(progress);
+    const auto& a = state_->assets;
+    generated = face::masks(frame, int(characters.size()), facemask::Mode::parse, a.masks,
+                             {a.device, a.vram_budget_bytes, stream});
+  }
+  const auto supplied = [&](const engine::CharacterMask& binding) {
+    const auto mask = picture(images[binding.image]);
+    const auto box = binding.box;
+    H3_CHECK((mask.size == media::ImageSize{box.h, box.w}), "Krea face: mask size must match its crop box");
+    H3_CHECK(box.x >= 0 && box.y >= 0 && box.x <= frame.size.w - mask.size.w && box.y <= frame.size.h - mask.size.h,
+             "Krea face: crop box extends beyond the keyframe");
+    std::vector<float> alpha(mask.pixels.size() / k_rgb_channels);
+    for (std::size_t i = 0; i < alpha.size(); ++i) alpha[i] = float(mask.pixels[i * k_rgb_channels]) / 255.f;
+    return face::Mask{{}, {box, face::upscale(box)}, std::move(alpha)};
+  };
   struct Storage {
-    std::vector<float> reference, mask;
+    std::vector<float> reference;
+    face::Mask mask;
     std::vector<Lora> loras;
   };
   std::vector<Storage> storage(passes.size());
@@ -593,29 +620,20 @@ engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span
   crops.reserve(passes.size());
   for (const auto& pass : passes) {
     const auto& ch = characters[pass.slot];
-    H3_CHECK(ch.mask && ch.mask->image > 0 && ch.mask->image < images.size(), "Krea face pass requires a supplied crop mask");
-    const auto mask = picture(images[ch.mask->image]);
-    const auto box = ch.mask->box;
-    H3_CHECK((mask.size == media::ImageSize{box.h, box.w}), "Krea face: mask size must match its crop box");
-    H3_CHECK(box.x >= 0 && box.y >= 0 && box.x <= frame.size.w - mask.size.w && box.y <= frame.size.h - mask.size.h,
-             "Krea face: crop box extends beyond the keyframe");
     auto& data = storage[crops.size()];
-    data.mask.resize(mask.pixels.size() / k_rgb_channels);
-    for (std::size_t i = 0; i < data.mask.size(); ++i) data.mask[i] = float(mask.pixels[i * k_rgb_channels]) / 255.f;
+    data.mask = ch.mask ? supplied(*ch.mask) : std::move(generated[pass.slot]);
     std::optional<media::RgbView> reference;
     if (pass.ref) {
-      H3_CHECK(*pass.ref > 0 && *pass.ref < images.size(), "Krea face pass requires a reference image");
       const auto ref = picture(images[*pass.ref]);
       data.reference = unit_rgb(ref.pixels);
       reference = media::RgbView{data.reference, ref.size};
     }
-    if (const float strength = ch.identity_strength.value_or(identity.strength); strength != 0.f) {
-      H3_CHECK(!identity.path.empty(), "Krea face pass requires an identity-edit LoRA");
+    if (const float strength = ch.identity_strength.value_or(identity.strength); strength != 0.f)
       data.loras.push_back({identity.path, strength});
-    }
     if (ch.look.strength != 0. && ch.look.lora != "None")
       data.loras.push_back({ch.look.lora, float(ch.look.strength * face::k_lora_scale)});
-    crops.push_back({box, face::upscale(box), data.mask,
+    const auto& [box, up] = data.mask.geometry;
+    crops.push_back({box, up, data.mask.alpha,
                      {reference, ch.look.prompt, pass.seed, pass.denoise, data.loras,
                       ch.steps.value_or(Config::regional_steps), ch.ref_boost.value_or(face::k_subject_weight)},
                      ch.color_match});

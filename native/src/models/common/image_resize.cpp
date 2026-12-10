@@ -152,17 +152,27 @@ std::vector<float> resize_area(RgbView input, ImageSize size) {
 }
 
 std::vector<float> resize_bilinear(RgbView input, ImageSize size) {
-  validate(input, size);
-  std::vector<float> out(rgb_elements(size));
+  return resize_bilinear(input.pixels, input.size, size, k_channels);
+}
+
+std::vector<float> resize_bilinear(std::span<const float> input, ImageSize source, ImageSize size, int channels) {
+  auto elements = [channels](ImageSize shape) {
+    if (shape.w <= 0 || shape.h <= 0 || channels <= 0 ||
+        std::size_t(shape.w) > std::numeric_limits<std::size_t>::max() / channels / shape.h)
+      throw std::runtime_error("bilinear: invalid feature map dimensions");
+    return std::size_t(shape.w) * shape.h * channels;
+  };
+  if (input.size() != elements(source)) throw std::runtime_error("bilinear: unexpected feature map dimensions");
+  std::vector<float> out(elements(size));
   for (int y = 0; y < size.h; ++y) {
-    const auto [y0, y1, wy] = bilinear_sample(y, input.size.h, size.h);
+    const auto [y0, y1, wy] = bilinear_sample(y, source.h, size.h);
     for (int x = 0; x < size.w; ++x) {
-      const auto [x0, x1, wx] = bilinear_sample(x, input.size.w, size.w);
-      const auto* top = input.pixels.data() + offset(input.size, y0, x0);
-      const auto* bot = input.pixels.data() + offset(input.size, y1, x0);
-      const int dx = (x1 - x0) * k_channels;
-      auto* dst = out.data() + offset(size, y, x);
-      for (int c = 0; c < k_channels; ++c)
+      const auto [x0, x1, wx] = bilinear_sample(x, source.w, size.w);
+      const auto* top = input.data() + (std::size_t(y0) * source.w + x0) * channels;
+      const auto* bot = input.data() + (std::size_t(y1) * source.w + x0) * channels;
+      const auto dx = std::size_t(x1 - x0) * channels;
+      auto* dst = out.data() + (std::size_t(y) * size.w + x) * channels;
+      for (int c = 0; c < channels; ++c)
         dst[c] = (1.f - wy) * ((1.f - wx) * top[c] + wx * top[c + dx]) + wy * ((1.f - wx) * bot[c] + wx * bot[c + dx]);
     }
   }

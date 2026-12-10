@@ -59,6 +59,7 @@ TESTS=(
   "test_kernels_flash --fast"
   "test_flash_adjacent"
   "test_krea_kernels"
+  "test_facemask_kernels"
   "test_kernels_attn_quad_overflow --fast"
   "test_kernels_attn_reblock_large --fast"
   "test_vae_dec_attn --fast"
