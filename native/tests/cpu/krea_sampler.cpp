@@ -1,0 +1,104 @@
+#include "check.h"
+#include "core/sha256.h"
+#include "models/common/schedule.h"
+#include "models/krea/sampler.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace schedules = h3::model::schedule;
+using namespace h3::models::krea::sampler;
+
+#include "krea_sampler_fixtures.inc"
+
+constexpr std::size_t k_channel_elems = 2;
+
+void expect_bits(std::span<const float> actual, std::span<const std::uint32_t> expected, const char* name) {
+  check::require(actual.size() == expected.size(), std::string(name) + ": size mismatch");
+  for (std::size_t i = 0; i < actual.size(); ++i)
+    check::require(std::bit_cast<std::uint32_t>(actual[i]) == expected[i],
+                   std::string(name) + ": bit mismatch at " + std::to_string(i));
+}
+
+template <std::size_t N>
+std::array<float, N> floats(const std::array<std::uint32_t, N>& bits) {
+  std::array<float, N> out;
+  std::ranges::transform(bits, out.begin(), [](auto word) { return std::bit_cast<float>(word); });
+  return out;
+}
+
+void expect_flux() {
+  static_assert(std::endian::native == std::endian::little);
+  const auto table = schedules::flux(1.15);
+  check::require(table.size() == 10000, "Flux must have 10000 sigmas");
+  check::require(h3::Sha256::hex_of(table.data(), table.size() * sizeof(float)) == k_flux_sha256,
+                 "Flux table SHA-256 mismatch");
+}
+
+void expect_schedules() {
+  expect_bits(schedule(Scheduler::beta, 9), k_beta9, "beta 9");
+  expect_bits(schedule(Scheduler::simple, 12), k_simple12, "simple 12");
+  expect_bits(schedule(Scheduler::simple, 12, 0.75), k_partial12, "simple 12 at 0.75");
+  expect_bits(schedule(Scheduler::simple, 12, 0.77), k_truncated12, "simple 12 at 0.77");
+  check::require(schedule(Scheduler::simple, 12, 0.0).empty(), "zero denoise must have no sigmas");
+  const auto table = schedules::flux(1.15);
+  const std::array sparse{table.at(0), table.at(4999), table.at(9998)};
+  expect_bits(schedules::beta(sparse, 9), k_deduplicated, "beta repeated indices");
+}
+
+void expect_partial() {
+  const auto sigmas = floats(k_partial12);
+  auto latent = floats(k_encoded);
+  int calls = 0;
+  sample(latent, k_channel_elems, floats(k_noise), std::span(sigmas).first(2),
+         [&](float timestep, std::span<const float> x, std::span<float> v) {
+           ++calls;
+           expect_bits(x, k_partial_entry, "partial entry");
+           expect_bits(std::span(&timestep, 1), std::span(k_partial12).first(1), "DiT timestep");
+           std::ranges::copy(floats(k_velocity), v.begin());
+         });
+  expect_bits(latent, k_partial_exit, "partial exit");
+  check::require(calls == 1, "partial pass must evaluate once");
+}
+
+void expect_split() {
+  const auto sigmas = floats(k_beta9);
+  const auto noise = floats(k_noise);
+  std::array<float, k_noise.size()> latent{};
+  int first_calls = 0, rest_calls = 0;
+  const Evaluate first = [&](float timestep, std::span<const float> x, std::span<float> v) {
+    ++first_calls;
+    expect_bits(x, k_first_entry, "RandomNoise entry");
+    check::require(timestep == sigmas.front(), "first DiT timestep");
+    std::ranges::copy(floats(k_velocity), v.begin());
+  };
+  const Evaluate rest = [&](float timestep, std::span<const float> x, std::span<float> v) {
+    if (rest_calls == 0) expect_bits(x, k_rest_entry, "DisableNoise seam entry");
+    check::require(timestep == sigmas.at(++rest_calls), "rest DiT timestep");
+    std::ranges::transform(floats(k_velocity), v.begin(), [](float value) { return -value; });
+  };
+
+  sample(latent, k_channel_elems, noise, std::span(sigmas).first(2), first);
+  expect_bits(latent, k_first_exit, "first inverse noise scaling");
+  latent.fill(0.f);
+  sample_rediverse(latent, k_channel_elems, noise, sigmas, first, rest);
+  expect_bits(latent, k_rest_exit, "split final latent");
+  check::require(first_calls == 2 && rest_calls == 8, "ReDiverse must be attached only to step one");
+}
+
+}
+
+int main() {
+  const int flux = check::run("krea_flux_table", expect_flux);
+  const int schedules = check::run("krea_schedules", expect_schedules);
+  const int partial = check::run("krea_partial_sampler", expect_partial);
+  const int split = check::run("krea_rediverse_sampler", expect_split);
+  return flux || schedules || partial || split;
+}

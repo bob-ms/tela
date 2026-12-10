@@ -69,7 +69,9 @@ A stage that finds one of these wrong corrects this section in the same commit.
 ### Sampling
 
 - Flux model sampling, constant `mu = 1.15` (`comfy/supported_models.py:2033-2036`,
-  `comfy/model_sampling.py:413-427`), over a 10000-entry table.
+  `comfy/model_sampling.py:413-443`), over a 10000-entry table. The DiT receives sigma unchanged as its timestep.
+- Euler uses the float32 `x0 = x - sigma v`, then `d = (x - x0) / sigma`, then `x + d * (sigma_next - sigma)`
+  (`comfy/k_diffusion/sampling.py:63-65,190-212`). Replacing `d` with `v` loses ComfyUI's intermediate rounding.
 - `sickollie` (`renderers.ts:231-272`): euler, `beta` (alpha = beta = 0.6), 9 steps, cfg 1, split after step 1:
   step 1 on model + ReDiverse with RandomNoise, steps 2-9 on the model with DisableNoise. The seam is not a no-op:
   CONST applies inverse noise scaling on the first sampler's exit and zero-noise scaling plus a Wan latent
@@ -214,11 +216,24 @@ error.
     `wo` input quantiser, whichever profiles better.
   - Norms, modulation, SwiGLU from `kernels/norm` and `nn/`. New in `models/krea/kernels`: the 3-axis theta-1000
     RoPE table and the sinusoidal timestep (Rule of Two before moving them to common).
-- **D5. Sampler.** euler on `x0 = x - sigma v`, Flux mu, and new `simple` and `beta` schedulers (beta's ppf on the
-  host in double) in `models/common`; ComfyUI's partial-denoise rule and initial latent as stated above, as a
-  Krea-owned function with a CPU test. The ReDiverse split is reproduced as ComfyUI does it, as two sampler passes
-  with the seam's scaling and latent round trip, not a single loop with a LoRA window, unless a test proves the two
-  equal.
+- **D5. Host sampler.** [`models/common/schedule`](../../native/src/models/common/schedule.h) builds the float32
+  Flux table and selects `simple` and `beta` entries (beta quantiles in double). For Flux, PyTorch evaluates the
+  scalar-over-tensor expression as a float32 reciprocal followed by multiplication, not a direct division.
+  [`krea::sampler`](../../native/src/models/krea/sampler.h) owns partial denoise, CONST Euler and the two ReDiverse
+  passes. It takes a VAE-space latent in contiguous `[B,C,...]` order and leaves it in model space after the
+  final inverse noise scaling. The DiT callback supplies velocity for each sigma; an empty noise span means
+  DisableNoise. Regenerate the CPU fixtures on vert from the repository root:
+
+  ```bash
+  docker exec -i -e CUDA_VISIBLE_DEVICES= -e OMP_NUM_THREADS=1 bobms-comfyui /opt/venv/bin/python - --cpu \
+    < native/tests/cpu/dump_krea_sampler.py > native/tests/cpu/krea_sampler_fixtures.inc
+  ```
+
+  The weights-free replay feeds each recorded BF16 DiT velocity to the host sampler. It checks the float32
+  callback `x`, the BF16 DiT input and timestep at each step, and each pass's `sampler.safetensors` output
+  (after inverse noise scaling, before `process_latent_out`). All four stage-0 scenes match bit for bit, with
+  max absolute difference 0 at every step, the seam, and the final saved latent. Run with
+  `H3_DATA=/data/rocket/models ctest --test-dir build -R '^krea_sampler_replay$' -V`.
 - **D6. Torch-identical noise.** [`torch_randn::fill`](../../native/src/models/common/torch_randn.h) fills a
   contiguous float32 host buffer as one freshly seeded CPU `torch.randn` call. It uses mt19937 seeded with the
   low 32 bits, double-precision Box–Muller below 16 elements, and the AVX2 build's 16-element layout and fused
@@ -280,10 +295,10 @@ error.
 
 ## Parity harness (stage 0, used by every stage)
 
-- **Two graphs per case.** The exact gen graph, frozen as JSON with its gen commit, and a twin rewritten to
-  `SamplerCustomAdvanced` (BasicScheduler with denoise, CFGGuider, KSamplerSelect, and `TelaNoise` wrapping
-  RandomNoise in save mode, preserving the second pass's DisableNoise). Stage 0 gates on the twin's output being
-  bit-identical to the exact graph's, run independently and unmodified.
+- **Two graphs per case.** The exact scene graph, frozen as JSON with its gen commit, already uses
+  `SamplerCustomAdvanced` with BasicScheduler, CFGGuider, KSamplerSelect and SplitSigmas. The twin changes only
+  RandomNoise to `TelaNoise` in save mode, leaving the second pass's DisableNoise unchanged. A separate dump run
+  adds the probes. Stage 0 gates on both variants matching independent runs of the exact graph pixel for pixel.
 - **Nodes, added to bob-ms/gen-comfy `custom_nodes/`** (deployed like the rest of the pack, with its type and
   fixture regeneration): `TelaNoise` (a NOISE object with `seed` and `generate_noise(latent)` that saves or loads
   the exact tensor, rank and dtype checked) and `TelaDump`, a model patch adding the outermost DIFFUSION_MODEL
@@ -292,7 +307,7 @@ error.
 - **Fixture extractor.** Node-internal state (caption, clause spans, LoRA masks, owners, attraction flags, colour
   match statistics) is computed by importing the node modules inside the container (`docker exec`, no prompt
   queued) and written as CPU-test fixtures.
-- **Goldens.** Run on `bobms-comfyui-4070` under the lease, both runs forced to recompute; stored on vert under
+- **Goldens.** Run on `bobms-comfyui-4070` under the lease, every run forced to recompute; stored on vert under
   `$TELA_MODELS/goldens/krea/<stage>/<case>/` with a manifest: inputs and dependency hashes, ComfyUI and node-pack
   commits, and the attention backend, quantisation, offload and VAE tiling modes actually used.
 - **Bars from perturbing the oracle**, never from two identical runs: comfy_kitchen eager vs cuda backend, a

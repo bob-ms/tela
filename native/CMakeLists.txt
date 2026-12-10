@@ -208,6 +208,7 @@ add_library(h3_common STATIC
   src/models/common/horizon_basis.cu
   src/models/common/plato_key.cpp
   src/models/common/sampler.cu
+  src/models/common/schedule.cpp
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
   src/models/common/tokenizer.cpp
@@ -222,10 +223,16 @@ target_include_directories(h3_common SYSTEM PRIVATE third_party)
 target_compile_definitions(h3_common PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 h3_apply_warnings(h3_common)
 if(MSVC)
-  set_source_files_properties(src/models/common/torch_randn.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
+  set(_h3_strict_fp "/fp:strict")
 else()
-  set_source_files_properties(src/models/common/torch_randn.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+  set(_h3_strict_fp "-fno-fast-math;-ffp-contract=off")
 endif()
+set_source_files_properties(
+  src/models/common/torch_randn.cpp
+  src/models/common/schedule.cpp
+  src/models/krea/sampler.cpp
+  PROPERTIES COMPILE_OPTIONS "${_h3_strict_fp}"
+)
 
 add_library(h3_engine_util STATIC
   src/engine/options.cpp
@@ -348,6 +355,7 @@ h3_apply_warnings(h3_h3_pipeline)
 add_library(h3_krea_pipeline STATIC
   src/models/krea/options.cpp
   src/models/krea/pipeline.cpp
+  src/models/krea/sampler.cpp
 )
 target_link_libraries(h3_krea_pipeline PUBLIC h3_engine_util)
 target_include_directories(h3_krea_pipeline SYSTEM PRIVATE third_party)
@@ -563,6 +571,7 @@ if(H3_TESTS)
   h3_add_test(cpu engine_serve tests/cpu/engine_serve.cpp h3_engine httplib::httplib)
   target_sources(test_engine_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu krea_serve tests/cpu/krea_serve.cpp h3_engine httplib::httplib)
+  h3_add_test(cpu krea_sampler tests/cpu/krea_sampler.cpp h3_krea_pipeline)
   target_sources(test_krea_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp h3_engine_util)
   h3_add_test(cpu gpu_pick tests/cpu/gpu_pick.cpp h3_gpu h3_engine)
@@ -656,6 +665,7 @@ if(H3_TESTS)
   h3_add_test(l1 kernels_norm_golden tests/l1/kernels_norm_golden.cpp h3_kernels)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
+  h3_add_test(l1 krea_sampler_replay tests/l1/krea_sampler_replay.cpp h3_krea_pipeline)
   h3_add_test(l1 model_lora_fold tests/l1/model_lora_fold.cu h3_dit)
   h3_add_test(l1 model_reuse tests/l1/model_reuse.cpp h3_dit h3_engine)
   h3_add_test(l0 model_sampler tests/l1/model_sampler.cpp h3_dit)

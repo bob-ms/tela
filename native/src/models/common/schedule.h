@@ -1,0 +1,12 @@
+#pragma once
+
+#include <span>
+#include <vector>
+
+namespace h3::model::schedule {
+
+std::vector<float> flux(double mu);
+std::vector<float> simple(std::span<const float> table, int steps);
+std::vector<float> beta(std::span<const float> table, int steps);
+
+}
