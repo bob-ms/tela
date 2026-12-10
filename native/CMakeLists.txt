@@ -232,6 +232,7 @@ set_source_files_properties(
   src/models/common/torch_randn.cpp
   src/models/common/schedule.cpp
   src/models/krea/sampler.cpp
+  src/models/krea/regional.cpp
   PROPERTIES COMPILE_OPTIONS "${_h3_strict_fp}"
 )
 
@@ -367,6 +368,9 @@ h3_apply_warnings(h3_krea_dit)
 add_library(h3_krea_pipeline STATIC
   src/models/krea/options.cpp
   src/models/krea/pipeline.cpp
+  src/models/krea/regional.cpp
+  src/models/krea/regional/caption.cpp
+  src/models/krea/regional/image.cpp
   src/models/krea/sampler.cpp
   src/models/krea/scene.cpp
   src/models/krea/text.cpp
@@ -588,6 +592,7 @@ if(H3_TESTS)
   h3_add_test(cpu krea_quantization tests/cpu/krea_quantization.cpp h3_krea_dit)
   h3_add_test(cpu krea_lora tests/cpu/krea_lora.cpp h3_krea_dit)
   h3_add_test(cpu krea_serve tests/cpu/krea_serve.cpp h3_engine httplib::httplib)
+  h3_add_test(cpu krea_regional tests/cpu/krea_regional.cpp h3_krea_pipeline)
   h3_add_test(cpu krea_sampler tests/cpu/krea_sampler.cpp h3_krea_pipeline)
   target_sources(test_krea_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu krea_text tests/cpu/krea_text.cpp h3_krea_pipeline)

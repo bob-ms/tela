@@ -150,22 +150,33 @@ Chain: `Ideogram4PromptBuilderKJ` -> `Krea2RegionalMultiLoRAV12` -> KSampler. Wi
   the scene is cover-resized to the canvas with torch bilinear, align_corners false (`v7.py:190-203`), encoded, and
   placed at axis-0 index 1. The edit forward runs with defaults (no fit mode, no boost). Identity-edit LoRA at
   0.68 on the whole model.
-- **One caption** (`v12.py:215-356`): a camera sentence by the tallest box, the builder's description, `Scene
-  background: ...`, one clause per region, and with two regions a no-duplicates sentence. Grounded-encoded once
-  with the scene (1024). Clause spans come from tokenising caption prefixes and are shifted past the grounding
-  tokens; the appended per-region encodings are computed and trimmed away (`v12.py:342-348, 778-856`).
+- **One caption** (`v12.py:215-356`): camera by the tallest active box, description, `Scene background: ...`, one
+  clause per active region, and a no-duplicates sentence for two. The builder emits compact JSON with quantised
+  0–1000 yxyx endpoints for the caption, but its separate BBOX output rounds x, y, width and height independently
+  to canvas pixels; only the latter feeds masks and routing. V12 softens explicit counts, rewrites selfie and
+  close-up wording for short boxes, uses each box's centre and height for its clause, and adds the couch action
+  when named. It skips zero-strength slots and absent LoRAs (`None`), preserving the original box-to-slot association.
+  Native `regional::compile` uses the request's existing `Edits`. Ground the unified caption once with the
+  cover-resized scene (1024). Prefix spans are half-open and count only the Qwen user lanes. Shift them by the
+  caption's offset within the **trimmed** encoder output (vision patches plus both vision delimiters, not the
+  stripped system/user wrapper). K2/K3 start at row 578 of 837/850. V9 appends independent regional encodings
+  and extends the optional attention mask; V12 slices both back to the original grounded length and uses the
+  first appended offset to find that length (`v12.py:342-348, 778-856`). Native skips the discarded encodes.
 - **LoRA by mask** (`krea2_regional_multilora.py:367-471, 512-617`; `v12.py:404-468`): every linear a region LoRA
-  names, txtfusion included, gets `out += mask_r * delta_r(x) * strength_r * base_strength` (LoRA or LoKr). On the
-  target grid, `mask_r` is the region box padded by `max(0.35 w, 0.06)` in x and the y equivalent (clamped to half
-  the gap to a neighbour), feathered by smoothstep over `min(seam_feather, 0.30 min(padded w, h))`, then made
-  exclusive by argmax. On any sequence shorter than the image grid (txtfusion's length-12 and text-length
-  sequences) the node uses the region mask's **mean** as a scalar on every row. gen: Mercy 1.4 x 1.1, b3rt0 1.0 x 1.1.
-  Every block, every step.
+  names, txtfusion included, gets `out += mask_r * delta_r(x) * strength_r * base_strength` (LoRA or LoKr). The box
+  is padded by `max(0.35 w, 0.06)` in x and the y equivalent. The half-gap clamp applies only when the boxes are
+  disjoint on that axis but overlap on the perpendicular axis. The two inward smoothsteps multiply on the
+  integer token lattice, not at cell centres. Feather is capped at `0.30 min(padded w, h)` and floored at `1e-3`
+  in token units. The node casts to bf16 **before** exclusive argmax (first slot wins ties). On a sequence strictly
+  shorter than the target grid it broadcasts the **bf16 mean of the exclusive bf16 mask**, including txtfusion's
+  length-12 for canonical grids. Otherwise, even at equality, it uses the trailing target rows. gen: Mercy
+  1.4 x 1.1, b3rt0 1.0 x 1.1. Every block, every step.
 - **Attention routing** (`v12.py:562-728`), two separate descriptors:
-  - blocking owner: the region whose box core (inset 25% x, 8% y) first holds a target token, or whose clause span
-    holds a text token; owner 0 (global text, scene, outside boxes) is visible to all. A text key owned by r is
-    hidden from text and target queries owned by another region; a target key owned by r is hidden from text
-    queries owned by another region;
+  - blocking owner: the first region whose box core (inset 25% x, 8% y) holds a target token, or whose clause span
+    holds a text token. Rasterisation floors the low edge and uses `int(high + 0.999999)` on the high edge in
+    grid units. Owner-0 **keys** are visible to all; owner-0 **queries** differ from every positive owner. A text
+    key owned by r is hidden from text and target queries whose owner differs. A target key owned by r is hidden
+    from text queries whose owner differs. This applies only to unmasked joint self-attention, not txtfusion;
   - attraction membership: full box (not core) and clause span, overlaps allowed. A pre-softmax bias of 2.494
     (2.5 carried as bf16 q/k channels with alpha `sqrt(2.5 / scale)`, `v12.py:48, 660-720`) between region r's box
     and its span, both directions.
@@ -284,22 +295,25 @@ error.
   measured against the P2 bar in stage 2. `Dit::prepare` takes `LoraSets {shared, first_only}` and budgets both
   sets once. The sampler selects `LoraPass::first` before the seam and `LoraPass::rest` after it; the timestep index
   is global across the two passes. ReDiverse belongs only in `first_only`.
-- **D8. Region LoRAs are masked branches.** `lora::Factors::row_scale` is an optional device float vector,
-  indexed by activation row, that multiplies the existing factor scale in the LoRA or LoKr up epilogue. Bind
-  zero on text and refs and the exclusive mask on target rows; on txtfusion and other short sequences repeat
-  the mask mean on every row. If the vector already includes region strength, leave only adapter alpha in
-  `Factors::scale`. Two regions are two factors on one base. The scale is applied before the path's BF16 store
-  and before residual gating or SwiGLU. Size scratch with the same row-scale presence used at launch: the
-  non-tensor-core LoRA and W1-first LoKr paths reserve a strip of FP32 products. Measure and execute with the
-  same factors and dimensions. Unmasked factors keep their scalar paths.
+- **D8. Region LoRAs are masked branches.** `regional::masks` yields one `RegionMask` per active slot; bind
+  the adapter by its original slot. `scales(rows)` is strength-free: zeros before the trailing exclusive
+  target mask, or the repeated mask mean for short sequences including canonical txtfusion. Upload it to
+  `lora::Factors::row_scale`, an optional device float vector indexed by activation row. Include effective
+  region strength in `Factors::scale` once, alongside adapter alpha; Comfy folds it into the LoRA up factor
+  or LoKr w1. Two regions are two factors on one base. The up epilogue applies the scale before its BF16
+  store and before residual gating or SwiGLU. Size scratch with the same row-scale presence used at launch:
+  the non-tensor-core LoRA and W1-first LoKr paths reserve a strip of FP32 products. Measure and execute with
+  the same factors and dimensions. Unmasked factors keep their scalar paths.
   The L0 FP64 cases cover exclusive accumulation, gated residual, short-sequence mean, wide fallback and the
   W1-first, batched and fused SwiGLU LoKr paths. H3 CFG 1 and 2 remain bit-exact in INT8, BF16 and W4A8 on sm_120.
-- **D9. Regional attention: two descriptors and a bias.** `flash::Args::routing` holds device query and key
-  `TokenRoute` arrays (one entry per row; self-attention can share the array). Each entry has a kind, a
-  blocking owner, and a bitset of attraction memberships. Owner 0 is globally visible as a **key**, but
-  owner-0 text/target queries still differ from nonzero owners on blocked pairs. Reference queries are
-  unblocked. Attraction applies once per visible box/span pair, not once per overlapping box, before
-  softmax; a fully blocked row returns zero. The 128-wide BF16 kernel adds the unscaled dot product of
+- **D9. Regional attention: two descriptors and a bias.** `regional::route` supplies shifted clause spans
+  and host owner and membership arrays for `[text | scene | target]`, with zeros on scene rows. The two
+  `Sequence` segment boundaries give the token kind; owners are one-based and membership bit 0 is the first
+  active clause. Pack those into the device `TokenRoute` arrays in `flash::Args::routing` (one entry per row;
+  self-attention can share the query and key array). Owner 0 is globally visible as a **key**, but owner-0
+  text/target queries still differ from nonzero owners on blocked pairs. Reference queries are unblocked.
+  Attraction applies once per visible box/span pair, not once per overlapping box, before softmax; a fully
+  blocked row returns zero. The 128-wide BF16 kernel adds the unscaled dot product of
   CliffNodes' appended channels: `bf16(sqrt(2.5 / (1/sqrt(128)))) = 5.3125` on either side, so the added logit
   after scaling is `5.3125²/sqrt(128) = 2.494554`. This needs neither wider Q/K buffers nor a dense mask.
   Routing uses a separate tile specialization for full BF16 attention and composes with ranged per-key bias
@@ -316,9 +330,11 @@ error.
   antialias, area downscale and Qwen smart_resize, each a host or GPU primitive with CPU tests against PIL and torch
   values. Grounded encode caps the long side with torch-style area bins, then reuses Qwen smart_resize and
   host bilinear (align_corners false). It sends packed RGB float pixels to patchification without a second
-  uint8 round trip. The regional caller supplies the scene after the canvas cover resize, as V9 does before
-  grounding; the standalone K1 encoder oracle takes the raw image instead. `krea_grounding` pins both resize
-  stages and the two-image token layout against values captured in ComfyUI on CPU.
+  uint8 round trip. Before grounding, the regional caller applies `regional::cover` as V9 does: round the
+  scaled size, use the shared torch-bilinear primitive, and take a floor-centred crop to the canvas. The
+  standalone K1 encoder oracle instead takes the raw image. `krea_grounding` pins both grounding resize
+  stages and the two-image token layout against values captured in ComfyUI on CPU. After decode,
+  `regional::crop` removes the request's `crop` columns from each side.
 - **D12. Requests and jobs.** Submit Krea as an async image job: `POST /v1/images/generations` and
   `/v1/images/edits` accept `"async": true` and return `202` and a job id. `background` remains the ignored
   OpenAI style string. Poll `GET /v1/images/{id}`, fetch `/content` when complete, and `DELETE` to remove or
@@ -351,7 +367,20 @@ error.
   and sampler-callback latents per step.
 - **Fixture extractor.** Node-internal state (caption, clause spans, LoRA masks, owners, attraction flags, colour
   match statistics) is computed by importing the node modules inside the container (`docker exec`, no prompt
-  queued) and written as CPU-test fixtures.
+  queued) and written as CPU-test fixtures. The [regional extractor](../../native/tests/cpu/dump_krea_regional.py)
+  runs Ideogram's builder, V12's caption compiler, V9 append/V12 trim and span shift, V12's runtime masks and
+  descriptors, V7's cover and ComfyUI's ImageCrop. It uses the stock Krea tokenizer and Qwen image preprocessing
+  to count vision rows, and captures the owner callback and q/k flags without running attention or loading model
+  weights. K2/K3 at 2048x1152 and single, overlapping, adjacent and tied boxes are covered. Regenerate from
+  the tela root on vert with the frozen scene PNG:
+
+  ```bash
+  tela-build-slot docker exec -i -e CUDA_VISIBLE_DEVICES= bobms-comfyui \
+    /opt/venv/bin/python -c "$(<native/tests/cpu/dump_krea_regional.py)" --cpu \
+    "$(<docs/calibration/canonical_scenes.md)" \
+    < /data/rocket/models/goldens/krea/canonical/scene-2816x1584-s7.png \
+    > native/tests/cpu/krea_regional.inc
+  ```
 - **Goldens.** Run on `bobms-comfyui-4070` under the lease, every run forced to recompute; stored on vert under
   `$TELA_MODELS/goldens/krea/<stage>/<case>/` with a manifest: inputs and dependency hashes, ComfyUI and node-pack
   commits, and the attention backend, quantisation, offload and VAE tiling modes actually used.
