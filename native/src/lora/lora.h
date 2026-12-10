@@ -55,6 +55,7 @@ struct KeyPolicy {
   bool (*is_overlay)(const void* ctx, std::string_view tensor_name) = nullptr;
   bool (*is_external_adapter)(const void* ctx, std::string_view tensor_name) = nullptr;
   bool use_metadata_alpha = true;
+  bool reject_unmatched_tensors = false;
 };
 
 struct Factors {

@@ -743,6 +743,9 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
                                (st.skipped_samples.empty() ? "" : (", e.g. " + join_samples(st.skipped_samples))) +
                                "); check model architecture");
     }
+    if (policy.reject_unmatched_tensors && st.skipped_tensors > 0)
+      throw std::runtime_error(std::format("{}: {} unmatched tensor(s), e.g. {}", file.path.string(),
+                                           st.skipped_tensors, join_samples(st.skipped_samples)));
     if (st.matched_adapters > 0 && st.skipped_tensors > 0) {
       const std::uint64_t total_p = st.matched_params + st.skipped_params;
       const double pct = total_p > 0 ? (100.0 * double(st.skipped_params) / double(total_p)) : 0.0;

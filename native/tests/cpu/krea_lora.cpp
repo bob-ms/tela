@@ -84,6 +84,21 @@ void rejects_unmapped(const fs::path& file, const std::string& stem) {
   require(error.find("0 adapter tensors matched") != std::string::npos, "unsupported target must not bind: " + stem + " (" + error + ")");
 }
 
+void rejects_partial_match(const fs::path& file) {
+  lora_oracle::StBuilder fixture;
+  factor(fixture, "lora_unet_transformer_blocks_0_attn_to_q.lora_down.weight", 1, 6144, Dtype::bf16);
+  factor(fixture, "lora_unet_transformer_blocks_0_attn_to_q.lora_up.weight", 6144, 1, Dtype::bf16);
+  factor(fixture, "transformer.text_fusion.layerwise_blocks.0.attn.to_k.lora_A.weight", 1, 2560, Dtype::bf16);
+  factor(fixture, "transformer.text_fusion.layerwise_blocks.0.attn.to_k.lora_B.weight", 2560, 1, Dtype::bf16);
+  constexpr std::string_view unbound = "transformer_blocks.28.attn.to_q";
+  factor(fixture, std::string(unbound) + ".lora_A.weight", 1, 6144, Dtype::bf16);
+  factor(fixture, std::string(unbound) + ".lora_B.weight", 6144, 1, Dtype::bf16);
+  fixture.write(file);
+  const auto error = check::error_of([&] { open(file, 1.f); });
+  require(error.find("2 unmatched tensor(s)") != std::string::npos && error.find(unbound) != std::string::npos,
+          "partially bound Krea LoRA must identify its rejected keys: " + error);
+}
+
 void chunked_masks() {
   using models::krea::LoraPass;
   using namespace models::krea::adapters;
@@ -137,6 +152,7 @@ int main() {
     rejects_unmapped(file, "transformer_blocks.28.attn.to_q");
     rejects_unmapped(file, "text_fusion.refiner_blocks.2.ff.up");
     rejects_unmapped(file, "blocks.0.attn.qknorm.qnorm");
+    rejects_partial_match(file);
     low_rank(file, "lora_unet_transformer_blocks_0_attn_to_q", ".lora_down.weight", ".lora_up.weight",
              {"blocks.0.attn.wq", 6144, 6144}, 8, Dtype::bf16, 4.f, 0.25f);
     decomposed_kron(file);

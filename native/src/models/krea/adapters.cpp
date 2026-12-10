@@ -120,7 +120,7 @@ void Layer::slice_rows(int rows) {
     }
 }
 
-lora::KeyPolicy policy() noexcept { return {.alias = &alias, .use_metadata_alpha = false}; }
+lora::KeyPolicy policy() noexcept { return {.alias = &alias, .use_metadata_alpha = false, .reject_unmatched_tensors = true}; }
 
 Plan plan(std::span<const lora::Linear> linears, const LoraSets& sets, PinnedUploader& uploader) {
   Plan result;
