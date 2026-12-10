@@ -249,3 +249,64 @@ retention_analysis:
 detailed_description:
 [Shot 1] Candid vertical 24mm f/1.8 smartphone photograph of <Subject 1> seated at a small round weathered Carrara marble sidewalk café table in Milan during warm late-afternoon golden hour. She wears her exact crimson velvet square-necked bodice with slate-blue silk and brocade Renaissance sleeves, long black beaded necklace, and thin black horizontal forehead headband from <Picture 1>. She holds a small white porcelain Italian espresso cup with rich crema delicately in one hand while a calm, alert small white ermine with sleek white fur and a black-tipped tail sits perched gracefully beside her on the marble tabletop next to a porcelain saucer. Behind her rises a sunlit historic Milanese travertine stone arcade with warm golden reflections, wrought-iron bistro chairs, and softly blurred passersby across the cobblestone piazza. Warm directional golden-hour sunlight illuminates her cheek, velvet fabric pile, and the ermine's fine fur. Natural handheld smartphone optical depth of field, authentic natural skin pores and subtle eye catchlights, true-to-life candid color grading, zero studio polish, zero CGI look.
 ```
+
+## Krea 2 Canonical Scenes (bob-ms fork only)
+
+Locked for the native Krea 2 port ([plan](../plans/2026-12-09-krea2-native.md)). Every Krea parity check, A/B and
+benchmark uses these scenes, seeds and inputs. They are gen's own recipes, so the H3 prompt gate (six sections,
+`<d>` speech tags) does not apply. Inputs live on vert in `/data/rocket/models/goldens/krea/canonical/` with
+`SHA256SUMS`, beside copies of the storyboard scripts that first rendered them (`regional.py`, `facepass.py`,
+`kf2-*.sh`). Model paths are relative to ComfyUI's `models/` (on vert `/data/fast/comfyui/models`).
+
+| Input | File | SHA-256 |
+| :--- | :--- | :--- |
+| Scene (K1 at 2816x1584, seed 7, no realism LoRA; ComfyUI render) | `scene-2816x1584-s7.png` | `e12633d3…ece691` |
+| Mercy reference (1344x736) | `mercy-ref.png` | `4518ee32…e2e389` |
+| b3rt0 reference (1344x736) | `b3rt0-ref.png` | `7ed099db…6d6ac1` |
+
+### Krea K1: hut scene (gen `generate`, `sickollie`)
+
+- **Model:** `diffusion_models/Krea 2/realistic/SICK_OLLIE_Krea2-int8_convrot.safetensors`, text encoder
+  `Huihui-Qwen3-VL-4B-Instruct-abliterated-fp8_scaled`, VAE `qwen_image_vae`.
+- **Sampling:** euler, `beta` 0.6/0.6, 9 steps, CFG 1, ReDiverse (`loras/Krea 2/rediverse/krea-2-rediverse-comfy.safetensors`, 1.0) on step 1 only.
+- **Sizes / seed:** `2816x1584` and `1632x1264`, seed `7`; each with no extra LoRA and with
+  `loras/Krea 2/style/Krea2-realism-V2.safetensors` at `0.8`.
+- **Graphs and goldens:** bob-ms/gen-comfy `harness/krea-stage0/cases/`; `/data/rocket/models/goldens/krea/stage0/`.
+
+```text
+Candid photograph of the wooden terrace of an alpine mountain hut in late afternoon sun: a weathered wooden table in the foreground, a young blonde woman in a red fleece and a man in an olive shirt sitting side by side at it, the hut's dark timber wall and small-paned windows on the right, a covered porch roof above, and past the wooden railing on the left a green mountain valley with snow-capped peaks under a clear blue sky
+```
+
+### Krea K2 / K3: LF1 and LF2b regional keyframes (gen `regional`)
+
+- **Scene reference:** `scene-2816x1584-s7.png` (K1), cover-resized to the canvas.
+- **Canvas / seeds:** `2048x1152`, seeds `7` and `23`; euler, `simple`, 12 steps, CFG 1, no detailer.
+- **Edit LoRA:** `loras/Krea 2/krea2_identity_edit_v1_2.safetensors` at `0.68`; text encoder `qwen3vl_4b_fp8_scaled`,
+  grounding 1024, base strength `1.1`, seam feather `0.08`.
+- **Regions (left to right):** Mercy `loras/Krea 2/character/mercy_OW_krea2_sickollie.safetensors` at `1.4`,
+  prompt `mercy, a woman`, desc `woman`; b3rt0 `loras/Krea 2/character/b3rt0/b3rt0_lokr_v10_000002500.safetensors`
+  at `1.0`, prompt `b3rt0, a man`, desc `man`.
+- **Boxes (x, y, w, h, normalised):** K2 LF1 `0.07,0.08,0.26,0.72` and `0.35,0.08,0.27,0.72`; K3 LF2b
+  `0.10,0.08,0.36,0.72` and `0.47,0.08,0.27,0.72`.
+
+K2 LF1 description:
+
+```text
+Candid photograph of a young blonde woman in a red fleece and a man in an olive shirt sitting side by side at a wooden table on the terrace of an alpine mountain hut, both leaning on the table with their forearms resting flat on it and their hands relaxed. Both have turned their heads to look out past the wooden railing at the mountain valley on the left of the frame, relaxed and quiet, with soft contented expressions and closed mouths. The low sun is behind them, rim-lighting their hair; their faces are in soft, even open shade, so their eyes are relaxed and wide open, no squinting
+```
+
+K3 LF2b description:
+
+```text
+Candid photograph of a young blonde woman in a red fleece and a man in an olive shirt sitting close together side by side at a wooden table on the terrace of an alpine mountain hut. She leans her head on his shoulder and he rests his cheek gently on top of her hair. Both have their forearms resting flat on the table with their hands relaxed, and both look out past the wooden railing at the mountain valley on the left of the frame, relaxed and content, with soft expressions and closed mouths. The low sun is behind them, rim-lighting their hair; their faces are in soft, even open shade, so their eyes are relaxed and wide open, no squinting
+```
+
+### Krea K4: face pass (gen `facepass`)
+
+- **Inputs:** the K3 keyframes (seeds `7` and `23`) cropped 16 px each side to `2016x1152`.
+- **Characters (left to right):** Mercy at denoise `0.75`, LoRA strength `1.4 x 0.7`, reference `mercy-ref.png`,
+  prompt `close-up candid photo of mercy, a young blonde woman, natural skin texture`; b3rt0 at denoise `0`
+  (untouched; when exercised: strength `1.43 x 0.7`, reference `b3rt0-ref.png`, prompt
+  `close-up candid photo of b3rt0, a man, natural skin texture`).
+- **Recipe:** identity edit `0.68`, reference beside the target with `ref_boost 0.5`, grounding 768, colour match on,
+  target `4096`, max `2` MP, parsed head masks, euler `simple` 12 steps, seed `7 + slot`.

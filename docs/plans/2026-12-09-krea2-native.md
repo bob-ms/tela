@@ -234,11 +234,13 @@ error.
 
   Every parity test also accepts `noise=<file.safetensors>`, so none depends on D6. Seed 0 is a seed: the CLI and
   serve distinguish an explicitly supplied 0 from an absent seed, with a regression test.
-- **D7. LoRAs: fold the shared, branch the per-request.** Linears table: 28 blocks x 8 and 4 txtfusion blocks x 8
+- **D7. LoRAs are branches on one base.** Linears table: 28 blocks x 8 and 4 txtfusion blocks x 8
   as int8 linears, plus the bf16 top-level linears as shadow-fold targets; a KeyPolicy with the fixtures above.
-  The identity-edit LoRA is folded once into a resident copy (regional and face pass share it); character,
-  concept and ReDiverse LoRAs run as branches on the base, so switching characters never refolds 13 GB. No fold
-  cache beyond that one copy. The ReDiverse step window is a branch attached for pass 1 only.
+  Every LoRA, the identity edit included, runs as a branch on the one int8 base: the stage-0 budget leaves no
+  room for a second, folded 11.3 GiB copy on the 4070, and refolding or re-uploading it when a chain moves between
+  the scene and regional costs at least 4.4 s each way over that card's link. The identity edit's r256 factors
+  (1.70 GiB) cost about 7% more linear FLOPs at 19k tokens. Its stochastic-rounding gap to ComfyUI's fold is
+  measured against the P2 bar in stage 2. The ReDiverse step window is a branch attached for pass 1 only.
 - **D8. Region LoRAs are masked branches.** `lora/branch` gains a per-row scale vector applied in the up
   epilogue, for both LoRA and LoKr (`apply_kron` and the up epilogue take one scalar today,
   `lora/branch.cu:251-265, 573-621`): on target rows the region's exclusive mask times its strength, zero on text
@@ -304,8 +306,8 @@ error.
   (77) is not a pass. CPU tests for host logic, L0 with FP64 oracles for kernels. Every stage also runs the repo
   gates: `style_scan --strict`, `perf_lint --strict`, `check_spills --strict-hot`, `racecheck.sh`,
   `profile_mem.py`, `ctest -L cpu` and `-L l0`, and H3's `test_model_cuda_graph` (bit-exact, CFG 1 and 2) for any
-  shared kernel change. Krea canonical scenes (the scene at 2816x1584 seed 7, LF1 and LF2b at seeds 7 and 23, the
-  face-pass inputs) are registered fork-locally in `docs/calibration/canonical_scenes.md`. vert has sm_89 and
+  shared kernel change. Krea canonical scenes K1-K4 (the scene at 2816x1584 seed 7, LF1 and LF2b at seeds 7 and
+  23, the face-pass inputs) are registered fork-locally in `docs/calibration/canonical_scenes.md`. vert has sm_89 and
   sm_120 but no sm_86: Rob has exempted the sm_86 half until slate's RTX 3080 is connected (Q1).
 
 ## Stages
@@ -321,11 +323,51 @@ that can stay on one engine (below), after Rob has looked at the renders.
 - Wan 2.2 bit-exact guard (D3). Seed-0 fix (D6). D6 noise with its CPU test.
 - `krea` family registered: probe, options, a pipeline that refuses to render; registry test with positive and
   negative fixtures. D12 request schema, asset ids and job routes with CPU tests.
-- **VRAM budget and probe on the 4070** (16 GB, display processes ~0.4 GB, CUDA context): a byte table for
-  scene, regional (about 19k tokens) and face pass (about 24k tokens), and a production-shape probe of one DiT
-  forward and one VAE decode, cold and warm in one process. It decides the residency design (streaming the last
-  blocks, branch factors in bf16, the b3rt0 LoKr's 1.56 GB) before stage 1 builds on it. A shape that cannot fit
-  at an acceptable cost stays on ComfyUI, and the plan says so.
+- **VRAM budget and probe on the 4070.** Done: [`tools/krea_budget.py`](../../tools/krea_budget.py) reads the
+  weight headers and [`tools/krea_probe.sh`](../../tools/krea_probe.sh) measures the card under its lease. See
+  [Stage-0 budget](#stage-0-budget-4070) below. Every shape fits, and none stays on ComfyUI. Stage 1's gate
+  replaces the probe's cuBLASLt timings with tela's own forward and VAE decode, cold and warm in one process.
+
+#### Stage-0 budget (4070)
+
+Measured on vert's RTX 4070 Ti SUPER on 2026-12-09 under its lease, with its idle tenants present
+(ComfyUI-4070, llama-server and the display: 14289 MiB free after the CUDA context). The plan keeps 512 MiB for
+tela's own scratch, which leaves 13.45 GiB. The card's link runs at **PCIe 3.0 x4** (`LnkSta` x4, downgraded
+from x16): pinned uploads reach 2.79 GB/s, 156 ms per 414 MiB DiT block. cuBLASLt measured INT8 at 343 TOPS and
+FP8 at 338 TFLOP/s. Reproduce with `tools/krea_probe.sh 4070` and `tools/krea_budget.py`.
+
+Placement:
+
+- **DiT blocks** (11.33 GiB int8): a resident prefix and a streamed tail through `Heap::set_resident`, with a
+  two-block ring (0.81 GiB). A cold load of all 28 blocks takes 4.4 s.
+- **tmlp, tproj and txtmlp** (0.59 GiB bf16): evaluated once per request for every sigma and for the prompt, then
+  dropped (0.2 s of upload).
+- **Text encoder** (3.29 GiB for layers 0-34, int8 after D2): uploaded layer by layer for each request (1.3 s)
+  before the DiT runs, into space the DiT's activations take later, so nothing resident is evicted.
+  Embeddings are gathered on the host. The stage-2 vision tower (0.77 GiB) comes with the text encoder.
+- **VAE** (0.24 GiB) is resident. Decode is tiled whenever the untiled working set exceeds the room left beside
+  the resident blocks, which applies to K1 at 2816x1584.
+- **LoRAs** are all branches (D7), and their factors stay resident while in use.
+- **Host RAM** for tela-4070: pinned copies of the DiT (12.2 GiB) and the text encoder with embeddings and vision
+  tower (4.8 GiB), plus the LoRAs in use (up to 3.4 GiB). That is about 20.4 GiB, so the tenant's `mem_limit` is
+  24 GiB.
+
+Worst-case LoRA sets: the scene with ReDiverse, realism V2 and b3rt0 v10; regional with identity edit, b3rt0 and
+Mercy; the face pass with identity edit and b3rt0. The forward time is an estimate: measured INT8 linears plus
+dense attention at half the FP8 ceiling.
+
+| Shape | Tokens | Activations GiB | Branches GiB | Resident blocks | Forward s | Stream stall s/request | VAE decode untiled / room GiB |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| K1 scene 2816x1584 | 17522 | 1.92 | 3.10 | 17 / 28 | 3.2 | 6.6 | 3.19 / 2.11 |
+| K1 scene 1632x1264 | 8156 | 1.06 | 3.10 | 19 / 28 | 2.0 | 10.1 | 1.48 / 1.30 |
+| regional 2048x1152 | 19509 | 2.10 | 3.37 | 16 / 28 | 3.5 | 7.3 | 1.69 / 2.24 |
+| face pass, 2 MP crop | 25104 | 2.61 | 3.16 | 15 / 28 | 4.4 | 0.0 | 1.43 / 2.86 |
+
+At 156 ms per block, every streamed block stalls a forward unless the block's compute takes as long, which only
+the face pass reaches. With a typical set (ReDiverse or the identity edit plus a 0.2 GiB character LoRA), about
+seven more blocks stay resident and the stall shrinks in proportion. At an estimated 28-37 s per scene request,
+the native path still undercuts ComfyUI-4070's 65 s and 86 s whole-prompt times for K1 (stage-0 goldens).
+Moving the card to an x16 slot would cut every stall and cold load by about four times.
 
 ### Stage 1. The scene (gen `generate` on `sickollie`)
 
@@ -337,7 +379,7 @@ Then: the 4070 tenant goes live (below); gen moves the scene step (one segment: 
 
 ### Stage 2. Regional keyframe (gen `regional`)
 
-D3 encode, edit-mode sequence, the 4B vision tower and grounded encode, identity edit folded, builder and V12
+D3 encode, edit-mode sequence, the 4B vision tower and grounded encode, identity edit as a branch, builder and V12
 caption as host code, D8, D9, D11's bilinear cover-resize, gen's in-graph crop. Gate: goldens for LF1 and LF2b at
 seeds 7 and 23 at 2048x1152, an ablation with routing off, H3 graph and canonical gates.
 
