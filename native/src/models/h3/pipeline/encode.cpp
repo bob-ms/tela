@@ -4,6 +4,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "engine/media.h"
+#include "models/common/vram.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
@@ -35,17 +36,6 @@ struct EncodeContext {
   bool capture_saliency = false;
   std::string_view picture_label;
 };
-
-bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
-  const os::HostMemInfo mem = os::host_mem_info();
-  const std::size_t avail = mem.effective_available_bytes();
-  const std::size_t headroom = os::host_pin_headroom_bytes();
-  if (mem.total_bytes > 0 && (next_stage_bytes > avail || headroom > avail - next_stage_bytes)) return true;
-  const std::size_t limit = os::host_pin_limit_bytes();
-  const std::size_t pinned = Pinned::total_pinned_bytes();
-  return limit < std::numeric_limits<std::size_t>::max() &&
-         (next_stage_bytes > limit || pinned > limit - next_stage_bytes);
-}
 
 struct ConditioningResult {
   const engine::Encoded* cached_encoded = nullptr;
@@ -509,6 +499,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
        .ref_tokens_mode = opts.codec_opsd.mode,
        .has_ref_mask = !opts.codec_opsd.ref_mask.empty(),
        .audio_mode = s.eff_pack.audio_mode,
+       .audio_window = s.eff_pack.audio_window,
        .sampler = s.eff_pack.sampler,
        .window_blend = opts.window_blend,
        .steps = steps});
@@ -527,18 +518,16 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   const bool use_dwd = !opts.dwd_adapter.empty();
   const bool need_image_dec = !use_dwd && s.geometry.video_t == 1 && !opts.image_vae.empty();
   const bool need_audio = s.geometry.has_any_audio() ||
-                          (s.eff_pack.audio_mode == engine::AudioMode::generate && s.geometry.audio_t > 0) ||
+                          (s.eff_pack.needs_audio_decode() && s.geometry.audio_t > 0) ||
                           (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
   codecs.check_required(need_video_enc, !use_dwd && !need_image_dec, need_image_dec, need_audio);
 
   ScopeGuard finish_codecs{[&] { codecs.finish_encode(); }};
-  const bool text_is_w4 = opts.text_precision == text_encoder::WeightPrecision::int4 ||
-                          opts.text_precision == text_encoder::WeightPrecision::w4a8 ||
-                          text_encoder::is_nvfp4_precision(opts.text_precision);
-  const std::size_t text_host_bytes = text_encoder::estimate_host_bytes(opts.text_encoder, opts.text_precision);
-  const std::size_t enc_host_need_bytes =
-      text_is_w4 ? text_host_bytes : std::min(text_host_bytes / 4, std::size_t(3) << 30);
-  if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(model, stream);
+  const std::size_t enc_need =
+      codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(opts.text_encoder, opts.text_precision);
+  if (enc_need > 0 &&
+      os::plan_host_tier(enc_need, enc_need, vram::probe_host_budget(opts.device)) != os::HostTier::host_pinned)
+    release_dit_host_pins(model, stream);
 
   const std::size_t eff_budget_bytes = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   const ConditioningResult cond = run_conditioning(opts, model, codecs, cache, stream, s, out);

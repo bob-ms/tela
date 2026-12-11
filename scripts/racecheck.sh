@@ -15,7 +15,13 @@ EOF
 BUILD_DIR=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --build-dir) BUILD_DIR="$2"; shift 2 ;;
+    --build-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --build-dir requires a directory argument" >&2
+        usage
+        exit 2
+      fi
+      BUILD_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
       if [[ -z "${BUILD_DIR}" ]]; then
@@ -73,6 +79,13 @@ TESTS=(
   "test_model_branch_heap"
   "test_kernels_linear_nvfp4"
   "test_kernels_attn_fp4"
+  "test_seedvr2_ops"
+  "test_seedvr2_color_fix"
+  "test_seedvr2_vae --fast"
+  "test_seedvr2_dit_and_graph"
+  "test_kernels_attn_window2d --fast"
+  "test_relayvsr_ops"
+  "test_relayvsr_dit_and_flash_vae"
 )
 
 START_S=$(date +%s.%N)

@@ -7,6 +7,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -15,6 +16,7 @@
 #include <functional>
 #include <iterator>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <vector>
@@ -603,6 +605,69 @@ void test_image_cancellation_and_failure() {
   require(parks.load() == 1, "running image cancellation parks VRAM before the next job starts");
 }
 
+void write_relayvsr_x2(const fs::path& path) {
+  constexpr std::int64_t dim = 128, text = 64, lq = 32;
+  const std::vector<std::pair<std::string, std::vector<std::int64_t>>> shapes = {
+      {"lq_proj_in.conv1.weight", {lq, 3 * 8 * 8, 1, 1}}, {"lq_proj_in.conv2.weight", {dim, lq, 3, 3}},
+      {"lq_proj_in.linear.weight", {dim, dim}},          {"positive_conditioning", {8, text}},
+      {"patch_embedding.weight", {dim, 48, 1, 2, 2}},     {"text_embedding.0.weight", {dim, text}},
+      {"time_embedding.0.weight", {dim, text}},          {"head.head.weight", {4 * 48, dim}},
+      {"blocks.0.self_attn.q.weight", {dim, dim}},       {"blocks.0.ffn.0.weight", {dim, dim}},
+  };
+  const auto bf16_bytes = [](const std::vector<std::int64_t>& shape) {
+    return std::size_t(std::accumulate(shape.begin(), shape.end(), std::int64_t{2}, std::multiplies<>()));
+  };
+  std::size_t largest = 0;
+  for (const auto& [name, shape] : shapes) largest = std::max(largest, bf16_bytes(shape));
+  const std::vector<std::byte> zeros(largest);
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  for (const auto& [name, shape] : shapes) tensors.push_back({name, {Dtype::bf16, shape, zeros.data(), bf16_bytes(shape)}});
+  write_safetensors(path, tensors);
+}
+
+void test_standalone_upscaler() {
+  RequestFixture f;
+  auto backend = f.krea_backend();
+  backend.allow_local_paths = true;
+  write_relayvsr_x2(f.tmp.dir / "diffusion_models" / "relayvsr_x2_lightx2v_int8_convrot.safetensors");
+  const auto image = f.tmp.dir / "still.png";
+  const auto video = f.tmp.dir / "clip.mp4";
+  std::ofstream(image) << 'I';
+  std::ofstream(video) << 'V';
+  std::vector<cli::RenderSpec> seen;
+  std::mutex seen_mu;
+  f.inspect = [&](const cli::RenderSpec& s) { std::lock_guard lk(seen_mu); seen.push_back(s); };
+  cli::HttpServer server(std::move(backend));
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+
+  const auto queue = [&](const char* endpoint, const Json& body) {
+    const auto r = http.Post(endpoint, body.dump(), "application/json");
+    require(r && r->status == 202, std::string(endpoint) + " queues a standalone upscale: " + (r ? r->body : ""));
+    return Json::parse(r->body)["id"].get<std::string>();
+  };
+  const auto img = queue(k_generate, {{"async", true}, {"refs", Json::array({image.string()})},
+                                      {"options", Json::array({"upscaler=relayvsr:x2"})}});
+  (void)poll(http, "/v1/images/" + img, "completed");
+  const auto vid = queue("/v1/videos", {{"input_reference", video.string()}, {"upscaler", "relayvsr"}});
+  (void)poll(http, "/v1/videos/" + vid, "completed");
+  {
+    std::lock_guard lk(seen_mu);
+    require(seen.size() == 2, "both standalone upscales render");
+    for (const auto& s : seen) {
+      require(s.model.empty() && s.prompt.empty() && s.refs.size() == 1, "standalone upscale keeps no model or prompt");
+      require(cli::find_option_value(s.options, "upscaler").starts_with("relayvsr"), "upscaler option reaches render");
+    }
+    require(seen[0].refs[0] == image.string() && seen[0].frames == 1, "async image upscales the local still");
+    require(seen[1].refs[0] == video.string(), "video upscales the local clip");
+  }
+
+  f.reject(http, {{"async", true}, {"refs", Json::array({image.string()})}}, "prompt", 400, k_generate);
+  f.reject(http, {{"model", "relayvsr_x2_lightx2v_int8_convrot"}, {"refs", Json::array({image.string()})}}, "model",
+           400, k_generate);
+  require(f.failures.empty(), f.failures);
+}
+
 }
 
 int main() {
@@ -615,5 +680,6 @@ int main() {
   const int reference = check::run("krea_serve face reference", test_face_reference);
   const int mask_options = check::run("krea_serve native face mask options", test_native_face_mask_options);
   const int mask_report = check::run("krea_serve native face mask report", test_native_face_mask_report);
-  return assets || regions || routing || characters || jobs || scene || reference || mask_options || mask_report;
+  const int upscaler = check::run("krea_serve standalone upscaler", test_standalone_upscaler);
+  return assets || regions || routing || characters || jobs || scene || reference || mask_options || mask_report || upscaler;
 }

@@ -47,9 +47,7 @@ Canvas canvas(int width, int height, int steps) {
   return {height, width, steps};
 }
 
-double elapsed_ms(Clock::time_point start) {
-  return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-}
+using engine::elapsed_ms;
 
 std::vector<float> noise(const std::filesystem::path& path, std::uint64_t seed, Canvas size) {
   if (!path.empty()) {

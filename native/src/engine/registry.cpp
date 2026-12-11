@@ -5,6 +5,8 @@
 #include "models/h3/refmod.h"
 #include "models/krea/pipeline.h"
 #include "models/qwen3vl/qwen3vl.h"
+#include "models/relayvsr/pipeline.h"
+#include "models/seedvr2/pipeline.h"
 
 #include <stdexcept>
 
@@ -28,6 +30,8 @@ std::span<const Family> builtin_families() {
   static const Family k_families[] = {
       models::h3::family(),
       models::krea::family(),
+      models::seedvr2::family(),
+      models::relayvsr::family(),
   };
   return k_families;
 }

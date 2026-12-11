@@ -2,9 +2,9 @@
 #include "serve/image_inputs.h"
 
 #include "engine/pipeline.h"
+#include "serve/auth.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -54,32 +54,6 @@ using serve_detail::send_json;
 using serve_detail::since_ms;
 
 constexpr std::size_t k_stream_chunk_bytes = 64u << 10;
-
-bool keys_match(std::string_view presented, std::string_view expected) noexcept {
-  volatile unsigned char diff = (presented.size() == expected.size()) ? 0 : 1;
-  for (std::size_t i = 0; i < expected.size(); ++i) {
-    const unsigned char e = static_cast<unsigned char>(expected[i]);
-    const unsigned char p = i < presented.size() ? static_cast<unsigned char>(presented[i]) : e;
-    diff = static_cast<unsigned char>(diff | static_cast<unsigned char>(p ^ e));
-  }
-  return diff == 0;
-}
-
-std::string_view presented_key(std::string_view x_api_key, std::string_view authorization) noexcept {
-  const std::string_view direct = parse::trim(x_api_key);
-  if (!direct.empty()) return direct;
-  const std::string_view auth = parse::trim(authorization);
-  static constexpr std::string_view k_scheme = "bearer";
-  if (auth.size() <= k_scheme.size()) return {};
-  for (std::size_t i = 0; i < k_scheme.size(); ++i)
-    if (static_cast<char>(std::tolower(static_cast<unsigned char>(auth[i]))) != k_scheme[i]) return {};
-  const std::string_view rest = auth.substr(k_scheme.size());
-  return (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) ? parse::trim(rest) : std::string_view{};
-}
-
-bool route_needs_auth(std::string_view path) noexcept {
-  return path.starts_with("/v1/") || path == "/free" || path == "/render";
-}
 
 nlohmann::json parse_json_object(std::string_view body) {
   nlohmann::json j;
@@ -183,8 +157,9 @@ bool attach_request_id(serve_detail::ServerCore& s, const httplib::Request& req,
 }
 
 bool authorize(const serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res, std::string_view path) {
-  if (s.backend.api_key.empty() || !route_needs_auth(path)) return true;
-  if (keys_match(presented_key(req.get_header_value("x-api-key"), req.get_header_value("Authorization")), s.backend.api_key))
+  if (s.backend.api_key.empty() || !auth::route_needs_key(path)) return true;
+  if (auth::keys_match(auth::presented_key(req.get_header_value("x-api-key"), req.get_header_value("Authorization")),
+                       s.backend.api_key))
     return true;
   res.set_header("WWW-Authenticate", "Bearer");
   send_json(res, 401, openai_error(401, "missing or invalid API key", std::nullopt, "invalid_api_key"));
@@ -201,6 +176,12 @@ const engine::Family* resolve_family_for(const serve_detail::ServerCore& s, std:
       for (const auto& family : fams)
         if (std::string_view(family.name) == spec->family) return &family;
   return fams.empty() ? nullptr : &fams[0];
+}
+
+void reject_upscaler_model(std::string_view id, const std::optional<engine::ModelSpec>& spec) {
+  if (spec && spec->is_upscaler)
+    throw BadRequest("'" + std::string(id) + "' is an upscaler — pass it via 'upscaler' instead of 'model'", "model", 400,
+                     "invalid_value");
 }
 
 const engine::Family* resolve_verified_model(const serve_detail::ServerCore& s, RenderSpec& spec,
@@ -223,6 +204,7 @@ const engine::Family* resolve_verified_model(const serve_detail::ServerCore& s, 
   }
   if (!path.empty()) {
     if (const auto p = probe_cached(path)) {
+      reject_upscaler_model(id, p->spec);
       spec.model = std::move(id);
       spec.resolved_model = std::move(path);
       if (out_spec) *out_spec = p->spec;
@@ -230,8 +212,11 @@ const engine::Family* resolve_verified_model(const serve_detail::ServerCore& s, 
     }
   } else if (s.backend.list_models) {
     if (const auto hit = find_model_entry(s.backend.list_models(), id)) {
-      spec.model = (*hit)["id"].get<std::string>();
-      if (out_spec && s.backend.resolve_spec) *out_spec = s.backend.resolve_spec(spec.model);
+      const std::string hit_id = (*hit)["id"].get<std::string>();
+      const auto hit_spec = s.backend.resolve_spec ? s.backend.resolve_spec(hit_id) : std::nullopt;
+      reject_upscaler_model(hit_id, hit_spec);
+      spec.model = hit_id;
+      if (out_spec) *out_spec = hit_spec;
       return resolve_family_for(s, spec.model);
     }
   }
@@ -250,6 +235,37 @@ const engine::Family* option_checkpoint_family(const RenderSpec& spec, const eng
     }
   }
   return fallback;
+}
+
+std::optional<engine::ModelSpec> probe_upscaler_opt_spec(const serve_detail::ServerCore& s,
+                                                         std::span<const std::string> opts) {
+  const std::string raw = find_option_value(opts, "upscaler");
+  const std::string low = ascii_lower(raw);
+  if (raw.empty() || low == "off" || low == "none") return std::nullopt;
+  try {
+    const engine::UpscalerSpec us = engine::parse_upscaler_spec("upscaler", raw);
+    const fs::path ckpt = engine::resolve_upscaler_path(us.checkpoint, active_roots(s));
+    if (const auto p = probe_cached(ckpt)) return p->spec;
+  } catch (...) {}
+  return std::nullopt;
+}
+
+bool validate_http_upscaler_and_prompt(const serve_detail::ServerCore& s, const RenderSpec& spec,
+                                       const std::optional<engine::ModelSpec>& mspec, const engine::Family* family,
+                                       bool has_prompt, bool is_video, bool is_json) {
+  const auto up_spec = probe_upscaler_opt_spec(s, spec.options);
+  const bool standalone_up = spec.model.empty() && up_spec.has_value();
+  const bool require_prompt = standalone_up ? up_spec->requires_prompt : (mspec ? mspec->requires_prompt : true);
+  if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family)) {
+    throw BadRequest(is_json ? "missing required string field 'prompt'" : "missing required field 'prompt'", "prompt");
+  }
+  if (up_spec) {
+    if (is_video && !up_spec->supports_video)
+      throw BadRequest("upscaler does not support multi-frame video output", "upscaler");
+    if (!is_video && !up_spec->supports_image)
+      throw BadRequest("upscaler does not support single-frame image output", "upscaler");
+  }
+  return standalone_up;
 }
 
 std::string take_json_geometry_dim(nlohmann::json& j, const char* key) {
@@ -359,12 +375,25 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
   const auto [free_mb, total_mb] = s.backend.vram_mb ? s.backend.vram_mb() : std::pair<std::uint64_t, std::uint64_t>{0, 0};
   const auto [queued, running] = s.count_active_jobs();
   const bool is_r = s.ready.load(std::memory_order_acquire) && !s.draining.load(std::memory_order_acquire);
+  const bool has_live = static_cast<bool>(s.backend.residency_status);
+  const engine::ResidencyStatus rs = has_live ? s.backend.residency_status() : engine::ResidencyStatus{};
+  const bool eff_preload = has_live ? (rs.has_aux_stages ? rs.aux_resident : false) : s.backend.preload_codecs;
   send_json(res, 200,
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
              {"ok", true}, {"ready", is_r}, {"version", H3_VERSION}, {"abi_version", h3_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
-             {"preload_codecs", s.backend.preload_codecs}, {"renders", s.renders.load(std::memory_order_relaxed)},
-             {"jobs_queued", queued}, {"jobs_in_progress", running}});
+             {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
+             {"jobs_queued", queued}, {"jobs_in_progress", running},
+             {"residency",
+              {{"has_aux_stages", rs.has_aux_stages},
+               {"preload_requested", has_live ? rs.preload_requested : s.backend.preload_codecs},
+               {"aux_resident", rs.aux_resident},
+               {"aux_tier", os::tier_name(rs.aux_tier)},
+               {"host_resident_bytes", rs.host_resident_bytes},
+               {"spill_bytes", rs.spill_bytes},
+               {"aux_evictions", rs.aux_evictions},
+               {"heap_parks", rs.heap_parks},
+               {"degraded_reason", rs.degraded_reason ? rs.degraded_reason : ""}}}});
 }
 
 void handle_metrics(serve_detail::ServerCore& s, httplib::Response& res) {
@@ -398,11 +427,12 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   std::string response_format = "b64_json", output_format = "png", mask_path;
   bool is_async = false, has_prompt = false;
   const engine::Family* family = nullptr;
+  std::optional<engine::ModelSpec> mspec;
 
   std::optional<std::string> size_val, width_val, height_val;
   if (req.is_multipart_form_data()) {
     if (!is_edit) throw BadRequest("multipart/form-data is only supported on /v1/images/edits");
-    family = resolve_verified_model(s, spec, resolver, req.form.get_field("model"));
+    family = resolve_verified_model(s, spec, resolver, req.form.get_field("model"), &mspec);
     for (const auto& [k, field] : req.form.fields) {
       const std::string norm = ascii_lower(k);
       if (norm == "model" || (!is_krea(family) && is_openai_ignored_image_key(norm))) continue;
@@ -435,9 +465,9 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     nlohmann::json j = parse_json_object(req.body);
     if (j.contains("model") && !j["model"].is_null()) {
       if (!j["model"].is_string()) throw BadRequest("'model' must be a string", "model");
-      family = resolve_verified_model(s, spec, resolver, j["model"].get<std::string>());
+      family = resolve_verified_model(s, spec, resolver, j["model"].get<std::string>(), &mspec);
       j.erase("model");
-    } else family = resolve_family_for(s, s.current_default_model());
+    } else { family = resolve_family_for(s, s.current_default_model()); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
 
     auto take_str = [&](const char* k, std::string& dst) {
       if (!j.contains(k) || j[k].is_null()) return;
@@ -490,12 +520,11 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     has_prompt = parse_spec_json(j, spec, SpecPolicy::http_upload, family, &resolver, false);
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
   }
-  family = option_checkpoint_family(spec, family);
+  family = option_checkpoint_family(spec, family, &mspec);
   const bool accepts_krea_fields = is_edit && is_krea(family);
   inputs.bind(spec, resolver, accepts_krea_fields, !mask_path.empty());
-  if (!has_prompt && spec.edits.regions.empty() && !has_prompt_source(spec.options, family))
-    throw BadRequest(req.is_multipart_form_data() ? "missing required field 'prompt'" :
-                     "missing required string field 'prompt'", "prompt");
+  (void)validate_http_upscaler_and_prompt(s, spec, mspec, family, has_prompt || !spec.edits.regions.empty(), false,
+                                          !req.is_multipart_form_data());
   if (is_edit && spec.refs.empty()) throw BadRequest("missing required 'image' input", "image");
 
   if (response_format != "b64_json" && response_format != "url")
@@ -564,6 +593,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   std::optional<engine::ModelSpec> mspec;
 
   std::optional<std::string> size_val, width_val, height_val;
+  bool standalone_up_vid = false;
   if (req.is_multipart_form_data()) {
     family = resolve_verified_model(s, rec->spec, resolver, req.form.get_field("model"), &mspec);
     bool has_prompt = false;
@@ -578,8 +608,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       else if (norm == "options" || norm == "options[]") apply_multipart_options(rec->spec, field.content, family, resolver);
       else apply_spec_field(rec->spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
     }
-    if (!has_prompt && !has_prompt_source(rec->spec.options, family))
-      throw BadRequest("missing required field 'prompt'", "prompt");
+    standalone_up_vid = validate_http_upscaler_and_prompt(s, rec->spec, mspec, family, has_prompt, true, false);
     apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
     for (const auto& [k, f] : req.form.files) {
       const std::string norm = ascii_lower(k);
@@ -600,13 +629,14 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       j.erase("input_reference");
     }
     extract_json_geometry(j, size_val, width_val, height_val);
-    parse_spec_json(j, rec->spec, SpecPolicy::http_upload, family, &resolver, true);
+    parse_spec_json(j, rec->spec, SpecPolicy::http_upload, family, &resolver, false);
+    standalone_up_vid = validate_http_upscaler_and_prompt(s, rec->spec, mspec, family, !rec->spec.prompt.empty(), true, true);
     apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
   }
 
   family = option_checkpoint_family(rec->spec, family, &mspec);
   const std::string def_model = s.current_default_model();
-  if (mspec && !mspec->supports_video)
+  if (!standalone_up_vid && mspec && !mspec->supports_video)
     throw BadRequest("model '" + (rec->spec.model.empty() ? def_model : rec->spec.model) + "' does not support video", "model");
   const double fps = (mspec && mspec->default_fps > 0.f) ? double(mspec->default_fps) : double(k_default_video_fps);
   if (rec->spec.frames == 0 && rec->spec.seconds) rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));

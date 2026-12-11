@@ -210,6 +210,29 @@ void apply_refmod(Options& options, std::string_view value, ParseState& state) {
   options.refmods.push_back(spec);
 }
 
+void apply_audio(Options& options, std::string_view key, std::string_view value) {
+  static constexpr std::pair<std::string_view, engine::AudioMode> k_audio[] = {
+      {"forced", engine::AudioMode::forced},
+      {"generate", engine::AudioMode::generate},
+      {"none", engine::AudioMode::none},
+  };
+  const std::string_view trimmed = trim(value);
+  const std::size_t colon = trimmed.find(':');
+  if (colon == std::string_view::npos) {
+    options.pack.audio_mode = named(key, value, k_audio, ascii_lower(trimmed));
+    options.pack.audio_window = {};
+    options.has_explicit_audio_mode = true;
+    return;
+  }
+  const engine::AudioMode mode = named(key, value, k_audio, ascii_lower(trimmed.substr(0, colon)));
+  if (mode != engine::AudioMode::forced)
+    fail(key, value, "audio window is only valid with forced audio (use forced:START-END or <path>:START-END)");
+  const parse::TimeWindowMs win = parse::time_window_ms(key, value, trimmed.substr(colon + 1));
+  options.pack.audio_mode = engine::AudioMode::forced;
+  options.pack.audio_window = {win.start_ms, win.end_ms};
+  options.has_explicit_audio_mode = true;
+}
+
 bool apply_h3_only_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (key == "video-vae") {
     set_path(options.video_vae, key, value);
@@ -244,13 +267,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "window-blend") {
     apply_window_blend(options, key, value);
   } else if (key == "audio") {
-    static constexpr std::pair<std::string_view, engine::AudioMode> k_audio[] = {
-        {"forced", engine::AudioMode::forced},
-        {"generate", engine::AudioMode::generate},
-        {"none", engine::AudioMode::none},
-    };
-    options.pack.audio_mode = named(key, value, k_audio, ascii_lower(value));
-    options.has_explicit_audio_mode = true;
+    apply_audio(options, key, value);
   } else if (key == "knots") {
     options.pack.knots = parse_knots(key, value);
     options.steps = 0, state.has_knots = true;
@@ -444,6 +461,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"step-cache-thresh", K::number, H::allow},
       {"step-cache-alpha", K::number, H::allow},
       {"qkv-chunk", K::text, H::deny},
+      {"swiglu-quant", K::flag, H::allow},
       {"reuse-schedule", K::text, H::allow},
       {"reuse", K::flag, H::allow},
       {"reuse-blocks", K::integer, H::allow},
@@ -557,6 +575,7 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .text_precision = o.text_precision,
       .vram_budget = o.vram_budget_bytes,
       .is_preload_codecs = o.is_preload_codecs,
+      .device = o.device,
       .spill_dir = o.spill_dir,
       .prompt_dir = refmod_only ? std::filesystem::path{} : (parse::default_cache_dir() / "prompts"),
   };
