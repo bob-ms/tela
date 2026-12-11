@@ -605,10 +605,11 @@ void test_image_cancellation_and_failure() {
   require(parks.load() == 1, "running image cancellation parks VRAM before the next job starts");
 }
 
-void write_relayvsr_x2(const fs::path& path) {
+void write_relayvsr(const fs::path& path, std::int64_t factor) {
   constexpr std::int64_t dim = 128, text = 64, lq = 32;
+  const std::int64_t unshuffle = 4 * factor;
   const std::vector<std::pair<std::string, std::vector<std::int64_t>>> shapes = {
-      {"lq_proj_in.conv1.weight", {lq, 3 * 8 * 8, 1, 1}}, {"lq_proj_in.conv2.weight", {dim, lq, 3, 3}},
+      {"lq_proj_in.conv1.weight", {lq, 3 * unshuffle * unshuffle, 1, 1}}, {"lq_proj_in.conv2.weight", {dim, lq, 3, 3}},
       {"lq_proj_in.linear.weight", {dim, dim}},          {"positive_conditioning", {8, text}},
       {"patch_embedding.weight", {dim, 48, 1, 2, 2}},     {"text_embedding.0.weight", {dim, text}},
       {"time_embedding.0.weight", {dim, text}},          {"head.head.weight", {4 * 48, dim}},
@@ -629,7 +630,8 @@ void test_standalone_upscaler() {
   RequestFixture f;
   auto backend = f.krea_backend();
   backend.allow_local_paths = true;
-  write_relayvsr_x2(f.tmp.dir / "diffusion_models" / "relayvsr_x2_lightx2v_int8_convrot.safetensors");
+  write_relayvsr(f.tmp.dir / "diffusion_models" / "relayvsr_x2_lightx2v_int8_convrot.safetensors", 2);
+  write_relayvsr(f.tmp.dir / "diffusion_models" / "relayvsr_x4_int8_convrot.safetensors", 4);
   const auto image = f.tmp.dir / "still.png";
   const auto video = f.tmp.dir / "clip.mp4";
   std::ofstream(image) << 'I';
@@ -663,6 +665,8 @@ void test_standalone_upscaler() {
   }
 
   f.reject(http, {{"async", true}, {"refs", Json::array({image.string()})}}, "prompt", 400, k_generate);
+  f.reject(http, {{"async", true}, {"refs", Json::array({image.string()})}, {"upscaler", "relayvsr-x4"}}, "upscaler",
+           400, k_generate);
   f.reject(http, {{"model", "relayvsr_x2_lightx2v_int8_convrot"}, {"refs", Json::array({image.string()})}}, "model",
            400, k_generate);
   require(f.failures.empty(), f.failures);

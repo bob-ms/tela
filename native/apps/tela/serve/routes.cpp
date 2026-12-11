@@ -237,8 +237,10 @@ const engine::Family* option_checkpoint_family(const RenderSpec& spec, const eng
   return fallback;
 }
 
+// A standalone upscale has nothing else to run, so an upscaler that fails to resolve or probe is the
+// request's error; chained behind a model, the render reports it instead.
 std::optional<engine::ModelSpec> probe_upscaler_opt_spec(const serve_detail::ServerCore& s,
-                                                         std::span<const std::string> opts) {
+                                                         std::span<const std::string> opts, bool standalone) {
   const std::string raw = find_option_value(opts, "upscaler");
   const std::string low = ascii_lower(raw);
   if (raw.empty() || low == "off" || low == "none") return std::nullopt;
@@ -246,14 +248,19 @@ std::optional<engine::ModelSpec> probe_upscaler_opt_spec(const serve_detail::Ser
     const engine::UpscalerSpec us = engine::parse_upscaler_spec("upscaler", raw);
     const fs::path ckpt = engine::resolve_upscaler_path(us.checkpoint, active_roots(s));
     if (const auto p = probe_cached(ckpt)) return p->spec;
-  } catch (...) {}
+    if (standalone) throw BadRequest("'" + raw + "' is not a supported upscaler checkpoint", "upscaler");
+  } catch (const BadRequest&) {
+    throw;
+  } catch (const std::exception& e) {
+    if (standalone) throw BadRequest(e.what(), "upscaler");
+  }
   return std::nullopt;
 }
 
 bool validate_http_upscaler_and_prompt(const serve_detail::ServerCore& s, const RenderSpec& spec,
                                        const std::optional<engine::ModelSpec>& mspec, const engine::Family* family,
                                        bool has_prompt, bool is_video, bool is_json) {
-  const auto up_spec = probe_upscaler_opt_spec(s, spec.options);
+  const auto up_spec = probe_upscaler_opt_spec(s, spec.options, spec.model.empty());
   const bool standalone_up = spec.model.empty() && up_spec.has_value();
   const bool require_prompt = standalone_up ? up_spec->requires_prompt : (mspec ? mspec->requires_prompt : true);
   if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family)) {
