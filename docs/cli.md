@@ -575,12 +575,17 @@ slots. Only active characters without a supplied mask use the generated masks.
 | `maxMp` | Number 0.1–16; caps the upscaled crop area in millions of pixels | 2 |
 | `allowFewer` | Boolean; skip missing faces rather than fail the pass | `false` |
 | `regions` | One normalized `[x0,y0,x1,y1]` box per character, in character order | None |
+| `forced` | With `regions`: one normalized `[x0,y0,x1,y1]` box or `null` per character, in character order; a box at least 16 px on each side | None |
 
 With regions, a face center must lie inside its character's box. Tela chooses the closest
 one-to-one assignment by total distance and rejects an ambiguous match. With `allowFewer`, a
 region with no candidate stays empty, or, without regions, detected faces fill slots from the
 left. Small background faces are discarded. Additional foreground faces not selected by a
-region are counted; without regions they still cause a face-count error. Masks generated for
+region are counted; without regions they still cause a face-count error. A `forced` box is its
+character's face as drawn: tela crops exactly it, whether the detector finds a face there or not,
+and a detected face centred inside it is neither extra nor a candidate for another character. The
+characters with `null` are matched to the remaining faces by their regions as above, and
+detection is skipped when every character has a box. Masks generated for
 two faces never overlap. Unknown fields or inapplicable `face_masks` return HTTP 400; face-count
 errors name the requested count, found count, and the detected boxes.
 
@@ -801,7 +806,7 @@ Pass indexed inputs as JSON keys `"image[0]"`, `"image[1]"`, … or multipart fi
 - `crop`: columns to remove from **each** side after decoding, default `0`. A nonzero crop requires explicit dimensions (`size` or `width`/`height`). Crop is a non-negative integer with `2*crop < width`.
 - `routing`: boolean, default `false`. Masks still apply when routing is off.
 - `characters`: one or two character entries for a [face pass](#face-pass-http). Put the completed keyframe at `image[0]`. `ref` and a supplied `mask` are distinct positive indices into the indexed images. A supplied `box` is `{x,y,w,h}` in keyframe pixels; the mask image must be exactly `w × h`. Its red channel is the blend weight (`0` preserves the keyframe; `255` uses the edited crop). `strength` is in `[0,2]`, and `denoise` is in `[0,1]`. Omit `mask` and `box` for native detection. A zero-denoise slot skips rendering. Do not combine face passes with regional edits or a nonzero `crop`. The result preserves keyframe dimensions.
-- `face_masks`: optional native mask options (`mask`, `target`, `maxMp`, `allowFewer`, `regions`). Use only on a Krea face pass without supplied masks. Read `faceCount`, `faceSlots`, and `extraFaces` from the completed response when detection ran.
+- `face_masks`: optional native mask options (`mask`, `target`, `maxMp`, `allowFewer`, `regions`, `forced`). Use only on a Krea face pass without supplied masks. Read `faceCount`, `faceSlots`, and `extraFaces` from the completed response when detection ran.
 
 Unknown fields in the edit schema are refused. Validation errors return HTTP `400` with an `error.param` such as `regions[0].box.w`.
 

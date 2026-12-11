@@ -116,7 +116,7 @@ Character character(const Fields& slot, std::size_t images, std::set<std::size_t
 }
 
 FaceMaskOptions face_masks(const Fields& fields, std::span<const Character> characters) {
-  fields.object({"mask", "target", "maxMp", "allowFewer", "regions"});
+  fields.object({"mask", "target", "maxMp", "allowFewer", "regions", "forced"});
   if (characters.empty() || std::ranges::any_of(characters, [](const Character& ch) { return ch.mask.has_value(); }))
     invalid(fields.path, "requires a face pass without supplied masks");
   FaceMaskOptions options;
@@ -148,6 +148,23 @@ FaceMaskOptions face_masks(const Fields& fields, std::span<const Character> char
       const FaceRegion b{box.at(0).number(1), box.at(1).number(1), box.at(2).number(1), box.at(3).number(1)};
       if (b.x0 > b.x1 || b.y0 > b.y1) invalid(box.path, "must have ordered corners");
       options.regions.push_back(b);
+    }
+  }
+  if (fields.value.contains("forced")) {
+    const auto forced = fields.at("forced");
+    if (options.regions.empty()) invalid(forced.path, "requires regions");
+    if (!forced.value.is_array() || forced.value.size() != characters.size())
+      invalid(forced.path, "must have one normalized [x0, y0, x1, y1] or null per character");
+    for (std::size_t i = 0; i < characters.size(); ++i) {
+      const auto box = forced.at(i);
+      if (box.value.is_null()) {
+        options.forced.emplace_back();
+        continue;
+      }
+      if (!box.value.is_array() || box.value.size() != 4) invalid(box.path, "must be [x0, y0, x1, y1] or null");
+      const FaceRegion b{box.at(0).number(1), box.at(1).number(1), box.at(2).number(1), box.at(3).number(1)};
+      if (b.x0 >= b.x1 || b.y0 >= b.y1) invalid(box.path, "must have ordered corners");
+      options.forced.push_back(b);
     }
   }
   return options;

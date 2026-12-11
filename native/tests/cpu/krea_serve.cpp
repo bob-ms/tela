@@ -396,15 +396,17 @@ void test_native_face_mask_options() {
     require(s.edits.face_masks.has_value(), "pass native mask options to rendering");
     const auto& mask = *s.edits.face_masks;
     require(mask.allow_fewer && mask.mode == engine::FaceMaskMode::ellipse && mask.target == 512 && mask.max_mp == 1.5 &&
-                mask.regions == std::vector<engine::FaceRegion>{{.5, 0, 1, 1}, {0, 0, .5, 1}},
-            "native mask options preserve character order and sidecar settings");
+                mask.regions == std::vector<engine::FaceRegion>{{.5, 0, 1, 1}, {0, 0, .5, 1}} &&
+                mask.forced == std::vector<std::optional<engine::FaceRegion>>{std::nullopt, engine::FaceRegion{.125, .25, .375, .75}},
+            "native mask options preserve character order, forced boxes and sidecar settings");
   };
   cli::HttpServer server(f.krea_backend());
   server.start();
   httplib::Client http("127.0.0.1", server.port());
   auto j = face_request();
   const auto options = Json{{"mask", "ellipse"}, {"allowFewer", true}, {"target", 512}, {"maxMp", 1.5},
-                            {"regions", {{.5, 0, 1, 1}, {0, 0, .5, 1}}}};
+                            {"regions", {{.5, 0, 1, 1}, {0, 0, .5, 1}}},
+                            {"forced", {nullptr, {.125, .25, .375, .75}}}};
   j["face_masks"] = options;
   f.accept(http, j, "\n\n\nABC");
   const auto reject = [&](std::string_view key, const Json& value) {
@@ -417,10 +419,19 @@ void test_native_face_mask_options() {
   reject("maxMp", 0);
   reject("mask", "none");
   reject("regions", {{0, 0, 1, 1}});
+  reject("forced", {nullptr});
   reject("extraFaces", 1);
   auto invalid = j;
   invalid["face_masks"]["regions"][0] = {1, 0, .5, 1};
   f.reject(http, invalid, "face_masks.regions[0]");
+  invalid = j;
+  invalid["face_masks"]["forced"][0] = {.1, .1, .1, .5};
+  f.reject(http, invalid, "face_masks.forced[0]");
+  invalid["face_masks"]["forced"][0] = {.1, .1, .5};
+  f.reject(http, invalid, "face_masks.forced[0]");
+  invalid = j;
+  invalid["face_masks"].erase("regions");
+  f.reject(http, invalid, "face_masks.forced");
   invalid = j;
   invalid["image[3]"] = "data:image/png;base64,RA==";
   invalid["characters"][1]["mask"] = 3;

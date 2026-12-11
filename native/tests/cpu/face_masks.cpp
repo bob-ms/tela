@@ -100,6 +100,46 @@ void measures_region_distance_in_normalized_coordinates() {
                  "do not measure distance in pixels on a non-square frame");
 }
 
+constexpr h3::engine::FaceRegion k_drawn_left{.125, .25, .375, .75};
+constexpr Box k_drawn_left_box{32, 64, 96, 192};
+
+void crops_a_forced_box_as_drawn_where_nothing_is_detected() {
+  const auto result = select({}, 2, k_square, {.allow_fewer = true, .regions = {k_left_region, k_right_region},
+                                               .forced = {k_drawn_left, std::nullopt}});
+  check::require(result.slots == std::vector<std::optional<Box>>{k_drawn_left_box, std::nullopt} && result.extra_faces == 0,
+                 "a forced box is its character's face and the unforced character may stay empty");
+}
+
+void takes_the_detected_face_under_a_forced_box_out_of_the_matching() {
+  constexpr Box boxes[]{{40, 100, 80, 150}, k_right_region_face};
+  const auto result = select(boxes, 2, k_square, {.regions = {{0, 0, 1, 1}, {0, 0, 1, 1}}, .forced = {k_drawn_left, std::nullopt}});
+  check::require(result.slots == std::vector<std::optional<Box>>{k_drawn_left_box, k_right_region_face} && result.extra_faces == 0,
+                 "the face under the forced box is neither an extra nor the other character's");
+}
+
+void matches_the_unforced_character_by_its_region_and_counts_extras() {
+  constexpr Box boxes[]{k_left_region_face, k_right_region_face};
+  const auto result = select(boxes, 2, k_square, {.regions = {k_left_region, k_right_region},
+                                                  .forced = {std::nullopt, h3::engine::FaceRegion{.5, .75, .75, 1}}});
+  check::require(result.slots == std::vector<std::optional<Box>>{k_left_region_face, Box{128, 192, 192, 256}} &&
+                     result.extra_faces == 1,
+                 "the unforced character keeps its own region's face, and a face under no forced box is an extra");
+}
+
+void refuses_a_missing_unforced_face_without_allow_fewer() {
+  const auto error = check::error_of([&] {
+    select({}, 2, k_square, {.regions = {k_left_region, k_right_region}, .forced = {k_drawn_left, std::nullopt}});
+  });
+  check::require(error == "BobmsFaceMasks expected 1 faces, found 0: boxes []", "the other character still needs a face: " + error);
+}
+
+void refuses_a_tiny_forced_box() {
+  const auto error = check::error_of([&] {
+    select({}, 1, k_square, {.regions = {k_left_region}, .forced = {h3::engine::FaceRegion{.1, .1, .15, .5}}});
+  });
+  check::require(error == "Forced face boxes must be at least 16 px on each side", "tiny forced box: " + error);
+}
+
 void makes_masks_exclusive_at_the_seam() {
   constexpr h3::media::ImageSize frame{170, 190};
   constexpr h3::engine::PixelBox full{0, 0, frame.w, frame.h};
@@ -208,6 +248,11 @@ int main() {
   status |= check::run("face masks / regions minimize joint distance", minimizes_joint_region_distance);
   status |= check::run("face masks / regions reject ambiguity", refuses_nearly_tied_regions);
   status |= check::run("face masks / regions normalize distance", measures_region_distance_in_normalized_coordinates);
+  status |= check::run("face masks / forced box crops as drawn", crops_a_forced_box_as_drawn_where_nothing_is_detected);
+  status |= check::run("face masks / forced box takes its face out of the matching", takes_the_detected_face_under_a_forced_box_out_of_the_matching);
+  status |= check::run("face masks / forced box leaves the other to its region", matches_the_unforced_character_by_its_region_and_counts_extras);
+  status |= check::run("face masks / forced box still needs the other face", refuses_a_missing_unforced_face_without_allow_fewer);
+  status |= check::run("face masks / forced box refuses a tiny box", refuses_a_tiny_forced_box);
   status |= check::run("face masks / separate overlap with seam feather", makes_masks_exclusive_at_the_seam);
   status |= check::run("face masks / protect parser feature hull", protects_tilted_parser_features);
   status |= check::run("face masks / parser RGB8 antialias", resizes_parser_rgb);

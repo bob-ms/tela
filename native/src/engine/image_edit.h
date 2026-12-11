@@ -38,6 +38,7 @@ struct FaceMaskOptions {
   double max_mp = 2.0;
   bool allow_fewer = false;
   std::vector<FaceRegion> regions;
+  std::vector<std::optional<FaceRegion>> forced;
 };
 
 struct FaceMaskReport {

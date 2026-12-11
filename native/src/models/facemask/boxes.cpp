@@ -12,6 +12,7 @@ namespace h3::models::facemask {
 namespace {
 
 constexpr int k_bystander_ratio = 4;
+constexpr double k_min_forced_side = 16.;
 
 double area(Box box) {
   return std::max(0., box.x1 - box.x0) * std::max(0., box.y1 - box.y0);
@@ -81,6 +82,48 @@ Selection assign(std::span<const Box> boxes, media::ImageSize frame, const engin
   return result;
 }
 
+Box drawn(engine::FaceRegion region, media::ImageSize frame) {
+  return {region.x0 * frame.w, region.y0 * frame.h, region.x1 * frame.w, region.y1 * frame.h};
+}
+
+bool centred_in(Box face, Box frame) {
+  const double x = (face.x0 + face.x1) / 2., y = (face.y0 + face.y1) / 2.;
+  return frame.x0 <= x && x <= frame.x1 && frame.y0 <= y && y <= frame.y1;
+}
+
+// A forced box is its character's face as drawn. The detected faces centred in one are that face, so they are neither
+// extras nor candidates for another character; the characters without one are matched to the rest by their regions.
+Selection select_forced(std::span<const Box> boxes, int count, media::ImageSize frame,
+                        const engine::FaceMaskOptions& options) {
+  const auto wanted = std::size_t(count);
+  if (options.regions.size() != wanted || options.forced.size() != wanted || frame.w <= 0 || frame.h <= 0)
+    throw std::runtime_error("Forced face boxes require regions, a box or null per character and valid frame dimensions");
+  Selection result{std::vector<std::optional<Box>>(wanted)};
+  engine::FaceMaskOptions rest{.allow_fewer = options.allow_fewer};
+  std::vector<std::size_t> open;
+  for (std::size_t slot = 0; slot < wanted; ++slot) {
+    if (!options.forced[slot]) {
+      open.push_back(slot);
+      rest.regions.push_back(options.regions[slot]);
+      continue;
+    }
+    const auto box = drawn(*options.forced[slot], frame);
+    if (std::min(box.x1 - box.x0, box.y1 - box.y0) < k_min_forced_side)
+      throw std::runtime_error(std::format("Forced face boxes must be at least {} px on each side", int(k_min_forced_side)));
+    result.slots[slot] = box;
+  }
+  if (open.empty()) return result;
+  std::vector<Box> undrawn;
+  for (const auto& face : boxes) {
+    const bool under_forced_box = std::ranges::any_of(result.slots, [&](const auto& slot) { return slot && centred_in(face, *slot); });
+    if (!under_forced_box) undrawn.push_back(face);
+  }
+  const auto found = select(undrawn, int(open.size()), frame, rest);
+  for (std::size_t i = 0; i < open.size(); ++i) result.slots[open[i]] = found.slots[i];
+  result.extra_faces = found.extra_faces;
+  return result;
+}
+
 }
 
 Selection select(std::span<const Box> boxes, int count, media::ImageSize frame, const engine::FaceMaskOptions& options) {
@@ -91,6 +134,7 @@ Selection select(std::span<const Box> boxes, int count, media::ImageSize frame, 
       throw std::runtime_error("Face masks received an invalid face box");
     }
   }
+  if (!options.forced.empty()) return select_forced(boxes, count, frame, options);
   const auto wanted = std::size_t(count);
   const bool by_region = !options.regions.empty();
   if (by_region && (options.regions.size() != wanted || frame.w <= 0 || frame.h <= 0))
