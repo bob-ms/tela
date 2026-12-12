@@ -7,9 +7,9 @@
 #include <string>
 #include <vector>
 
-namespace h3::text_encoder { class Tokenizer; }
+namespace tela::text_encoder { class Tokenizer; }
 
-namespace h3::models::krea::regional {
+namespace tela::models::krea::regional {
 
 struct Span { int begin, end; };
 

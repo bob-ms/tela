@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace h3::gpu {
+namespace tela::gpu {
 
 class Stream {
  public:
@@ -118,6 +118,12 @@ class Event {
  private:
   cudaEvent_t event_ = nullptr;
 };
+
+inline void sync_download(const Event& ev) { ev.sync(); }
+inline void sync_stage(const Event& ev) { ev.sync(); }
+inline void sync_setup(const Event& ev) { ev.sync(); }
+inline void sync_diagnostic(const Event& ev) { ev.sync(); }
+inline void drain_teardown(const Event& ev) noexcept { ev.sync_nothrow(); }
 
 class StreamSyncGuard {
  public:

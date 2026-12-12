@@ -18,7 +18,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 inline constexpr std::string_view k_text_nvfp4_awq_file = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
 inline constexpr std::string_view k_text_nvfp4_file = "qwen3vl_32b_minimax_h3_nvfp4.safetensors";
@@ -29,6 +29,25 @@ inline constexpr std::string_view k_vae_fp16_file = "minimax_h3_video_vae_fp16.s
 inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
 inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
 inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
+
+inline constexpr dial::Schema k_h3_dial_schema{
+    .hidden = hidden, .model_family = k_dial_family, .shift_names = k_dial_shift_names, .bias_names = k_dial_bias_names};
+
+struct LatentUpscalerSpec {
+  std::filesystem::path checkpoint;
+  enum class Mode : std::uint8_t { upscale_only, split, refine };
+  Mode mode = Mode::upscale_only;
+  int stage1_steps = 0;
+  int stage2_steps = 0;
+  float split_sigma = 0.f;
+  float denoise = 0.f;
+  float scale = 2.0f;
+  int width = 0, height = 0;
+  bool active() const noexcept { return !checkpoint.empty(); }
+  bool operator==(const LatentUpscalerSpec&) const = default;
+};
+
+using LatentUpscaleMode = LatentUpscalerSpec::Mode;
 
 struct Options : engine::Options {
   Options() {
@@ -41,6 +60,8 @@ struct Options : engine::Options {
   std::filesystem::path image_vae = "auto";
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";
   std::vector<refmod::Spec> refmods;
+  std::vector<float> dial_condition_bias;
+  std::string dial_bias_key;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
@@ -49,6 +70,8 @@ struct Options : engine::Options {
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
+  LatentUpscalerSpec latent_upscaler;
+  int stop_after_step = 0;
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
@@ -89,11 +112,13 @@ inline std::filesystem::path find_default_image_vae(const std::filesystem::path&
 }
 
 std::span<const engine::OptionDef> option_defs() noexcept;
-Options parse(const engine::Options& common);
+LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value);
+Options parse(const engine::Options& common, bool dedupe_loras = true);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 
 const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio);
-void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae);
+void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae,
+                       bool emit_log = true);
 engine::CodecPaths make_codec_paths(const Options& opts, bool refmod_only = false);
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options);

@@ -1,13 +1,13 @@
 #include "engine/banner.h"
 
 #include "core/os.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 
-#include <array>
 #include <format>
 #include <string_view>
+#include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 namespace {
 
 constexpr int k_label_width = 9;
@@ -81,14 +81,15 @@ std::string banner(const Banner& b) {
       std::format("{} of {} in use{}arena {}", gb(b.peak_bytes), gb(b.vram_bytes), sep, gb(b.arena_bytes));
   const std::string license = std::format("BUSL-1.1 (free < $1M){}enterprise@scrapegraphai.com", sep);
 
-  const std::array<std::pair<std::string_view, std::string>, 6> fields = {{
-      {"gpu", gpu},
-      {"weights", weights},
-      {"LoRAs", loras},
-      {"attention", attention},
-      {"memory", memory},
-      {"license", license},
-  }};
+  std::vector<std::pair<std::string_view, std::string>> fields;
+  fields.reserve(7);
+  fields.emplace_back("gpu", gpu);
+  if (!b.preset.empty()) fields.emplace_back("preset", b.preset);
+  fields.emplace_back("weights", weights);
+  fields.emplace_back("LoRAs", loras);
+  fields.emplace_back("attention", attention);
+  fields.emplace_back("memory", memory);
+  fields.emplace_back("license", license);
 
   constexpr std::string_view k_blank = "               ";
   auto gutter = [&](int row) -> std::string {
@@ -99,9 +100,9 @@ std::string banner(const Banner& b) {
   std::string text;
   if (b.is_colour) {
     text += std::format("{}{}sfumato \xc2\xb7 tela v{}{}  {}ready in {:.1f} s{}\n",
-                        gutter(0), palette::bone_bold, H3_VERSION, palette::reset, palette::smoke400, b.ready_s, palette::reset);
+                        gutter(0), palette::bone_bold, TELA_VERSION, palette::reset, palette::smoke400, b.ready_s, palette::reset);
   } else {
-    text += std::format("{}sfumato - tela v{}  ready in {:.1f} s\n", gutter(0), H3_VERSION, b.ready_s);
+    text += std::format("{}sfumato - tela v{}  ready in {:.1f} s\n", gutter(0), TELA_VERSION, b.ready_s);
   }
 
   for (std::size_t i = 0; i < fields.size(); ++i) {

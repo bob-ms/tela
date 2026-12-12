@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 namespace {
 
 using engine::PixelBox;

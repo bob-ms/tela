@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 namespace {
@@ -86,7 +86,7 @@ int main() {
       engine::PackSettings fl_s;
       fl_s.knots = {1.f, 0.5f, 0.f};
       fl_s.audio_mode = engine::AudioMode::generate;
-      h3_inputs fl_in{};
+      tela_inputs fl_in{};
       fl_in.width = k_w, fl_in.height = k_h, fl_in.frames = k_f, fl_in.seed = 7, fl_in.prompt = "fl2va req";
       engine::Encoded enc;
       enc.prompt.tags.assign(k_text, 1);
@@ -106,7 +106,7 @@ int main() {
       enc.keyframes = {{0, z0, 1, k_lh, k_lw}};
       enc.prompt_neg.tags.assign(6, 1);
       enc.prompt_neg.states.resize(std::size_t(6) * model::text_dim);
-      h3_inputs fl_cfg = fl_in;
+      tela_inputs fl_cfg = fl_in;
       fl_cfg.cfg_scale = 2.0f;
       const model::Request kf_req = engine::pack(enc, fl_cfg, fl_s);
       engine::request::write(kf_req, written_file);
@@ -130,7 +130,7 @@ int main() {
 
     {
       float audio_dummy = 0.f;
-      h3_inputs syn_in{};
+      tela_inputs syn_in{};
       syn_in.guide_frames = 22, syn_in.guide_width = 64, syn_in.guide_height = 64, syn_in.guide_fps = 24.f;
       syn_in.sheet_width = 64, syn_in.sheet_height = 64;
       syn_in.width = 64, syn_in.height = 64, syn_in.frames = 22;
@@ -160,6 +160,20 @@ int main() {
       unmasked.mask_video.clear();
       engine::request::write(unmasked, written_file);
       check::require(same(engine::request::read(written_file), unmasked), "empty mask_video round-trips as empty");
+
+      model::Request controlled = syn_req;
+      controlled.control_latent.assign(controlled.video.size(), 0.25f);
+      controlled.control = {.strength = 1.5f, .start = 0.1f, .end = 0.75f};
+      engine::request::write(controlled, written_file);
+      const model::Request controlled_back = engine::request::read(written_file);
+      check::require(same(controlled_back, controlled) && controlled_back.control_latent == controlled.control_latent &&
+                         controlled_back.control == controlled.control,
+                     "control_latent and its schedule round-trip");
+      model::Request short_control = controlled;
+      short_control.control_latent.pop_back();
+      check::require(check::error_of([&] { engine::request::write(short_control, written_file); }).find("control_latent") !=
+                         std::string::npos,
+                     "a control_latent that does not match the video latent is rejected");
 
       const Safetensors original(base_file);
       for (const std::string& name : original.names()) {

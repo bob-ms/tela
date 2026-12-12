@@ -29,7 +29,7 @@ void expect_torch_bits(const Fixture& fixture) {
   static_assert(std::endian::native == std::endian::little);
   const auto label = "seed " + std::to_string(fixture.seed) + ", shape " + fixture.shape;
   std::vector<float> noise(fixture.elems);
-  h3::torch_randn::fill(noise, fixture.seed);
+  tela::torch_randn::fill(noise, fixture.seed);
 
   const auto samples = std::min(noise.size(), fixture.edges.size());
   for (std::size_t i = 0; i < samples; ++i) {
@@ -37,7 +37,7 @@ void expect_torch_bits(const Fixture& fixture) {
     check::require(std::bit_cast<std::uint32_t>(noise[index]) == fixture.edges[i],
                    label + ": bit mismatch at element " + std::to_string(index));
   }
-  check::require(h3::Sha256::hex_of(noise.data(), noise.size() * sizeof(float)) == fixture.sha256,
+  check::require(tela::Sha256::hex_of(noise.data(), noise.size() * sizeof(float)) == fixture.sha256,
                  label + ": full tensor SHA-256 mismatch");
 }
 

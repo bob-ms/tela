@@ -4,7 +4,7 @@
 
 #include <algorithm>
 
-namespace h3::models::krea::face {
+namespace tela::models::krea::face {
 
 Masks masks(media::Rgb8View frame, int count, const engine::FaceMaskOptions& options,
             const facemask::Assets& assets, facemask::Execution run) {

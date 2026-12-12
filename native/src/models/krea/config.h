@@ -1,6 +1,6 @@
 #pragma once
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 
 struct Config {
   static constexpr int width = 6144;

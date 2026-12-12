@@ -21,7 +21,7 @@
 namespace {
 
 namespace fs = std::filesystem;
-namespace krea = h3::models::krea;
+namespace krea = tela::models::krea;
 using Clock = std::chrono::steady_clock;
 using BF16 = __nv_bfloat16;
 using Json = nlohmann::json;
@@ -82,16 +82,16 @@ double ms(Clock::time_point since) { return std::chrono::duration<double, std::m
 
 constexpr int k_steps = krea::Config::scene_steps;
 
-float time(const h3::Safetensors& file) {
-  h3::expect_tensor(file, "timestep", h3::Dtype::f32, {1});
-  h3::expect_tensor(file, "sigma", h3::Dtype::f32, {1});
-  const float timestep = h3::read_as<float>(file, "timestep").front();
-  check::require(timestep == h3::read_as<float>(file, "sigma").front(), "scene sigma differs from DiT timestep");
+float time(const tela::Safetensors& file) {
+  tela::expect_tensor(file, "timestep", tela::Dtype::f32, {1});
+  tela::expect_tensor(file, "sigma", tela::Dtype::f32, {1});
+  const float timestep = tela::read_as<float>(file, "timestep").front();
+  check::require(timestep == tela::read_as<float>(file, "sigma").front(), "scene sigma differs from DiT timestep");
   return timestep;
 }
 
 bool test_case(const Options& opts, std::string_view id, krea_rest_bars::Bar bar, krea::Dit& dit, cudaStream_t stream) {
-  using namespace h3;
+  using namespace tela;
   const auto dump = opts.goldens / id / "dump";
   const auto rest = [&](int step) { return Safetensors(dump / "rest" / std::format("dit-{:03}.safetensors", step - 1)); };
   const auto first = rest(1);
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
     const auto bar_file = opts.goldens / "bars/rest-forward-spread.json";
     check::require(fs::is_regular_file(bar_file), "rest-forward spread is unavailable");
     const auto spread = Json::parse(std::ifstream(bar_file));
-    const auto stream = h3::gpu::Stream::create(true, true);
+    const auto stream = tela::gpu::Stream::create(true, true);
     const auto dit = krea::Dit::load(opts.checkpoint, 0);
     bool pass = true;
     for (const auto id : k_cases) {

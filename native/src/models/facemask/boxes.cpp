@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 namespace {
 
 constexpr int k_bystander_ratio = 4;

@@ -19,7 +19,7 @@
 namespace {
 
 namespace fs = std::filesystem;
-namespace krea = h3::models::krea;
+namespace krea = tela::models::krea;
 using Bf16 = __nv_bfloat16;
 using Json = nlohmann::json;
 constexpr std::size_t k_mib = 1 << 20;
@@ -92,7 +92,7 @@ void compare(std::string_view name, std::span<const Bf16> got, std::span<const B
 }
 
 void test_case(const Options& opts, const Case& item, krea::Dit& dit, cudaStream_t stream, const Json& bar) {
-  using namespace h3;
+  using namespace tela;
   const Safetensors golden(opts.goldens / item.dump / "dit-000.safetensors");
   const auto& latent = golden.at("x");
   const auto& context = golden.at("context");
@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
     if (opts.checkpoint.empty() || opts.goldens.empty() || opts.loras.empty())
       throw check::Skip{"set KREA_DIT_WEIGHTS, H3_DATA and KREA_LORA_ROOT"};
     const Json bar = Json::parse(std::ifstream(opts.goldens / "stage0/bars/bars.json")).at("observed_spread").at("dit_lora");
-    const auto stream = h3::gpu::Stream::create(true, true);
+    const auto stream = tela::gpu::Stream::create(true, true);
     const auto dit = krea::Dit::load(opts.checkpoint, 0);
     bool ran = false;
     for (const Case& item : k_cases) {

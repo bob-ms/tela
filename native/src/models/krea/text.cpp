@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 namespace {
 
 constexpr std::string_view k_prefix =

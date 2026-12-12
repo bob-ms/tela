@@ -30,7 +30,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::quant {
+namespace tela::quant {
 namespace {
 
 bool is_readable_file(const std::filesystem::path& path) {
@@ -55,8 +55,8 @@ std::optional<std::filesystem::path> probe_act_scales_file(std::string_view file
   if (const auto exe_dir = os::executable_dir(); !exe_dir.empty()) {
     for (const char* rel : {"assets", "../assets", "../../assets", "../../../assets"}) check(exe_dir / rel);
   }
-#ifdef H3_ASSETS_DIR
-  check(std::filesystem::path(H3_ASSETS_DIR));
+#ifdef TELA_ASSETS_DIR
+  check(parse::path_from_utf8(TELA_ASSETS_DIR));
 #endif
   check(extra_dir);
   check("native/assets");
@@ -370,10 +370,7 @@ OnTheFlyInt8Stage::~OnTheFlyInt8Stage() noexcept {
   if (copy_stream_) gpu::drain_teardown(copy_stream_);
   for (int s = 0; s < 2; ++s) {
     if (slot_busy_[s] && compute_done_[s]) {
-      try {
-        compute_done_[s].sync();
-      } catch (...) {
-      }
+      gpu::drain_teardown(compute_done_[s]);
       slot_busy_[s] = false;
     }
   }
@@ -439,7 +436,7 @@ void OnTheFlyInt8Stage::finish(cudaStream_t compute_stream) {
   for (int s = 0; s < 2; ++s) {
     if (slot_busy_[s]) {
       CUDA_CHECK(cudaStreamWaitEvent(compute_stream, compute_done_[s], 0));
-      compute_done_[s].sync();
+      gpu::sync_setup(compute_done_[s]);
       slot_busy_[s] = false;
     }
   }

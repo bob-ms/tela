@@ -26,7 +26,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::models::relayvsr {
+namespace tela::models::relayvsr {
 namespace {
 
 namespace fs = std::filesystem;
@@ -84,9 +84,8 @@ class RelayVsrPipeline final : public engine::Pipeline {
     vae_.set_cancel_flag(flag);
   }
 
-  void configure(const engine::Options& base, const gpu::Profile& profile, cudaStream_t stream, h3_progress_fn fn,
+  void configure(const engine::Options& base, const gpu::Profile& profile, cudaStream_t stream, tela_progress_fn fn,
                  void* ctx) override {
-    (void)profile;
     (void)fn;
     (void)ctx;
 
@@ -107,12 +106,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     plan.arch = *arch_opt;
     plan.target_format = resolve_weight_format(plan.arch, plan.opts);
 
-    if (plan.opts.scale && std::fabs(*plan.opts.scale - float(plan.arch.upscale_factor)) > 1e-3f) {
-      throw parse::ValidationError(
-          "relayvsr: requested scale x" + std::to_string(*plan.opts.scale) +
-              " does not match checkpoint upscale_factor x" + std::to_string(plan.arch.upscale_factor),
-          "upscaler");
-    }
+    check_scale_match(plan.opts, plan.arch.upscale_factor);
 
     plan.vae_path = resolve_vae_path(base, plan.opts, plan.arch.upscale_factor);
     if (plan.vae_path.empty()) {
@@ -176,6 +170,8 @@ class RelayVsrPipeline final : public engine::Pipeline {
     ckpt_path_ = std::move(plan.ckpt_path);
     vae_path_ = std::move(plan.vae_path);
     spill_dir_ = std::move(plan.spill_dir);
+    gpu_name_ = gpu::device_name(device_);
+    cc_ = profile.facts.cc;
     arch_ = plan.arch;
     target_format_ = plan.target_format;
     opts_ = plan.opts;
@@ -186,7 +182,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     committed = true;
   }
 
-  engine::RenderResult render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) override {
+  engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
     if (!configured_) throw std::runtime_error("relayvsr: pipeline is not configured");
     gpu::DeviceGuard dg(device_);
     throw_if_cancelled(cancel_flag_);
@@ -211,7 +207,15 @@ class RelayVsrPipeline final : public engine::Pipeline {
     std::size_t peak_vram = 0;
     auto sample_peak = [&] { peak_vram = std::max(peak_vram, engine::current_vram_used_bytes()); };
 
-    emit_progress(fn, ctx, H3_STAGE_ENCODE_START, 0, 1, 0, arch_.depth, out_w, out_h, t_in);
+    engine::ProgressMeta pm{
+        .gpu_name = gpu_name_.empty() ? nullptr : gpu_name_.c_str(),
+        .quant = (target_format_ == linear::Format::int8) ? "INT8" : "BF16",
+        .cc = cc_,
+        .resident_blocks = dit_.is_loaded() ? dit_.resident_blocks() : arch_.depth,
+        .total_blocks = arch_.depth,
+        .vram_budget = vram_budget_bytes_,
+    };
+    emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, 1, 0, arch_.depth, out_w, out_h, t_in, pm);
     const auto t_enc0 = Clock::now();
     const std::vector<int> keyframes = relay_keyframes(t_in, opts_.interval);
     const int k_frames = int(keyframes.size());
@@ -224,11 +228,14 @@ class RelayVsrPipeline final : public engine::Pipeline {
                   src_rgb + std::size_t(keyframes[static_cast<std::size_t>(i)]) * in_frame_bytes, in_frame_bytes);
     }
     res.encode_ms = elapsed_ms(t_enc0);
-    emit_progress(fn, ctx, H3_STAGE_ENCODE_DONE, 0, 1, 0, arch_.depth, out_w, out_h, t_in);
+    pm.encode_ms = res.encode_ms;
+    pm.stage_ms = res.encode_ms;
+    emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 0, 1, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     throw_if_cancelled(cancel_flag_);
     const auto t_samp0 = Clock::now();
-    emit_progress(fn, ctx, H3_STAGE_SAMPLE_START, 0, 1, 0, arch_.depth, out_w, out_h, t_in);
+    pm.stage_ms = 0.0;
+    emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, 1, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     if (vae_.is_loaded() &&
         (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) <
@@ -238,6 +245,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
       auto dit_st = std::make_shared<const Safetensors>(ckpt_path_);
       dit_.load(std::move(dit_st), arch_, target_format_, vram_budget_bytes_, spill_dir_, stream);
     }
+    pm.resident_blocks = dit_.resident_blocks();
     const int streamed_blocks = arch_.depth - dit_.resident_blocks();
 
     const std::size_t z0_elems = std::size_t(k_frames) * h_lat * w_lat * arch_.out_channels;
@@ -262,13 +270,14 @@ class RelayVsrPipeline final : public engine::Pipeline {
       ops::fill_normal_f32(x1_dev, z0_elems, seed, stream);
 
       struct BlockCb {
-        h3_progress_fn fn;
+        tela_progress_fn fn;
         void* ctx;
         int w, h, f;
-      } bcb{fn, ctx, out_w, out_h, t_in};
+        const engine::ProgressMeta* pm;
+      } bcb{fn, ctx, out_w, out_h, t_in, &pm};
       auto on_blk = [](void* raw, int blk, int tot) {
         auto* b = static_cast<BlockCb*>(raw);
-        emit_progress(b->fn, b->ctx, H3_STAGE_BLOCK, 0, 1, blk, tot, b->w, b->h, b->f);
+        emit_progress(b->fn, b->ctx, TELA_STAGE_BLOCK, 0, 1, blk, tot, b->w, b->h, b->f, *b->pm);
       };
 
       const auto t_step0 = Clock::now();
@@ -280,8 +289,11 @@ class RelayVsrPipeline final : public engine::Pipeline {
                                    stream));
       }
       sample_peak();
-      res.step_ms.push_back(elapsed_ms(t_step0));
-      emit_progress(fn, ctx, H3_STAGE_STEP_X0, 0, 1, arch_.depth, arch_.depth, out_w, out_h, t_in);
+      const double step_elapsed = elapsed_ms(t_step0);
+      res.step_ms.push_back(step_elapsed);
+      pm.dit_ms = step_elapsed;
+      pm.stage_ms = step_elapsed;
+      emit_progress(fn, ctx, TELA_STAGE_STEP_X0, 0, 1, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
     }
 
     std::error_code vae_ec;
@@ -297,10 +309,12 @@ class RelayVsrPipeline final : public engine::Pipeline {
         dit_.free_vram(stream);
     }
     res.sample_ms = elapsed_ms(t_samp0);
+    pm.dit_ms = res.sample_ms;
 
     throw_if_cancelled(cancel_flag_);
     const auto t_dec0 = Clock::now();
-    emit_progress(fn, ctx, H3_STAGE_DECODE_START, 1, 1, 0, arch_.depth, out_w, out_h, t_in);
+    pm.stage_ms = 0.0;
+    emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 1, 1, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     if (!vae_.is_loaded()) {
       const Safetensors vae_st(vae_path_);
@@ -316,7 +330,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     if (out_h == native_h && out_w == native_w) {
       res.frames = std::move(native_out);
     } else {
-      res.frames = h3::vae::fit_frames(native_out.data(), t_in, native_w, native_h, out_w, out_h);
+      res.frames = tela::vae::fit_frames(native_out.data(), t_in, native_w, native_h, out_w, out_h);
     }
 
     res.decode_ms = elapsed_ms(t_dec0);
@@ -326,11 +340,13 @@ class RelayVsrPipeline final : public engine::Pipeline {
     res.fps = in_fps;
     res.peak_bytes = peak_vram;
 
-    perf::state().emit(streamed_blocks, arch_.depth, res.encode_ms, res.sample_ms, res.decode_ms,
-                       elapsed_ms(t_total0));
-
-    emit_progress(fn, ctx, H3_STAGE_DECODE_DONE, 1, 1, arch_.depth, arch_.depth, out_w, out_h, t_in);
-    emit_progress(fn, ctx, H3_STAGE_DONE, 1, 1, arch_.depth, arch_.depth, out_w, out_h, t_in);
+    const double total_ms = elapsed_ms(t_total0);
+    pm.decode_ms = res.decode_ms;
+    pm.stage_ms = res.decode_ms;
+    emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, 1, 1, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
+    pm.stage_ms = total_ms;
+    emit_progress(fn, ctx, TELA_STAGE_DONE, 1, 1, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
+    perf::state().emit(streamed_blocks, arch_.depth, res.encode_ms, res.sample_ms, res.decode_ms, total_ms);
     return res;
   }
 
@@ -367,6 +383,8 @@ class RelayVsrPipeline final : public engine::Pipeline {
   }
 
   int device_ = 0;
+  int cc_ = 0;
+  std::string gpu_name_;
   bool configured_ = false;
   fs::path ckpt_path_;
   fs::path vae_path_;

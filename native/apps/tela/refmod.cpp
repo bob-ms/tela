@@ -10,11 +10,11 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 namespace {
 
 constexpr const char* k_refmod_usage =
-    "usage: tela refmod --ref <path>[:<size>] ... -o <name|path>\n"
+    "usage: tela refmod --ref <path>[:<size>|:match|:max] ... -o <name|path>\n"
     "                   [--name <label>] [--mask <path>] [--concept <type>] [--description <text>]\n"
     "                   [--retention <0..1|preset>] [--max-seconds <sec>] [--frames <n>]\n"
     "                   [--size <float>mp|WxH] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n";
@@ -34,10 +34,12 @@ engine::RefModSource parse_source(const std::string& spec) {
   const ParsedRef ref = parse_ref_spec(spec);
   if (ref.window_mask != 0)
     throw std::runtime_error("refmod: --ref does not accept a :w<spec> window-scope suffix in '" + spec + "'");
+  if (ref.prompt_only)
+    throw std::runtime_error("refmod: --ref does not accept :prompt in '" + spec + "'; refmod needs VAE latents");
   const engine::RefModKind kind = ref.kind == RefKind::video ? engine::RefModKind::video
                                                              : (ref.kind == RefKind::audio ? engine::RefModKind::audio
                                                                                            : engine::RefModKind::image);
-  return {kind, ref.path, ref.mp};
+  return {kind, ref.path, ref.mp, ref.short_edge};
 }
 
 }

@@ -8,10 +8,10 @@
 
 namespace {
 
-namespace regional = h3::models::krea::regional;
-using h3::engine::Edits;
-using h3::engine::Region;
-using h3::text_encoder::Tokenizer;
+namespace regional = tela::models::krea::regional;
+using tela::engine::Edits;
+using tela::engine::Region;
+using tela::text_encoder::Tokenizer;
 
 template <class T>
 struct Run { int count; T value; };

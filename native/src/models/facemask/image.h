@@ -4,7 +4,7 @@
 
 #include <array>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 
 struct Letterbox {
   media::ImageSize frame, content, canvas;

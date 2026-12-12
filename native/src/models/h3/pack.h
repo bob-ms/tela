@@ -8,7 +8,7 @@
 #include <limits>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 struct Window {
   int video_begin = 0;
@@ -109,11 +109,12 @@ struct RenderCompat {
   model::Sampler sampler = model::Sampler::lcm;
   WindowBlend window_blend{};
   int steps = 0;
+  int stop_after_step = 0;
 };
 
 void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c);
 
-WindowPackContext pack_windows(const Encoded& encoded, const h3_inputs& inputs, const PackSettings& settings,
+WindowPackContext pack_windows(const Encoded& encoded, const tela_inputs& inputs, const PackSettings& settings,
                                const WindowPlan& plan, bool is_window_rope_global,
                                std::span<const Prompt> window_prompts = {});
 

@@ -12,7 +12,7 @@
 #include <fstream>
 
 namespace {
-using namespace h3;
+using namespace tela;
 namespace krea = models::krea;
 
 double distance(const Safetensors& oracle, const std::string& key, std::span<const __nv_bfloat16> actual) {

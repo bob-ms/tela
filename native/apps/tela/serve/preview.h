@@ -1,13 +1,13 @@
 #pragma once
 
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
-namespace h3::cli::serve_detail {
+namespace tela::cli::serve_detail {
 
 struct JobPreview {
   int step, total;
@@ -16,7 +16,7 @@ struct JobPreview {
 
 class PreviewEncoder {
  public:
-  std::shared_ptr<const JobPreview> encode(const h3_progress_event& ev);
+  std::shared_ptr<const JobPreview> encode(const tela_progress_event& ev);
 
  private:
   std::vector<float> frame_;

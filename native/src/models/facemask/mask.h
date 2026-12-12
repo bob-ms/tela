@@ -9,7 +9,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 
 using Plane = std::vector<std::uint8_t>;
 

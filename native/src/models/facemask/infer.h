@@ -6,7 +6,7 @@
 
 #include <filesystem>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 
 inline constexpr std::string_view k_face_file = "face.safetensors";
 inline constexpr std::string_view k_person_file = "person.safetensors";

@@ -1,4 +1,5 @@
 #include "models/h3/dit_sampler_internal.h"
+#include "models/h3/controlnet.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -31,7 +32,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace h3::model {
+namespace tela::model {
 
 namespace detail {
 
@@ -97,6 +98,16 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   if (b.video_head_t) upload(b.video_head_t, video_head_t, stream);
   CUDA_CHECK(cudaMemsetAsync(b.zeros, 0, hidden * sizeof(float), stream));
   upload(b.ones, std::vector<float>(hidden, 1.f), stream);
+  if (b.dial_shift) {
+    if (request.dial_shift.empty()) {
+      CUDA_CHECK(cudaMemsetAsync(b.dial_shift, 0, hidden * sizeof(float), stream));
+    } else {
+      if (request.dial_shift.size() != std::size_t(hidden))
+        throw std::runtime_error("dial_shift has " + std::to_string(request.dial_shift.size()) +
+                                 " values, expected " + std::to_string(hidden));
+      upload(b.dial_shift, request.dial_shift, stream);
+    }
+  }
   plan::begin(attention, layout.plan, k_plan_dims, model.plan, b.plan_state, stream);
   plan::record_ref_cache_perf(attention, layout.plan, eval_count, model.plan);
 }
@@ -163,7 +174,7 @@ struct StepNoiseStage {
   ~StepNoiseStage() noexcept {
     if (!pinned) return;
     for (int i = 0; i < 2; ++i) {
-      if (busy[i]) done[i].sync_nothrow();
+      if (busy[i]) gpu::drain_teardown(done[i]);
     }
   }
 };
@@ -184,7 +195,7 @@ void stage_step_noise(const Request& request, const Latents& latents, int step, 
     throw std::runtime_error("step_sampler: step_noise_audio[" + std::to_string(step) + "] size mismatch");
   if (stage && stage->pinned) {
     const int slot = step & 1;
-    if (stage->busy[slot]) stage->done[slot].sync();
+    if (stage->busy[slot]) gpu::sync_stage(stage->done[slot]);
     float* dst = stage->slots[slot];
     std::memcpy(dst, nv.data(), latents.video_floats * sizeof(float));
     if (audio_floats > 0)
@@ -261,7 +272,7 @@ struct TimerEvents {
     begin.record(stream);
     work();
     end.record(stream);
-    end.sync();
+    gpu::sync_diagnostic(end);
     float ms = 0.f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, begin, end));
     return double(ms);
@@ -428,6 +439,7 @@ void upload_request_inputs(Model& model, const Request& request, cudaStream_t st
   upload(b.text_states, request.text, stream);
   upload(b.cond_video, request.cond_video, stream);
   upload(b.cond_audio, request.cond_audio, stream);
+  if (b.control_latent != nullptr) upload(b.control_latent, request.control_latent, stream);
 }
 
 struct StepCacheRunner {
@@ -538,6 +550,10 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
     bool parked = false;
     if (model.heap.used() > 0 && !model.heap.is_parked()) { model.heap.park(stream, HostPin::unpinned); parked = true; }
     if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream, HostPin::unpinned); parked = true; }
+    if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked()) {
+      model.controlnet->heap.park(stream, HostPin::unpinned);
+      parked = true;
+    }
     if (parked) {
       model.heap_parks.fetch_add(1, std::memory_order_relaxed);
       perf::state().record_heap_park("dwd_vram");
@@ -706,6 +722,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
       detail::measure_dit_scratch(model, s.rows, s.text, s.ref_rows, mode_attn, s.max_sparse_rows, mode);
 
   const int inner = heads * head_dim;
+  const bool has_control = request != nullptr && !request->control_latent.empty();
   b = {};
   b.timesteps = s.timesteps;
   b.range_count = s.range_count;
@@ -718,7 +735,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   b.branch_streamed = mode.stream_branch;
   b.skip_reuse = mode.skip_reuse;
   b.attn_scratch_bytes = sc.attn_scratch;
-  b.out_scratch_bytes = sc.out_scratch;
+  b.out_scratch_bytes = has_control ? std::max(sc.out_scratch, controlnet::scratch_bytes(model, s.rows)) : sc.out_scratch;
   b.mlp_scratch_bytes = sc.mlp_scratch;
   b.attn_ws_bytes = sc.attn_ws;
   b.latents.video_floats = s.video_floats;
@@ -763,8 +780,10 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.text_range, 1, setup, head);
   slots.add(b.zeros, hidden, setup, head);
   slots.add(b.ones, hidden, setup, head);
+  slots.add(b.dial_shift, hidden, setup, head);
   if (b.qkv_chunk > 0) {
-    slots.add(b.qkv_stats, std::size_t(block_count * 2) * attn::chunked::stats_floats_per_slot(heads), setup, head);
+    const int stat_blocks = block_count + (has_control ? max_control_blocks : 0);
+    slots.add(b.qkv_stats, std::size_t(stat_blocks * 2) * attn::chunked::stats_floats_per_slot(heads), setup, head);
     slots.add(b.qkv_v_peak_next, std::size_t(heads) * attn::head_dim, attention_in, attend);
   }
 
@@ -781,6 +800,8 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   }
 
   slots.add(b.h, std::size_t(s.rows) * hidden, inputs, head);
+  slots.add(b.control_latent, has_control ? s.video_floats : 0, setup, head);
+  slots.add(b.control_c, has_control ? std::size_t(s.rows) * hidden : 0, inputs, head);
   slots.add(b.video_rows, s.video_floats, inputs, inputs);
   slots.add(b.audio_rows, s.audio_floats, inputs, inputs);
   slots.add(b.adaln, std::size_t(s.timesteps) * modalities * 6 * hidden, attention_in, mlp);
@@ -851,8 +872,11 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
-  out.budget = vram::usable_bytes(device, model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped(),
-                                  model.vram_budget);
+  const std::size_t control_mapped = controlnet::mapped_bytes(model);
+  const std::size_t control_fixed = controlnet::used_bytes(model);
+  out.budget = vram::usable_bytes(device,
+                                  model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped() + control_mapped,
+                                  model.vram_budget, control_fixed);
   const double blk_ms = std::max(0.5, (double(std::max(shape.rows, 1)) / 30000.0) *
                                           (128.0 / double(std::max(1, model.profile.facts.sms))) * 8.0);
   out.opts.reserve(out.modes.size());
@@ -1016,7 +1040,13 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                                          dwd::k_t_dim, model.weights.curve_dim));
   Buffers& b = model.buffers;
   const int steps = int(request.sigmas.size()) - 1;
+  const bool early_stop = request.stop_after_step > 0;
+  if (early_stop && request.stop_after_step >= steps)
+    throw std::runtime_error("sampler: stop_after_step must be in [1, steps - 1]");
+  const int run_steps = early_stop ? request.stop_after_step : steps;
   const int eval_count = int(evals.size());
+  int run_eval_count = 0;
+  for (int s = 0; s < run_steps; ++s) run_eval_count += has_substep(request.sampler, request.sigmas, s) ? 2 : 1;
   const int dwd_video_rows = video_segment_rows(request.layout);
   const std::size_t floats = b.latents.floats;
 
@@ -1067,39 +1097,41 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       cache.run_cached_step(attention, request, b, hist, step, steps, &noise_stage, stream);
       return;
     }
-    eval_model(eval_idx, evals[std::size_t(eval_idx)], b.x, !sub && step == steps - 1);
+    const bool stop_here = early_stop && (step == run_steps - 1);
+    eval_model(eval_idx, evals[std::size_t(eval_idx)], b.x, !stop_here && !sub && step == steps - 1);
     if (sub) {
       CUDA_CHECK(cudaMemcpyAsync(b.res_prev, b.denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
       const StepCoeffs sc = substep_coeffs(request.sampler, request.sigmas, step);
       steps::linear(b.denoised, b.x, nullptr, nullptr, nullptr, floats, {sc.w0, sc.c_x, 0.f, 0.f, 0.f}, stream);
-      eval_model(eval_idx + 1, evals[std::size_t(eval_idx + 1)], b.denoised, step == steps - 1);
-      step_sampler_staged(request, b.latents, step, b.denoised, b.res_prev, nullptr, b.x, stream, &noise_stage);
-    } else {
-      if (step + 1 < steps) cache.snapshot(b, stream);
+      eval_model(eval_idx + 1, evals[std::size_t(eval_idx + 1)], b.denoised, !stop_here && step == steps - 1);
+      if (!stop_here)
+        step_sampler_staged(request, b.latents, step, b.denoised, b.res_prev, nullptr, b.x, stream, &noise_stage);
+    } else if (!stop_here) {
+      if (step + 1 < run_steps) cache.snapshot(b, stream);
       step_sampler_staged(request, b.latents, step, b.denoised, hist.d1(step), hist.d2(step), b.x, stream, &noise_stage);
-      if (step + 1 < steps && history_count(request.sampler) > 0) hist.push(b.denoised, floats, stream);
+      if (step + 1 < run_steps && history_count(request.sampler) > 0) hist.push(b.denoised, floats, stream);
     }
     cache.consec_skips = 0;
   };
 
-  const bool defer_sync = steps > 1 && !cache.active && request.layout_no_kf.rows == 0 &&
+  const bool defer_sync = run_steps > 1 && !cache.active && request.layout_no_kf.rows == 0 &&
                           !(model.progress && model.progress->on_step_x0) && !gpu::is_paced();
   if (defer_sync) {
     std::vector<gpu::Event> marks;
-    marks.reserve(std::size_t(steps + 1));
-    for (int i = 0; i <= steps; ++i) marks.push_back(gpu::Event::create(0));
+    marks.reserve(std::size_t(run_steps + 1));
+    for (int i = 0; i <= run_steps; ++i) marks.push_back(gpu::Event::create(0));
     marks[0].record(stream);
     int eval_idx = 0;
-    for (int step = 0; step < steps; ++step) {
+    for (int step = 0; step < run_steps; ++step) {
       perf::Range nvtx_step("dit_step");
       const bool sub = has_substep(request.sampler, request.sigmas, step);
       run_one_step(step, eval_idx, sub, false);
       eval_idx += sub ? 2 : 1;
       marks[std::size_t(step + 1)].record(stream);
     }
-    marks[std::size_t(steps)].sync();
-    result.step_ms.reserve(std::size_t(steps));
-    for (int step = 0; step < steps; ++step) {
+    gpu::sync_diagnostic(marks[std::size_t(run_steps)]);
+    result.step_ms.reserve(std::size_t(run_steps));
+    for (int step = 0; step < run_steps; ++step) {
       float ms = 0.f;
       CUDA_CHECK(cudaEventElapsedTime(&ms, marks[std::size_t(step)], marks[std::size_t(step + 1)]));
       result.step_ms.push_back(double(ms));
@@ -1108,16 +1140,16 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   }
 
   int eval_idx = 0;
-  for (int step = 0; step < steps; ++step) {
+  for (int step = 0; step < run_steps; ++step) {
     perf::Range nvtx_step("dit_step");
     const bool sub = has_substep(request.sampler, request.sigmas, step);
-    const bool skip = cache.should_skip(attention, step, steps);
+    const bool skip = (step + 1 < run_steps) && cache.should_skip(attention, step, steps);
     result.step_ms.push_back(timer.elapsed_ms(stream, [&] { run_one_step(step, eval_idx, sub, skip); }));
     const int done_eval = eval_idx + (sub ? 1 : 0);
     eval_idx += sub ? 2 : 1;
     cache.finish_snapshot();
     if (model.progress && model.progress->on_step_x0) {
-      model.progress->on_step_x0(model.progress->ctx, done_eval, eval_count, b.denoised, true,
+      model.progress->on_step_x0(model.progress->ctx, done_eval, run_eval_count, b.denoised, true,
                                  request.video_t, request.video_h, request.video_w, result.step_ms.back(), stream);
     }
     cache.log_step(attention, step, steps, skip, result.step_ms.back());
@@ -1172,7 +1204,7 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
 
 FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, int max_sparse_rows,
                          std::size_t floats, int steps, const plan::Settings& attention,
-                         bool has_cfg, bool has_dwd) {
+                         bool has_cfg, bool has_dwd, bool has_control) {
   const DitShape shape{.rows = rows, .text = std::max(1, text), .ref_rows = ref_rows,
                        .max_sparse_rows = max_sparse_rows, .steps = std::max(1, steps),
                        .timesteps = 4, .hist = 1, .floats = floats, .video_floats = floats, .has_mask = true};
@@ -1183,6 +1215,7 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
                std::size_t(rows) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16);
     if (ma.reuse_blocks > 0 || ma.step_cache == plan::StepCache::reuse)
       extra += std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16);
+    if (has_control) extra += controlnet::buffer_bytes(rows, floats);
     return extra;
   });
   return {r.picked.index >= 0, r.picked.peak_bytes + vram::k_ctx_overhead_bytes};
@@ -1191,6 +1224,7 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream) {
   const plan::Settings eff_attn = effective_step_attention(request, attention, false);
+  controlnet::prepare(model, request, eff_attn, stream);
   prepare_dit_plan(model, request, eff_attn, stage_bytes, stream);
 }
 
@@ -1201,7 +1235,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
   const bool has_cfg = has_request_cfg(request);
   const int text_u = has_cfg ? int(request.text_uncond.size() / text_dim) : 0;
-  const bool has_dwd = !request.dwd_adapter.empty();
+  const bool has_dwd = !request.dwd_adapter.empty() && request.stop_after_step == 0;
 
   CfgState cfg;
   CfgGraphGuard cfg_graph_guard{model, has_cfg};
@@ -1221,7 +1255,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
       if (text_u != text) detail::init_text_tables(model, text_u, stream);
       CUDA_CHECK(cudaMemcpyAsync(b.text_states, request.text_uncond.data(),
                                  request.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-      run_refiner(model, b.text_states, text_u, cfg.text, stream);
+      run_refiner(model, b.text_states, text_u, cfg.text, stream, false);
     }
   });
 
@@ -1229,14 +1263,19 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   DwdCapture dwd_capture{};
   run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, result, timer,
                    stream);
+  if (!perf::state().pdl.seen.load(std::memory_order_acquire))
+    perf::state().pdl.record_off(model.profile.facts.cc < 90 ? "sm<90" : "not_enabled");
+  if (!perf::state().l2_pin.seen.load(std::memory_order_acquire))
+    perf::state().l2_pin.record_off(model.profile.facts.persisting_l2_max == 0 ? "unsupported" : "not_enabled");
 
+  const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
   result.video.resize(video_floats);
   result.audio.resize(floats - video_floats);
   {
     gpu::StreamSyncGuard d2h_guard{stream};
-    CUDA_CHECK(cudaMemcpyAsync(result.video.data(), b.x, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(result.video.data(), out_src, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (!result.audio.empty())
-      CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), b.x + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), out_src + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     plan::sync(model.plan);
     if (model.ref_lora) model.ref_lora->sync();
     gpu::sync_download(stream);

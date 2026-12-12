@@ -4,7 +4,7 @@
 
 #include <map>
 
-namespace h3::cli::serve_detail {
+namespace tela::cli::serve_detail {
 
 bool is_indexed_image(std::string_view key);
 

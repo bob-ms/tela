@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::models::relayvsr {
+namespace tela::models::relayvsr {
 namespace {
 
 constexpr int k_default_mlp_chunk = 8192;
@@ -357,7 +357,7 @@ void RelayDit::run_chunk(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw
       auto u_sc = ctx.scope();
       auto unshuf = ctx.alloc<__nv_bfloat16>(lq_rows, lq_c_in);
       const std::uint8_t* kf_slice = kf_rgb_u8_dev + std::size_t(start) * h_in * w_in * 3;
-      ops::u8_to_lq_unshuffle8(kf_slice, unshuf.data, fc, h_in, w_in, h_lat, w_lat, stream);
+      ops::u8_to_lq(kf_slice, unshuf.data, fc, h_in, w_in, h_lat, w_lat, arch_.upscale_factor, stream);
       fixed_.lq_conv1.forward(ctx, unshuf, c1_out);
     }
     ops::rms_norm_silu(c1_out.data, fixed_.lq_norm1, c1_out.data, lq_rows, arch_.lq_hidden1, k_dit_norm_eps, stream);
@@ -439,8 +439,8 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
                        float* v_out_cthw_dev, int k_frames, int h_in, int w_in, float timestep,
                        plan::CudaGraph graph_mode, std::size_t vram_budget_bytes, cudaStream_t stream,
                        void (*on_block)(void* ctx, int block, int total), void* on_block_ctx, int force_chunk_frames) {
-  H3_CHECK(loaded_, "relayvsr dit: weights not loaded");
-  H3_CHECK(kf_rgb_u8_dev && x1_cthw_dev && (z0_fhwc_dev || v_out_cthw_dev) && k_frames > 0 && h_in > 0 && w_in > 0,
+  TELA_CHECK(loaded_, "relayvsr dit: weights not loaded");
+  TELA_CHECK(kf_rgb_u8_dev && x1_cthw_dev && (z0_fhwc_dev || v_out_cthw_dev) && k_frames > 0 && h_in > 0 && w_in > 0,
            "relayvsr dit::forward: invalid args");
   gpu::DeviceGuard dg(device_);
   ensure_restored(stream);

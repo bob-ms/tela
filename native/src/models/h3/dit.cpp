@@ -1,5 +1,6 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"
+#include "models/h3/controlnet.h"
 #include "models/h3/hessian_h3.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
@@ -29,7 +30,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 namespace {
 
 constexpr int k_inner = heads * head_dim;
@@ -164,8 +165,8 @@ linear::Weight sized_weight(const linear::Weight& w, int rows, int cols) noexcep
   return out;
 }
 
-nn::AdaNorm refiner_norm(const __nv_bfloat16* weight, const Buffers& b) noexcept {
-  return {.weight = weight, .eps = eps, .shift = b.zeros, .scale = b.zeros, .stride = 0,
+nn::AdaNorm refiner_norm(const __nv_bfloat16* weight, const Buffers& b, const float* shift = nullptr) noexcept {
+  return {.weight = weight, .eps = eps, .shift = shift ? shift : b.zeros, .scale = b.zeros, .stride = 0,
           .ranges = b.text_range, .count = 1};
 }
 
@@ -260,8 +261,8 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     if (rb_cache) rb_cache->wait_d2h(stream);
     warmup = plan::warmup_steps(attention, at.steps);
     spark_idx = at.step - warmup;
-    want_reuse = rb_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
-                 rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads);
+    want_reuse = rb_cache && plan::spark::reuse_permutation(
+                                 attention, at, warmup, rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads));
     if (want_reuse) {
       rb_cache->load_async(at.block, at.step, key_perm, stream);
       if (rows.reuse == attn::Reuse::load)
@@ -366,7 +367,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   if (reuse_load)
     model.plan.cache->release_load(at.block, stream, at.block + 1 < plan::reuse_blocks_for_step(attention, at));
   if (!is_dense && rb_cache) {
-    if (!want_reuse && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
+    if (!want_reuse && attention.reblock_reuse && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
       rb_cache->store_async(at.block, at.step, key_perm, stream);
     rb_cache->wait_d2h(stream);
   }
@@ -451,6 +452,9 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
   const layout::Layout& layout = request.active_layout(sigma);
+  const bool control = controlnet::is_on(request, sigma);
+  // Avoid aliasing race: controlnet::begin writes b.video_rows, which aliases b.stream_ring.
+  if (control) controlnet::begin(model, request, layout, stream);
   std::optional<Ring> ring;
   const bool linear_2slot = b.ring_mode == RingMode::linear_2slot;
   const std::size_t pieces_per_block = linear_2slot ? 4 : 1;
@@ -483,6 +487,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
       }
       run_block(model, local, at, mod, attention, b.h, stream, &layout);
     }
+    if (control) controlnet::inject(model, request, block, at, mod, layout, stream);
     gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {
@@ -505,7 +510,7 @@ void run_dit_blocks(Model& model, const Request& request, int eval_idx, int eval
   };
   EagerCtx ctx{&model, &request, eval_idx, eval_count, sigma, &mod, &attention, stream};
   dispatch_dit_blocks(
-      model, request, eval_idx, eval_count, attention, stream,
+      model, request, eval_idx, eval_count, sigma, attention, stream,
       [](void* raw, bool allow_block_progress) {
         auto* c = static_cast<EagerCtx*>(raw);
         run_dit_blocks_eager(*c->model, *c->request, c->eval_idx, c->eval_count, c->sigma, *c->mod, *c->attention,
@@ -965,28 +970,30 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const float* curve =
       b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * w.curve_dim);
 
-  const BlockSpan& sp = w.block_span[at.block];
-  const std::uintptr_t blk_old = model.heap.base_address() + w.block_offset[at.block];
-  const std::uintptr_t br_old = model.branch_heap.base_address() + w.branch_block_offset[at.block];
-
   Block block = block_in;
   auto bind_slot = [&](int j, linear::Weight& dst, const linear::Weight& src, const std::byte* base,
                        std::size_t lin_off) {
-    dst = rebase_linear(src, blk_old + sp.linear_offset[j], std::uintptr_t(base) + lin_off);
+    const BlockSpan& sp = w.block_span[at.block];
+    dst = rebase_linear(src, model.heap.base_address() + w.block_offset[at.block] + sp.linear_offset[j],
+                        std::uintptr_t(base) + lin_off);
     if (b.branch_streamed && sp.branch_bytes[j] > 0) {
       const std::size_t br_off = round_up(lin_off + sp.linear_bytes[j], std::size_t(256));
-      block.branch[j] = rebase_branch_span(block_in.branch[j], br_old + sp.branch_offset[j],
-                                           std::uintptr_t(base) + br_off, model.branch_rebase_buf);
+      block.branch[j] = rebase_branch_span(
+          block_in.branch[j], model.branch_heap.base_address() + w.branch_block_offset[at.block] + sp.branch_offset[j],
+          std::uintptr_t(base) + br_off, model.branch_rebase_buf);
     }
   };
   Ring::Guard g0;
   if (linear_ring) {
+    if (at.block >= block_count) throw std::logic_error("run_block: only DiT blocks stream through the linear ring");
     if (!b.block_hdr_stage) throw std::logic_error("run_block: block_hdr_stage not prepared for linear_2slot");
+    const std::size_t header_bytes = w.block_span[at.block].header_bytes;
     g0 = linear_ring->lease(linear_p_base + 0);
-    CUDA_CHECK(cudaMemcpyAsync(b.block_hdr_stage, g0.ptr, sp.header_bytes, cudaMemcpyDeviceToDevice, stream));
-    block = rebase_block_header(block_in, blk_old, std::uintptr_t(b.block_hdr_stage));
+    CUDA_CHECK(cudaMemcpyAsync(b.block_hdr_stage, g0.ptr, header_bytes, cudaMemcpyDeviceToDevice, stream));
+    block = rebase_block_header(block_in, model.heap.base_address() + w.block_offset[at.block],
+                                std::uintptr_t(b.block_hdr_stage));
     model.branch_rebase_buf.clear();
-    bind_slot(0, block.qkv, block_in.qkv, g0.ptr, round_up(sp.header_bytes, std::size_t(256)));
+    bind_slot(0, block.qkv, block_in.qkv, g0.ptr, round_up(header_bytes, std::size_t(256)));
   }
 
   constexpr int stride = 6 * hidden;
@@ -1095,7 +1102,8 @@ void run_block(Model& model, const plan::Position& at, const Modulation& mod, co
   run_block(model, model.weights.blocks[at.block], at, mod, attention, h, stream, h3_layout);
 }
 
-void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream) {
+void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream,
+                 bool apply_dial) {
   using bf16 = __nv_bfloat16;
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
@@ -1200,7 +1208,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     }
     nn::add_gated(mc, g_one, y_t);
   }
-  refiner_norm(w.refiner_norm, b).forward(ac, x, {text, rows, hidden});
+  refiner_norm(w.refiner_norm, b, (apply_dial && b.dial_shift) ? b.dial_shift : b.zeros).forward(ac, x, {text, rows, hidden});
 }
 
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,

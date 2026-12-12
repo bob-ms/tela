@@ -2,7 +2,7 @@
 
 #include "engine/pipeline.h"
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 
 const engine::Family& family();
 

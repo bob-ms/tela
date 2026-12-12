@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 namespace serve_detail {
 
@@ -255,7 +255,7 @@ std::optional<engine::ModelSpec> probe_upscaler_opt_spec(const serve_detail::Ser
   if (raw.empty() || low == "off" || low == "none") return std::nullopt;
   try {
     const engine::UpscalerSpec us = engine::parse_upscaler_spec("upscaler", raw);
-    const fs::path ckpt = engine::resolve_upscaler_path(us.checkpoint, active_roots(s));
+    const fs::path ckpt = engine::resolve_upscaler_path(us.checkpoint, active_roots(s), false);
     if (const auto p = probe_cached(ckpt)) return p->spec;
     if (standalone) throw BadRequest("'" + raw + "' is not a supported upscaler checkpoint", "upscaler");
   } catch (const BadRequest&) {
@@ -389,7 +389,7 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
   const bool eff_preload = has_live ? (rs.has_aux_stages ? rs.aux_resident : false) : s.backend.preload_codecs;
   send_json(res, 200,
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
-             {"ok", true}, {"ready", is_r}, {"version", H3_VERSION}, {"abi_version", h3_abi_version()},
+             {"ok", true}, {"ready", is_r}, {"version", TELA_VERSION}, {"abi_version", tela_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
              {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
              {"jobs_queued", queued}, {"jobs_in_progress", running},
@@ -549,7 +549,13 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     if (spec.cfg > 1.f) throw BadRequest("Krea does not support CFG above 1", "cfg");
     if (!spec.prompt_neg.empty()) throw BadRequest("Krea does not support negative prompts", "prompt_neg");
   }
-  preflight_validate_options(spec.options, family, &spec.edits);
+  if (const RefBundle parsed_refs = parse_refs(spec.refs); parsed_refs.has_prompt_refs()) {
+    std::vector<std::string> check_opts = spec.options;
+    check_opts.push_back("prompt-refs=" + prompt_refs_value(parsed_refs));
+    preflight_validate_options(check_opts, family, mspec ? &*mspec : nullptr, &spec.edits);
+  } else {
+    preflight_validate_options(spec.options, family, mspec ? &*mspec : nullptr, &spec.edits);
+  }
 
   const std::string img_id = next_id(s, "img");
   const std::string ext = (output_format == "jpeg") ? ".jpg" : (output_format == "webp" ? ".webp" : ".png");
@@ -650,7 +656,13 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   const double fps = (mspec && mspec->default_fps > 0.f) ? double(mspec->default_fps) : double(k_default_video_fps);
   if (rec->spec.frames == 0 && rec->spec.seconds) rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
-  preflight_validate_options(rec->spec.options, family);
+  if (const RefBundle parsed_refs = parse_refs(rec->spec.refs); parsed_refs.has_prompt_refs()) {
+    std::vector<std::string> check_opts = rec->spec.options;
+    check_opts.push_back("prompt-refs=" + prompt_refs_value(parsed_refs));
+    preflight_validate_options(check_opts, family, mspec ? &*mspec : nullptr);
+  } else {
+    preflight_validate_options(rec->spec.options, family, mspec ? &*mspec : nullptr);
+  }
 
   rec->id = next_id(s, "vid");
   rec->model = rec->spec.model.empty() ? def_model : rec->spec.model;

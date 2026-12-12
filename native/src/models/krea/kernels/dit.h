@@ -7,7 +7,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::models::krea::kernels {
+namespace tela::models::krea::kernels {
 
 std::vector<float2> rope_axes(int patch_rows, int patch_cols, bool reference = false);
 std::vector<float2> positioned_rope(std::span<const float> positions);

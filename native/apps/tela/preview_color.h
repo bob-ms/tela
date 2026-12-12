@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::cli {
+namespace tela::cli {
 
 inline constexpr float k_latent_to_rgb[3][24] = {
     {-1.835213f, -3.177103f, +52.738117f, +19.085371f, +12.508756f, +15.373006f, +3.237653f, +4.915442f,

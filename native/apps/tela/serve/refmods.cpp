@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli::serve_detail::refmods {
+namespace tela::cli::serve_detail::refmods {
 namespace {
 
 namespace fs = std::filesystem;

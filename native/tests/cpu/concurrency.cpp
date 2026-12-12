@@ -8,7 +8,7 @@
 #include "core/safetensors.h"
 #include "core/spill_file.h"
 #include "engine/pipeline.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "preview.h"
 #include "serve.h"
 
@@ -47,7 +47,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 namespace fs = std::filesystem;
 
@@ -255,9 +255,13 @@ void test_perf_and_log_stress() {
       st.attn_gate.hit((t & 1) == 0, "gate_off", (i & 3) == 0);
       st.swiglu_quant.hit(false, "fallback", true);
       st.mlp_gate.hit(true);
-      st.cuda_graph.record_capture();
-      st.cuda_graph.record_replay();
+      st.cuda_graph.record_capture(128);
+      st.cuda_graph.record_replay(128);
       if ((i & 7) == 0) st.cuda_graph.record_off("partial_reason", false);
+      st.pdl.record_launch();
+      if ((i & 7) == 0) st.pdl.record_off("sm<90");
+      st.l2_pin.record_on(32ull << 20, 72ull << 20);
+      if ((i & 7) == 0) st.l2_pin.record_off("small_l2");
       st.record_heap_park("vram_cap");
       st.text_evictions.fetch_add(1, std::memory_order_relaxed);
       st.overlap_encode.store((t & 1) == 0, std::memory_order_release);
@@ -266,6 +270,8 @@ void test_perf_and_log_stress() {
       const std::string dyn_tag = "tag_" + std::to_string(t % 4);
       st.note(dyn_tag.c_str(), "tsan_stress");
       (void)st.cuda_graph_summary();
+      (void)st.pdl_summary();
+      (void)st.l2_pin_summary();
       (void)st.ref_cache_summary();
     }
   });
@@ -275,6 +281,9 @@ void test_perf_and_log_stress() {
   require(st.text_evictions.load() == k_threads * k_iters, "perf text_evictions exact total");
   require(st.cuda_graph.captures.load() == k_threads * k_iters, "perf cuda_graph captures exact total");
   require(st.cuda_graph.replays.load() == k_threads * k_iters, "perf cuda_graph replays exact total");
+  require(st.cuda_graph.nodes.load() == 128, "perf cuda_graph nodes preserved");
+  require(st.pdl.launches.load() == std::size_t(k_threads * k_iters), "perf pdl launches exact total");
+  require(st.l2_pin.pinned_bytes.load() == (32ull << 20), "perf l2_pin pinned_bytes preserved");
   require(st.heap_park_reason.load() != nullptr && std::string_view(st.heap_park_reason.load()) == "vram_cap",
           "perf heap_park_reason preserved");
   {
@@ -294,12 +303,26 @@ void test_perf_and_log_stress() {
         perf::state().reset();
       } else if (t == 1 && (i & 3) == 0) {
         (void)perf::state().cuda_graph_summary();
+        (void)perf::state().pdl_summary();
+        (void)perf::state().l2_pin_summary();
         (void)perf::state().ref_cache_summary();
+        (void)perf::state().format_warnings();
       } else {
-        perf::state().qkv_chunk.hit((i & 1) == 0, "mixed", true);
-        perf::state().record_heap_park("mixed_park");
-        perf::state().set_ref_cache({.active = (i & 1) == 0, .steps = "0..2", .ref_pct = 40});
-        perf::state().note("mixed_note", "reason");
+        auto& st = perf::state();
+        st.qkv_chunk.hit((i & 1) == 0, "mixed", true);
+        if ((i & 1) == 0) {
+          st.cuda_graph.record_capture(64);
+          st.cuda_graph.record_replay(64);
+          st.pdl.record_launch();
+          st.l2_pin.record_on(24ull << 20, 72ull << 20);
+        } else {
+          st.cuda_graph.record_off((t & 1) == 0 ? "user" : "capture_failed");
+          st.pdl.record_off((t & 1) == 0 ? "sm<90" : "not_enabled");
+          st.l2_pin.record_off((t & 1) == 0 ? "unsupported" : "not_enabled");
+        }
+        st.record_heap_park("mixed_park");
+        st.set_ref_cache({.active = (i & 1) == 0, .steps = "0..2", .ref_pct = 40});
+        st.note("mixed_note", "reason");
         if ((i & 7) == 0) log("tsan_log", "t=" + std::to_string(t) + " i=" + std::to_string(i));
       }
     }
@@ -319,24 +342,24 @@ void test_c_api_tls_and_registry_stress() {
     for (int i = 0; i < k_iters; ++i) {
       switch ((t + i) % 4) {
         case 0:
-          require(h3_set(nullptr, nullptr, 0) == 1, "h3_set(nullptr) must fail");
-          require(std::string_view(h3_error(nullptr)).find("h3_set") != std::string_view::npos,
-                  "TLS open_error isolated for h3_set");
+          require(tela_set(nullptr, nullptr, 0) == 1, "tela_set(nullptr) must fail");
+          require(std::string_view(tela_error(nullptr)).find("tela_set") != std::string_view::npos,
+                  "TLS open_error isolated for tela_set");
           break;
         case 1:
-          require(h3_render(nullptr, nullptr, nullptr) == 1, "h3_render(nullptr) must fail");
-          require(std::string_view(h3_error(nullptr)).find("h3_render") != std::string_view::npos,
-                  "TLS open_error isolated for h3_render");
+          require(tela_render(nullptr, nullptr, nullptr) == 1, "tela_render(nullptr) must fail");
+          require(std::string_view(tela_error(nullptr)).find("tela_render") != std::string_view::npos,
+                  "TLS open_error isolated for tela_render");
           break;
         case 2:
-          require(h3_free_vram(nullptr) == 1, "h3_free_vram(nullptr) must fail");
-          require(std::string_view(h3_error(nullptr)).find("h3_free_vram") != std::string_view::npos,
-                  "TLS open_error isolated for h3_free_vram");
+          require(tela_free_vram(nullptr) == 1, "tela_free_vram(nullptr) must fail");
+          require(std::string_view(tela_error(nullptr)).find("tela_free_vram") != std::string_view::npos,
+                  "TLS open_error isolated for tela_free_vram");
           break;
         default:
-          require(h3_get_output_spec(nullptr, nullptr) == 1, "h3_get_output_spec(nullptr) must fail");
-          require(std::string_view(h3_error(nullptr)).find("h3_get_output_spec") != std::string_view::npos,
-                  "TLS open_error isolated for h3_get_output_spec");
+          require(tela_get_output_spec(nullptr, nullptr) == 1, "tela_get_output_spec(nullptr) must fail");
+          require(std::string_view(tela_error(nullptr)).find("tela_get_output_spec") != std::string_view::npos,
+                  "TLS open_error isolated for tela_get_output_spec");
           break;
       }
       require(!engine::families().empty(), "builtin families non-empty");
@@ -536,15 +559,15 @@ void test_preview_hud_worker_stress() {
 
   gate.arrive_and_wait();
   for (int round = 0; round < 6; ++round) {
-    h3_progress_event cal{};
-    cal.stage = H3_STAGE_CALIBRATE;
+    tela_progress_event cal{};
+    cal.stage = TELA_STAGE_CALIBRATE;
     cal.block = round;
     cal.blocks = 6;
     cal.label = "cal";
     cli::PreviewHud::callback(&hud, &cal);
 
-    for (h3_stage st : {H3_STAGE_ENCODE_START, H3_STAGE_SAMPLE_START}) {
-      h3_progress_event ev{};
+    for (tela_stage st : {TELA_STAGE_ENCODE_START, TELA_STAGE_SAMPLE_START}) {
+      tela_progress_event ev{};
       ev.stage = st;
       ev.width = 64;
       ev.height = 64;
@@ -556,8 +579,8 @@ void test_preview_hud_worker_stress() {
     }
 
     for (int step = 0; step < 4; ++step) {
-      h3_progress_event x0{};
-      x0.stage = H3_STAGE_STEP_X0;
+      tela_progress_event x0{};
+      x0.stage = TELA_STAGE_STEP_X0;
       x0.step = step;
       x0.steps = 4;
       x0.video_t = T;
@@ -571,8 +594,8 @@ void test_preview_hud_worker_stress() {
       cli::PreviewHud::callback(&hud, &x0);
     }
 
-    h3_progress_event dec{};
-    dec.stage = H3_STAGE_DECODE_DONE;
+    tela_progress_event dec{};
+    dec.stage = TELA_STAGE_DECODE_DONE;
     dec.decoded_rgb = rgb.data();
     dec.decoded_w = 32;
     dec.decoded_h = 32;

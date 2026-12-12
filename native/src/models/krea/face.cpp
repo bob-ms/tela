@@ -7,7 +7,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace h3::models::krea::face {
+namespace tela::models::krea::face {
 namespace {
 
 using media::ImageSize;

@@ -17,9 +17,9 @@
 namespace {
 
 namespace fs = std::filesystem;
-namespace krea = h3::models::krea;
-using h3::Safetensors;
-using h3::read_as;
+namespace krea = tela::models::krea;
+using tela::Safetensors;
+using tela::read_as;
 using Bf16 = __nv_bfloat16;
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
@@ -48,21 +48,21 @@ Bar forward_bar(const fs::path& root) {
 }
 
 struct Fixture {
-  h3::engine::Picture scene;
-  h3_picture source;
-  h3::engine::Edits edits;
+  tela::engine::Picture scene;
+  tela_picture source;
+  tela::engine::Edits edits;
   int width, height;
   std::uint64_t seed;
 
   Fixture(const fs::path& dir, bool routing) {
     const auto recipe = read(dir / "inputs.json").at("recipe");
     const auto image = fs::path(recipe.at("scene").get<std::string>()).filename();
-    scene = h3::engine::read_picture(check::data("goldens/krea/canonical" / image));
+    scene = tela::engine::read_picture(check::data("goldens/krea/canonical" / image));
     source = {scene.rgb.data(), scene.width, scene.height, 0., 0};
     width = recipe.at("width");
     height = recipe.at("height");
     seed = recipe.at("seed");
-    edits = h3::engine::parse_edits({{"regions", recipe.at("characters")}, {"description", recipe.at("description")},
+    edits = tela::engine::parse_edits({{"regions", recipe.at("characters")}, {"description", recipe.at("description")},
                              {"crop", recipe.at("crop")}, {"routing", routing}}, width, 1);
     for (auto& region : edits.regions)
       region.look.lora = check::model("loras" / fs::path(region.look.lora)).string();
@@ -128,8 +128,8 @@ bool compare_forwards(krea::Scene& scene, const krea::RegionalRequest& req, cons
   return pass;
 }
 
-void save_panel(const h3::engine::RenderResult& got, const fs::path& golden, const fs::path& out) {
-  const auto expected = h3::engine::read_picture(golden);
+void save_panel(const tela::engine::RenderResult& got, const fs::path& golden, const fs::path& out) {
+  const auto expected = tela::engine::read_picture(golden);
   check::require(got.width == expected.width && got.height == expected.height, "comparison frame dimensions");
   const auto stride = std::size_t(got.width) * 3;
   std::vector<std::uint8_t> panel(2 * stride * got.height);
@@ -138,15 +138,15 @@ void save_panel(const h3::engine::RenderResult& got, const fs::path& golden, con
     std::copy_n(got.frames.data() + row * stride, stride, panel.data() + (2 * row + 1) * stride);
   }
   fs::create_directories(out.parent_path());
-  h3_outputs image{};
+  tela_outputs image{};
   image.frames = panel.data();
   image.width = 2 * got.width;
   image.height = got.height;
   image.frame_count = 1;
-  h3::engine::write_image(image, out);
+  tela::engine::write_image(image, out);
 }
 
-h3::engine::RenderResult timed_render(krea::Scene& scene, const krea::RegionalRequest& req, cudaStream_t stream,
+tela::engine::RenderResult timed_render(krea::Scene& scene, const krea::RegionalRequest& req, cudaStream_t stream,
                                      const char* phase) {
   const auto start = Clock::now();
   auto got = scene.render(req, stream);
@@ -175,15 +175,15 @@ bool run_case(krea::Scene& scene, const fs::path& dir, const krea::Lora& identit
   check::require(manifest.at("runs").at("dump").at("v12_routing_active") == routed, "incorrect routing oracle");
   if (!routed) {
     check::require(manifest.at("routing_ablation_changed_rgb8") == false, "deployed routing ablation changed RGB8");
-    check::require(h3::engine::read_picture(dir / "exact/render.png").rgb ==
-                       h3::engine::read_picture(dir / "routing-off/render.png").rgb, "deployed ablation differs from exact");
+    check::require(tela::engine::read_picture(dir / "exact/render.png").rgb ==
+                       tela::engine::read_picture(dir / "routing-off/render.png").rgb, "deployed ablation differs from exact");
   }
   const Oracle oracle(dump);
   req.noise = dump / "noise.safetensors";
   const bool forwards = compare_forwards(scene, req, oracle, dir, bar, stream);
   const auto got = timed_render(scene, req, stream, "free-running");
   const auto golden = dir / "exact/render.png";
-  if (const auto out = h3::os::env_var("KREA_COMPARE_OUT"); !out.empty())
+  if (const auto out = tela::os::env_var("KREA_COMPARE_OUT"); !out.empty())
     save_panel(got, golden, fs::path(out) / (dir.filename().string() + ".png"));
   return krea_frame::compare_rgb(got, golden, frame) && forwards;
 }
@@ -194,7 +194,7 @@ int main() {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   return test_gpu::run("krea_regional_keyframe", [] {
     const auto root = check::data("goldens/krea/stage2");
-    const auto mode = h3::os::env_var("KREA_REGIONAL_MODE");
+    const auto mode = tela::os::env_var("KREA_REGIONAL_MODE");
     const bool routed = mode == "routed" || mode == "profile-routed";
     const bool profile = mode == "profile" || mode == "profile-routed";
     const auto bar = forward_bar(root);
@@ -202,11 +202,11 @@ int main() {
     const krea_frame::FrameBar frame{image.at("psnr_db"), image.at("ssim")};
     const auto checkpoint = check::model("diffusion_models/Krea 2/realistic/SICK_OLLIE_Krea2-int8_convrot.safetensors");
     const krea::Lora identity{check::model("loras/Krea 2/krea2_identity_edit_v1_2.safetensors"), krea::Config::identity_strength};
-    auto stream = h3::gpu::Stream::create(true, true);
+    auto stream = tela::gpu::Stream::create(true, true);
     krea::Scene scene({checkpoint, {}, check::repo("native/assets/qwen2-tokenizer"),
                        check::model("vae/qwen_image_vae.safetensors"), 0, 0,
                        check::data(fs::path("krea") / krea::k_grounded_encoder)});
-    const auto filter = h3::os::env_var("KREA_REGIONAL_CASE");
+    const auto filter = tela::os::env_var("KREA_REGIONAL_CASE");
     const auto cases = routed ? root / "routed-diagnostic" : root;
     int evaluated = 0;
     bool pass = true;

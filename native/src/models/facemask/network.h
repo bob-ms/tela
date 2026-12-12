@@ -10,7 +10,7 @@
 #include <string_view>
 #include <unordered_map>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 
 struct Map {
   float* data;

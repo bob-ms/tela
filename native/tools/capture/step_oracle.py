@@ -7,7 +7,7 @@ Reads request.safetensors and steps.safetensors from DIR. Weights are loaded one
 checkpoint (un-rotated by the 256-wide Hadamard in FP64), with any fold LoRAs added in FP64 (strength * alpha / rank, or
 strength when .alpha is absent). Every op after that runs in exact FP32 (allow_tf32=False) with exact per-head SDPA.
 Writes step<S>.denoised_video and step<S>.next_video in FP32 to --out, and prints rel L2 of the reference capture (and
-optional --compare engine latents saved by h3-validate --save) against the FP32 oracle.
+optional --compare engine latents saved by tela-validate --save) against the FP32 oracle.
 """
 import argparse
 import math

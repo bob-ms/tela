@@ -2,7 +2,7 @@
 
 #include "core/safetensors.h"
 
-namespace h3::models::krea::quantization {
+namespace tela::models::krea::quantization {
 
 void validate(const Safetensors& file);
 

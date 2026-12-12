@@ -7,7 +7,7 @@
 #include <array>
 #include <optional>
 
-namespace h3::models::krea::adapters {
+namespace tela::models::krea::adapters {
 
 struct Layer {
   std::vector<lora::Factors> factors, chunks;

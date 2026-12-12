@@ -13,7 +13,7 @@
 #include <iterator>
 #include <stdexcept>
 
-namespace h3::cli::serve_detail {
+namespace tela::cli::serve_detail {
 namespace {
 
 constexpr int k_preview_edge = 256;
@@ -25,11 +25,11 @@ void append_jpeg(void* ctx, void* data, int bytes) {
 
 }
 
-std::shared_ptr<const JobPreview> PreviewEncoder::encode(const h3_progress_event& ev) {
+std::shared_ptr<const JobPreview> PreviewEncoder::encode(const tela_progress_event& ev) {
   constexpr int h3_channels = std::size(k_latent_to_rgb[0]);
   constexpr int krea_channels = std::size(k_krea_latent_to_rgb[0]);
   const int channels = ev.latent_channels == 0 ? h3_channels : ev.latent_channels;
-  if (ev.stage != H3_STAGE_STEP_X0 || !ev.denoised || ev.video_w <= 0 || ev.video_h <= 0 || ev.video_t <= 0 ||
+  if (ev.stage != TELA_STAGE_STEP_X0 || !ev.denoised || ev.video_w <= 0 || ev.video_h <= 0 || ev.video_t <= 0 ||
       ev.step < 0 || ev.step >= ev.steps || (channels != h3_channels && channels != krea_channels)) return {};
 
   const std::size_t cells = std::size_t(ev.video_w) * ev.video_h;

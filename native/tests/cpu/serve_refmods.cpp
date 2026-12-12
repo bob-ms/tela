@@ -17,9 +17,9 @@
 namespace {
 
 namespace fs = std::filesystem;
-namespace refmod = h3::refmod;
-namespace engine = h3::engine;
-namespace cli = h3::cli;
+namespace refmod = tela::refmod;
+namespace engine = tela::engine;
+namespace cli = tela::cli;
 using check::require;
 using Json = nlohmann::json;
 
@@ -27,8 +27,8 @@ refmod::Item make_item(refmod::Kind kind, int t, int h, int w, std::string name)
   refmod::Item item;
   item.kind = kind, item.t = t, item.h = h, item.w = w, item.name = std::move(name);
   const std::size_t floats = kind == refmod::Kind::audio
-                                 ? std::size_t(h3::model::audio_in) * h3::model::audio_streams * t
-                                 : std::size_t(h3::model::latent_channels) * t * h * w;
+                                 ? std::size_t(tela::model::audio_in) * tela::model::audio_streams * t
+                                 : std::size_t(tela::model::latent_channels) * t * h * w;
   item.latent.assign(floats, 0.25f);
   return item;
 }
@@ -76,13 +76,13 @@ struct Vram {
 void write_fixtures(const fs::path& dir) {
   std::vector<refmod::Item> alpha = {make_item(refmod::Kind::image, 1, 8, 8, "Alpha")};
   alpha[0].description = "single view", alpha[0].concept_type = "character";
-  refmod::save(dir / "alpha.safetensors", alpha, {}, h3::Dtype::f16);
+  refmod::save(dir / "alpha.safetensors", alpha, {}, tela::Dtype::f16);
 
   std::vector<refmod::Item> beta = {make_item(refmod::Kind::image, 1, 4, 4, "face"),
                                     make_item(refmod::Kind::video, 3, 4, 6, "turn"),
                                     make_item(refmod::Kind::audio, 5, 0, 0, "voice")};
   beta[0].description = "first member", beta[0].concept_type = "style";
-  refmod::save(dir / "beta.safetensors", beta, "Beta Bundle", h3::Dtype::f32);
+  refmod::save(dir / "beta.safetensors", beta, "Beta Bundle", tela::Dtype::f32);
 
   check::write_text(dir / "corrupt.safetensors", "not a safetensors file");
   check::write_text(dir / ".gamma.123.partial.safetensors", "partial");
@@ -179,7 +179,7 @@ void test_create(httplib::Client& c, const fs::path& dir, const fs::path& src, F
   require(vram.parks == 1, "low free VRAM parks the resident weights before baking");
 
   const engine::RefModBuild& b = baker.seen.back();
-  require(b.dtype == h3::Dtype::f16 && b.max_frames == 121 && b.max_seconds == 15.0 && b.retention == 1.0f,
+  require(b.dtype == tela::Dtype::f16 && b.max_frames == 121 && b.max_seconds == 15.0 && b.retention == 1.0f,
           "create defaults");
   require(b.options == std::vector<std::string>{"models=/m", "video-vae=/m/vae/enc.safetensors"}, "server bake options");
   require(b.sources.size() == 2 && b.sources[0].kind == engine::RefModKind::image && b.sources[0].megapixels == 1.0 &&
@@ -205,7 +205,7 @@ void test_create(httplib::Client& c, const fs::path& dir, const fs::path& src, F
               over["concept_type"] == "generic",
           "overwrite replaces with a v4 refmod: " + over.dump());
   require(vram.parks == 1, "enough free VRAM bakes without parking");
-  require(baker.seen.back().dtype == h3::Dtype::bf16 && baker.seen.back().retention < 0.5f, "dtype and retention preset");
+  require(baker.seen.back().dtype == tela::Dtype::bf16 && baker.seen.back().retention < 0.5f, "dtype and retention preset");
 
   baker.fail = true;
   require(body_of(post(c, {{"id", "broken"}, {"sources", Json::array({source(src / "0.png")})}}), 500, "bake failure")

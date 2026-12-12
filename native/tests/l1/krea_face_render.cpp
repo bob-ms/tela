@@ -24,9 +24,9 @@
 namespace {
 
 namespace fs = std::filesystem;
-namespace krea = h3::models::krea;
-using h3::Safetensors;
-using h3::read_as;
+namespace krea = tela::models::krea;
+using tela::Safetensors;
+using tela::read_as;
 using Json = nlohmann::json;
 
 struct ImageBars {
@@ -38,18 +38,18 @@ Json read_image_gate(const fs::path& path) {
   std::ifstream input(path, std::ios::binary);
   check::require(input.is_open(), "cannot open frozen Stage 3 image bar");
   const std::string bytes{std::istreambuf_iterator<char>(input), {}};
-  check::require(h3::Sha256::hex_of(bytes.data(), bytes.size()) == sha, "Stage 3 image bar SHA-256 mismatch");
+  check::require(tela::Sha256::hex_of(bytes.data(), bytes.size()) == sha, "Stage 3 image bar SHA-256 mismatch");
   return Json::parse(bytes);
 }
 Json read(const fs::path& path) { return Json::parse(std::ifstream(path)); }
 
-h3::media::Rgb8View rgb8(const h3::engine::Picture& image) {
+tela::media::Rgb8View rgb8(const tela::engine::Picture& image) {
   return {image.rgb, {image.height, image.width}};
 }
 
 struct Crop {
-  h3::engine::PixelBox box;
-  h3::media::ImageSize upscale;
+  tela::engine::PixelBox box;
+  tela::media::ImageSize upscale;
   std::vector<float> mask;
 };
 
@@ -75,7 +75,7 @@ struct Error {
   }
 };
 
-void compare(const h3::engine::RenderResult& result, h3::media::Rgb8View base, h3::media::Rgb8View oracle,
+void compare(const tela::engine::RenderResult& result, tela::media::Rgb8View base, tela::media::Rgb8View oracle,
              const Crop& crop, const ImageBars& bars) {
   check::require(result.width == base.size.w && result.height == base.size.h && result.frame_count == 1 &&
                      oracle.size == base.size && result.frames.size() == oracle.pixels.size(), "whole-frame geometry drift");
@@ -150,7 +150,7 @@ void replay(krea::Scene& scene, const fs::path& dump, const krea::FaceCrop& patc
             cudaStream_t stream) {
   using Bf16 = __nv_bfloat16;
   constexpr int steps = krea::Config::regional_steps;
-  constexpr int stride = h3::wan_vae::ImageVae::spatial_ratio;
+  constexpr int stride = tela::wan_vae::ImageVae::spatial_ratio;
   const auto up = read_as<float>(Safetensors(dump / "up.safetensors"), "image");
   const auto initial = read_as<float>(Safetensors(dump / "latent.safetensors"), "raw");
   const auto fitted = krea::edit::fit(patch.cond.reference.value(), patch.upscale);
@@ -206,7 +206,7 @@ void replay(krea::Scene& scene, const fs::path& dump, const krea::FaceCrop& patc
 void render_case(krea::Scene& scene, const fs::path& path, std::string_view mode, const ImageBars& bars,
                  const ForwardBars& forward_bars, bool forward_only, bool native_masks, cudaStream_t stream) {
   const auto manifest = read(path / "manifest.json");
-  const auto keyframe = h3::engine::read_picture(path / "keyframe.png");
+  const auto keyframe = tela::engine::read_picture(path / "keyframe.png");
   const auto base = rgb8(keyframe);
   const auto recipe = manifest.at("recipe");
   const auto active = recipe.at("faces").size();
@@ -215,7 +215,7 @@ void render_case(krea::Scene& scene, const fs::path& path, std::string_view mode
   check::require(face.at("slot") == 0 && manifest.at("characters").at(1).at("denoise") == 0, "wrong K4 slot order");
   const auto dir = path / mode;
   const auto crop = load_crop(Safetensors(dir / "masks/masks.safetensors"), 0);
-  const auto reference = h3::engine::read_picture(path / face.at("ref").get<std::string>());
+  const auto reference = tela::engine::read_picture(path / face.at("ref").get<std::string>());
   const auto ref8 = rgb8(reference);
   std::vector<float> ref(ref8.pixels.size());
   std::ranges::transform(ref8.pixels, ref.begin(), [](std::uint8_t x) { return float(x) / 255.f; });
@@ -230,24 +230,24 @@ void render_case(krea::Scene& scene, const fs::path& path, std::string_view mode
                          krea::Lora{check::model("loras" / fs::path(face.at("lora").get<std::string>())),
                                     float(face.at("strength").get<double>() * krea::face::k_lora_scale)}};
   const auto prompt = face.at("prompt").get<std::string>();
-  const krea::FaceCrop patch{crop.box, crop.upscale, crop.mask, {h3::media::RgbView{ref, ref8.size}, prompt,
+  const krea::FaceCrop patch{crop.box, crop.upscale, crop.mask, {tela::media::RgbView{ref, ref8.size}, prompt,
                              krea::face::k_seed, face.at("denoise").get<double>(), loras}};
   std::printf("%s %.*s\n", path.filename().string().c_str(), int(mode.size()), mode.data());
   if (forward_only || !forward_bars.envelope.is_null()) replay(scene, dir / "dump/face0", patch, forward_bars, stream);
   if (forward_only) return;
-  const auto oracle = h3::engine::read_picture(dir / "exact/render.png");
-  std::vector<h3_progress_event> events;
-  const auto observe = [](void* ctx, const h3_progress_event* event) {
-    static_cast<std::vector<h3_progress_event>*>(ctx)->push_back(*event);
+  const auto oracle = tela::engine::read_picture(dir / "exact/render.png");
+  std::vector<tela_progress_event> events;
+  const auto observe = [](void* ctx, const tela_progress_event* event) {
+    static_cast<std::vector<tela_progress_event>*>(ctx)->push_back(*event);
   };
   const auto start = std::chrono::steady_clock::now();
   const krea::SceneProgress progress{nullptr, observe, &events};
-  const std::array inputs{h3_picture{base.pixels.data(), base.size.w, base.size.h, 0, 0},
-                          h3_picture{ref8.pixels.data(), ref8.size.w, ref8.size.h, 0, 0}};
+  const std::array inputs{tela_picture{base.pixels.data(), base.size.w, base.size.h, 0, 0},
+                          tela_picture{ref8.pixels.data(), ref8.size.w, ref8.size.h, 0, 0}};
   const std::array characters{
-      h3::engine::Character{.look = {loras[1].path.string(), face.at("strength"), prompt}, .denoise = patch.cond.denoise,
+      tela::engine::Character{.look = {loras[1].path.string(), face.at("strength"), prompt}, .denoise = patch.cond.denoise,
                             .ref = 1, .mask = {}},
-      h3::engine::Character{.look = {}, .denoise = 0., .ref = 0, .mask = {}},
+      tela::engine::Character{.look = {}, .denoise = 0., .ref = 0, .mask = {}},
   };
   const auto result = native_masks ? scene.render(inputs, characters, loras[0], stream, progress)
                                    : scene.render(base, std::span(&patch, 1), stream, progress);
@@ -256,11 +256,11 @@ void render_case(krea::Scene& scene, const fs::path& path, std::string_view mode
               wall_s, result.encode_ms / 1000., result.sample_ms / 1000., result.decode_ms / 1000.,
               double(result.peak_bytes) / (1 << 20));
   const int steps = int(result.step_ms.size());
-  check::require(steps == krea::Config::regional_steps && !events.empty() && events.back().stage == H3_STAGE_DONE,
+  check::require(steps == krea::Config::regional_steps && !events.empty() && events.back().stage == TELA_STAGE_DONE,
                  "expected one active face pass and final progress notification");
   int seen = 0;
   for (const auto& event : events)
-    if (event.stage == H3_STAGE_STEP_X0)
+    if (event.stage == TELA_STAGE_STEP_X0)
       check::require(event.step == seen++ && event.steps == steps, "face sampler progress must cover each step in order");
   check::require(seen == steps, "face sampler did not report all steps");
   compare(result, base, rgb8(oracle), crop, bars);
@@ -272,9 +272,9 @@ int main() {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   return test_gpu::run("krea_face_render", [] {
     const auto root = check::data("goldens/krea/stage3");
-    const auto mode = h3::os::env_var("KREA_FACE_MODE");
-    const auto filter = h3::os::env_var("KREA_FACE_CASE");
-    const auto mask_filter = h3::os::env_var("KREA_FACE_MASK");
+    const auto mode = tela::os::env_var("KREA_FACE_MODE");
+    const auto filter = tela::os::env_var("KREA_FACE_CASE");
+    const auto mask_filter = tela::os::env_var("KREA_FACE_MASK");
     const bool forward_only = mode == "replay" || mode == "replay-measure";
     const bool native_masks = mode == "native";
     const auto image = (forward_only || mode == "measure") ? ImageBars{} : ImageBars{
@@ -283,13 +283,13 @@ int main() {
         read(root / "bars/face-forward-envelope.json").at("per_step"),
         read(root / "bars/face-forward-spread.json").at("per_step")};
     const auto checkpoint = check::model("diffusion_models/Krea 2/realistic/SICK_OLLIE_Krea2-int8_convrot.safetensors");
-    h3::models::facemask::Assets masks;
+    tela::models::facemask::Assets masks;
     if (native_masks) {
       const auto dir = check::models_dir() / "facemask";
-      using namespace h3::models::facemask;
+      using namespace tela::models::facemask;
       masks = {dir / k_face_file, dir / k_person_file, dir / k_parser_file};
     }
-    auto stream = h3::gpu::Stream::create(true, true);
+    auto stream = tela::gpu::Stream::create(true, true);
     krea::Scene scene({checkpoint, {}, check::repo("native/assets/qwen2-tokenizer"),
                        check::model("vae/qwen_image_vae.safetensors"), 0, 0,
                        check::data(fs::path("krea") / krea::k_grounded_encoder), masks});

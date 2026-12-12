@@ -9,7 +9,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace h3::models::krea::sampler {
+namespace tela::models::krea::sampler {
 namespace {
 
 constexpr double k_flux_mu = 1.15;

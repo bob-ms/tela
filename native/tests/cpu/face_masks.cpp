@@ -7,7 +7,7 @@
 
 namespace {
 
-using namespace h3::models::facemask;
+using namespace tela::models::facemask;
 constexpr Box k_background{283, 450, 312, 487};
 constexpr Box k_left{567, 319, 729, 536};
 constexpr Box k_right{1231, 264, 1407, 513};
@@ -44,12 +44,12 @@ void accepts_an_exact_quarter() {
 
 constexpr Box k_left_region_face{44, 104, 84, 152};
 constexpr Box k_right_region_face{172, 104, 212, 152};
-constexpr h3::engine::FaceRegion k_left_region{0, 0, .5, 1}, k_right_region{.5, 0, 1, 1};
-constexpr h3::media::ImageSize k_square{256, 256};
+constexpr tela::engine::FaceRegion k_left_region{0, 0, .5, 1}, k_right_region{.5, 0, 1, 1};
+constexpr tela::media::ImageSize k_square{256, 256};
 
 void allows_missing_legacy_slots() {
   constexpr Box boxes[]{k_left_region_face};
-  const h3::engine::FaceMaskOptions options{.allow_fewer = true};
+  const tela::engine::FaceMaskOptions options{.allow_fewer = true};
   const auto one = select(boxes, 2, k_square, options);
   check::require(one.slots == std::vector<std::optional<Box>>{k_left_region_face, std::nullopt} && one.extra_faces == 0,
                  "keep a detected face in the first slot");
@@ -100,7 +100,7 @@ void measures_region_distance_in_normalized_coordinates() {
                  "do not measure distance in pixels on a non-square frame");
 }
 
-constexpr h3::engine::FaceRegion k_drawn_left{.125, .25, .375, .75};
+constexpr tela::engine::FaceRegion k_drawn_left{.125, .25, .375, .75};
 constexpr Box k_drawn_left_box{32, 64, 96, 192};
 
 void crops_a_forced_box_as_drawn_where_nothing_is_detected() {
@@ -120,7 +120,7 @@ void takes_the_detected_face_under_a_forced_box_out_of_the_matching() {
 void matches_the_unforced_character_by_its_region_and_counts_extras() {
   constexpr Box boxes[]{k_left_region_face, k_right_region_face};
   const auto result = select(boxes, 2, k_square, {.regions = {k_left_region, k_right_region},
-                                                  .forced = {std::nullopt, h3::engine::FaceRegion{.5, .75, .75, 1}}});
+                                                  .forced = {std::nullopt, tela::engine::FaceRegion{.5, .75, .75, 1}}});
   check::require(result.slots == std::vector<std::optional<Box>>{k_left_region_face, Box{128, 192, 192, 256}} &&
                      result.extra_faces == 1,
                  "the unforced character keeps its own region's face, and a face under no forced box is an extra");
@@ -135,14 +135,14 @@ void refuses_a_missing_unforced_face_without_allow_fewer() {
 
 void refuses_a_tiny_forced_box() {
   const auto error = check::error_of([&] {
-    select({}, 1, k_square, {.regions = {k_left_region}, .forced = {h3::engine::FaceRegion{.1, .1, .15, .5}}});
+    select({}, 1, k_square, {.regions = {k_left_region}, .forced = {tela::engine::FaceRegion{.1, .1, .15, .5}}});
   });
   check::require(error == "Forced face boxes must be at least 16 px on each side", "tiny forced box: " + error);
 }
 
 void makes_masks_exclusive_at_the_seam() {
-  constexpr h3::media::ImageSize frame{170, 190};
-  constexpr h3::engine::PixelBox full{0, 0, frame.w, frame.h};
+  constexpr tela::media::ImageSize frame{170, 190};
+  constexpr tela::engine::PixelBox full{0, 0, frame.w, frame.h};
   const auto i = [&](int x, int y) { return std::size_t(y) * frame.w + x; };
   std::vector<float> left(i(0, frame.h)), right(left.size());
   for (int y = 52; y < 117; ++y) {
@@ -163,8 +163,8 @@ void makes_masks_exclusive_at_the_seam() {
 }
 
 void protects_tilted_parser_features() {
-  constexpr h3::media::ImageSize frame{170, 190};
-  constexpr h3::engine::PixelBox full{0, 0, frame.w, frame.h};
+  constexpr tela::media::ImageSize frame{170, 190};
+  constexpr tela::engine::PixelBox full{0, 0, frame.w, frame.h};
   const auto i = [&](int x, int y) { return std::size_t(y) * frame.w + x; };
   std::vector<float> left(i(0, frame.h)), right(left.size());
   for (int y = 52; y < 117; ++y) {
@@ -181,7 +181,7 @@ void protects_tilted_parser_features() {
 }
 
 void resizes_parser_rgb() {
-  using h3::media::ImageSize;
+  using tela::media::ImageSize;
   struct Resize { ImageSize src, dst; std::string_view sha; };
   constexpr Resize cases[]{
       {{5, 3}, {3, 4}, "6bb040e8c62ba1d59e1a8ecc6d808c08a12a436b7bff09ff1a0224559c0a3269"},
@@ -189,10 +189,10 @@ void resizes_parser_rgb() {
       {{31, 43}, {13, 19}, "501d4d489c22fa871d7cb0228a6190cbb6c0761fdf6d213edece3b80b61d2b10"},
   };
   for (const auto& [src, dst, sha] : cases) {
-    std::vector<std::uint8_t> rgb(h3::media::rgb_elements(src));
+    std::vector<std::uint8_t> rgb(tela::media::rgb_elements(src));
     for (std::size_t i = 0; i < rgb.size(); ++i) rgb[i] = (std::uint64_t(i) * (i + 47) + 29) % 251;
-    const auto actual = h3::media::resize_bilinear_aa({rgb, src}, dst);
-    check::require(h3::Sha256::hex_of(actual.data(), actual.size()) == sha, "uint8 antialias differs from Torchvision");
+    const auto actual = tela::media::resize_bilinear_aa({rgb, src}, dst);
+    check::require(tela::Sha256::hex_of(actual.data(), actual.size()) == sha, "uint8 antialias differs from Torchvision");
   }
 }
 

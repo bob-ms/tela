@@ -11,7 +11,7 @@
 #include <string>
 #include <thread>
 
-namespace h3::vae {
+namespace tela::vae {
 namespace {
 
 constexpr int k_pillow_bits = 22;
@@ -268,7 +268,7 @@ std::vector<std::uint8_t> fit_cover(const std::uint8_t* rgb, int width, int heig
 
 }
 
-namespace h3::media {
+namespace tela::media {
 
 namespace {
 std::vector<std::uint8_t> resize_rgb8(Rgb8View input, ImageSize size, vae::Filter filter) {

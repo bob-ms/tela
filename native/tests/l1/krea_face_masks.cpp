@@ -15,11 +15,11 @@
 namespace {
 
 namespace fs = std::filesystem;
-namespace face = h3::models::krea::face;
-namespace fm = h3::models::facemask;
-namespace engine = h3::engine;
+namespace face = tela::models::krea::face;
+namespace fm = tela::models::facemask;
+namespace engine = tela::engine;
 using engine::PixelBox;
-using h3::media::ImageSize;
+using tela::media::ImageSize;
 using nlohmann::json;
 
 json read_json(const fs::path& path) {
@@ -75,7 +75,7 @@ Limits limits(const fs::path& root) {
   std::ifstream file(root / "bars/face-masks.json", std::ios::binary);
   check::require(file.good(), "Cannot open frozen Stage 4b mask bars");
   const std::string bytes{std::istreambuf_iterator<char>(file), {}};
-  check::require(h3::Sha256::hex_of(bytes.data(), bytes.size()) == sha, "Stage 4b mask bars SHA-256 mismatch");
+  check::require(tela::Sha256::hex_of(bytes.data(), bytes.size()) == sha, "Stage 4b mask bars SHA-256 mismatch");
   const auto bars = json::parse(bytes).at("limits");
   return {bars.at("box_iou"), bars.at("mask_iou"), bars.at("soft_mask_l1")};
 }
@@ -244,15 +244,15 @@ fm::Assets model_assets() {
           check::model(fs::path("facemask") / fm::k_parser_file)};
 }
 
-h3::engine::Picture read_frame(const fs::path& root, const std::string& id) {
+tela::engine::Picture read_frame(const fs::path& root, const std::string& id) {
   const auto cases = read_json(root / "manifest.json").at("cases");
   const auto entry = std::ranges::find_if(cases, [&](const auto& c) { return c.at("id") == id; });
   check::require(entry != cases.end(), "Unknown Stage 4b case: " + id);
   auto path = root / entry->at("input").get<std::string>();
   if (id == "two-faces") path.replace_filename("image.rgb8.png");
-  const auto frame = h3::engine::read_picture(path);
+  const auto frame = tela::engine::read_picture(path);
   const auto want = entry->at("rgb8_sha256").get<std::string>();
-  check::require(h3::Sha256::hex_of(frame.rgb.data(), frame.rgb.size()) == want, "Decoded RGB8 differs from Stage 4b oracle");
+  check::require(tela::Sha256::hex_of(frame.rgb.data(), frame.rgb.size()) == want, "Decoded RGB8 differs from Stage 4b oracle");
   return frame;
 }
 
@@ -262,7 +262,7 @@ void check_native(const fs::path& root, const std::string& id, std::string_view 
   const auto& call = reference.at("cases").at(id).at("calls").at(name);
   const auto& expected = call.at("modes").at(kind);
   const auto frame = read_frame(root, id);
-  const auto input = h3::media::Rgb8View{frame.rgb, {frame.height, frame.width}};
+  const auto input = tela::media::Rgb8View{frame.rgb, {frame.height, frame.width}};
   const auto assets = model_assets();
   const auto options = options_of(call, kind);
   const auto render = [&] { return face::masks(input, call.at("count"), options, assets, {0, 0, nullptr}); };

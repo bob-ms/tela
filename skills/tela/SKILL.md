@@ -1,6 +1,6 @@
 ---
 name: tela
-version: 0.5.19
+version: 0.5.20
 description: Run bare-metal multi-model video, audio, high-resolution image generation, and 2D/3D upscaling with sfumato-ai/tela. Pick a model under models/ and tasks/<model>/, or an engine-wide playbook in tasks/ (upscale, low-vram-ram, serve, quantize).
 ---
 
@@ -42,9 +42,10 @@ Universal `tela render` flags:
 
 | Flag | What it does |
 |---|---|
-| `--checkpoint <file>` / `--preset <name>` | Select a diffusion checkpoint or named preset |
-| `--lora <file[:strength[:fold\|branch\|ref]]\|none>` | Load LoRA (repeatable); `:fold` on INT8/BF16, `:branch` on INT4/NVFP4, `:ref` for reference-row adapters |
+| `--checkpoint <file>` / `--preset <name>` | Select a diffusion checkpoint or named preset; omitting both auto-loads `presets/default.txt` (default checkpoint, 6-step Pika LoRA, knots, `spark=on`) and logs `default.txt (auto)` at startup |
+| `--lora <file[:strength[:fold\|branch\|ref]]\|none>` | Load LoRA (repeatable); `:fold` on INT8/BF16, `:branch` on INT4/NVFP4, `:ref` for reference-row adapters; duplicate `--lora` files are automatically deduplicated (last wins) with a warning — raise `:<strength>` (e.g. `--lora <file>:2.0`) instead of passing the same file twice |
 | `-i` / `--input` / `--ref <path[:size][:w<spec>]>` | Repeatable image, video, or audio input/reference (`-i`/`--input` aliases `--ref`) |
+| `--controlnet <file[:strength[:start[:end]]]\|off\|none>` / `--control <image\|video\|off\|none>` | Model-agnostic ControlNet weights (`model_patches/`, defaults `1.0:0.0:1.0`) and guide media (video or still; supported models only, currently MiniMax-H3 video INT8/BF16) |
 | `--upscaler <name\|path\|off>[:x<f>][:quant=int8\|bf16][:vae=<p>][:<k>=<v>]` | Standalone or chained 2D/3D upscaler (`relayvsr`, `relayvsr-x2`, `seedvr2`, `seedvr2-7b`); standalone omits `--checkpoint`/`--prompt` and preserves native FPS + audio |
 | `--prompt <text\|@file>` | Prompt text or `@/abs/prompt.txt` (CLI only; HTTP endpoints take literal strings) |
 | `--size <WxH\|Xmp>` / `--frames <N>` | Output resolution (multiples of 32) and frame count (`1` for stills) |
@@ -64,7 +65,7 @@ Universal `tela render` flags:
 3. `$COMFYUI_MODELS` (auto-discovers `~/ComfyUI/models`, or `%USERPROFILE%\Documents\ComfyUI\models` on Windows) — read-only fallback (`COMFYUI_MODELS=off` disables).
 4. Explicit paths (`/abs/...`, `./...`) load directly with zero search.
 
-Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/`, `plato_keys/`.
+Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `model_patches/`, `refmods/`, `plato_keys/`.
 
 ## Universal golden rules
 
@@ -85,6 +86,6 @@ tela --version && tela doctor --json
 
 Environment variables (CLI flags always override env):
 
-- `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/h3`)
+- `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/tela`)
 - `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME` (`%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`), `TELA_OVERWRITE` (`0`)
 - `TELA_CRF` (`16`, `libx264` `0..51`), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR`, `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `NO_COLOR`

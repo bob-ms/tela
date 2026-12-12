@@ -15,7 +15,7 @@
 #endif
 #endif
 
-namespace h3::l2 {
+namespace tela::l2 {
 
 enum class Evict : uint8_t {
     none,
@@ -369,9 +369,11 @@ __device__ __forceinline__ void cp_async16(uint32_t dst, const void* gmem) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(gmem) : "memory");
 #else
-    (void)dst;
-    (void)gmem;
+    const uint4 v = *static_cast<const uint4*>(gmem);
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
 #endif
 }
 
-}  // namespace h3::l2
+}  // namespace tela::l2

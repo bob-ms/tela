@@ -5,12 +5,12 @@
 #include "models/facemask/infer.h"
 #include "models/facemask/network.h"
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 
 inline Map upload(const Network& net, media::ImageSize size, std::span<const float> pixels) {
   const auto input = net.make(size, 3);
   if (!net.ctx.is_measuring()) {
-    H3_CHECK(pixels.size() == input.elements(), "Unexpected face mask input tensor shape");
+    TELA_CHECK(pixels.size() == input.elements(), "Unexpected face mask input tensor shape");
     CUDA_CHECK(cudaMemcpyAsync(input.data, pixels.data(), pixels.size_bytes(), cudaMemcpyHostToDevice, net.ctx.stream));
   }
   return input;
@@ -29,7 +29,7 @@ auto execute(Weights& weights, Execution run, auto&& forward) {
   forward(Network{measure, weights, measure.alloc_ws(k_workspace_bytes)});
   const auto bytes = measure.total_bytes();
   const auto available = vram::usable_bytes(run.device, 0, run.cap_bytes);
-  H3_CHECK(vram::sat_add(bytes, weights.bytes()) <= available, "Not enough VRAM for the face mask model");
+  TELA_CHECK(vram::sat_add(bytes, weights.bytes()) <= available, "Not enough VRAM for the face mask model");
   Arena scratch;
   scratch.resize(bytes);
   gpu::StreamSyncGuard sync(run.stream);

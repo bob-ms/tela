@@ -11,7 +11,7 @@
 #include <optional>
 #include <span>
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 
 struct ForwardShape {
   int height = 0, width = 0, text_rows = 0;

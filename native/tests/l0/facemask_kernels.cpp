@@ -6,7 +6,7 @@
 
 namespace {
 
-namespace fm = h3::models::facemask;
+namespace fm = tela::models::facemask;
 
 void softmax_agrees(int keys) {
   constexpr int rows = 3;
@@ -45,11 +45,11 @@ void weight_alignment() {
   const auto path = scratch.dir / "packed.safetensors";
   const float first = 123.f;
   const std::array second{4.f, 5.f};
-  const std::pair<std::string, h3::TensorView> tensors[]{
-      {"first", {h3::Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&first), sizeof(first)}},
-      {"second", {h3::Dtype::f32, {2}, reinterpret_cast<const std::byte*>(second.data()), sizeof(second)}},
+  const std::pair<std::string, tela::TensorView> tensors[]{
+      {"first", {tela::Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&first), sizeof(first)}},
+      {"second", {tela::Dtype::f32, {2}, reinterpret_cast<const std::byte*>(second.data()), sizeof(second)}},
   };
-  h3::write_safetensors(path, tensors);
+  tela::write_safetensors(path, tensors);
   fm::Weights weights(path);
   weights.upload(nullptr);
   for (const auto& [name, tensor] : tensors) {

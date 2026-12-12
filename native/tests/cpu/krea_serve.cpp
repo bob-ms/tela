@@ -22,7 +22,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using check::require;
 using Json = nlohmann::json;
 using namespace std::chrono_literals;
@@ -631,7 +631,7 @@ void test_standalone_upscaler() {
   auto backend = f.krea_backend();
   backend.allow_local_paths = true;
   write_relayvsr(f.tmp.dir / "diffusion_models" / "relayvsr_x2_lightx2v_int8_convrot.safetensors", 2);
-  write_relayvsr(f.tmp.dir / "diffusion_models" / "relayvsr_x4_int8_convrot.safetensors", 4);
+  write_relayvsr(f.tmp.dir / "diffusion_models" / "relayvsr_x4_int8_convrot.safetensors", 8);
   const auto image = f.tmp.dir / "still.png";
   const auto video = f.tmp.dir / "clip.mp4";
   std::ofstream(image) << 'I';

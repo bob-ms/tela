@@ -5,10 +5,11 @@
 #include "core/safetensors.h"
 #include "engine/image_edit.h"
 #include "gpu/profile.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -23,13 +24,13 @@
 #include <type_traits>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 struct Options;
 
 enum class OptionKind : std::uint8_t { flag, integer, number, text, model_asset, media_input, host_path };
 enum class HttpPolicy : std::uint8_t { deny, allow, bare_model_id, asset_id, upload_only };
-enum class OptionRole : std::uint8_t { none, first_frame, last_frame, edit_canvas, edit_mask, prompt_source };
+enum class OptionRole : std::uint8_t { none, first_frame, last_frame, edit_canvas, edit_mask, prompt_source, latent_only };
 
 struct OptionDef {
   std::string_view key;
@@ -66,6 +67,9 @@ struct ModelSpec {
   bool requires_prompt = true;
   bool is_upscaler = false;
   bool supports_image = true;
+  bool supports_controlnet = false;
+  bool supports_dials = false;
+  bool supports_prompt_refs = false;
   std::size_t min_vram_bytes = 0;
 };
 
@@ -94,6 +98,9 @@ struct RenderResult {
   int latent_t = 0;
   int latent_h = 0;
   int latent_w = 0;
+  std::vector<float> audio_latent;
+  std::array<int, 4> audio_latent_shape{};
+  int audio_latent_ndim = 0;
   int is_cache_hit = 0;
   double encode_ms = 0.0;
   double pack_ms = 0.0;
@@ -107,18 +114,18 @@ struct RenderResult {
 
 enum class HostWeights { parked, dropped };
 
-int render(h3_engine* engine, const h3_inputs* in, h3_outputs* out, const Edits* edits,
+int render(tela_engine* engine, const tela_inputs* in, tela_outputs* out, const Edits* edits,
            std::optional<FaceMaskReport>* face_masks = nullptr);
-HostWeights free_vram(h3_engine& engine, bool drop = false);
+HostWeights free_vram(tela_engine& engine, bool drop = false);
 
 struct Pipeline {
   virtual ~Pipeline() = default;
   virtual ModelSpec spec() const = 0;
   virtual RenderMeta meta() const = 0;
   virtual void configure(const Options& opts, const gpu::Profile& profile, cudaStream_t stream,
-                         h3_progress_fn fn, void* ctx) = 0;
-  virtual RenderResult render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) = 0;
-  virtual RenderResult render_edit(const h3_inputs&, const Edits&, cudaStream_t, h3_progress_fn, void*) {
+                         tela_progress_fn fn, void* ctx) = 0;
+  virtual RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) = 0;
+  virtual RenderResult render_edit(const tela_inputs&, const Edits&, cudaStream_t, tela_progress_fn, void*) {
     throw std::runtime_error("this checkpoint does not support structured image edits");
   }
   virtual HostWeights free_vram(cudaStream_t stream) = 0;
@@ -140,7 +147,7 @@ struct Family {
   std::filesystem::path (*find_default_ckpt)(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) = nullptr;
   std::unique_ptr<Pipeline> (*create)() = nullptr;
   void (*quantize)(const Options& opts, const std::filesystem::path& out, cudaStream_t stream,
-                   h3_progress_fn fn, void* ctx) = nullptr;
+                   tela_progress_fn fn, void* ctx) = nullptr;
   void (*validate_image)(const Options& opts, const Edits& edits) = nullptr;
   std::filesystem::path (*resolve_alias)(std::string_view alias, std::span<const parse::ModelRoot> roots) = nullptr;
 };
@@ -150,17 +157,31 @@ const Family* probe_family(const Safetensors& ckpt);
 const Family* probe_family_path(const std::filesystem::path& path);
 std::optional<ProbedModel> probe_model(const std::filesystem::path& path);
 std::filesystem::path resolve_upscaler_path(const std::filesystem::path& spec,
-                                            std::span<const parse::ModelRoot> roots);
+                                            std::span<const parse::ModelRoot> roots, bool emit_log = true);
 bool codec_gazer_available();
 
 inline double elapsed_ms(std::chrono::steady_clock::time_point t0) noexcept {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-inline void emit_progress(h3_progress_fn fn, void* ctx, h3_stage stage, int step = 0, int steps = 0, int block = 0,
-                          int blocks = 0, int width = 0, int height = 0, int frames = 0) noexcept {
+struct ProgressMeta {
+  const char* gpu_name = nullptr;
+  const char* quant = nullptr;
+  int cc = 0;
+  int resident_blocks = 0;
+  int total_blocks = 0;
+  std::size_t vram_budget = 0;
+  double stage_ms = 0.0;
+  double encode_ms = -1.0;
+  double dit_ms = -1.0;
+  double decode_ms = -1.0;
+};
+
+inline void emit_progress(tela_progress_fn fn, void* ctx, tela_stage stage, int step = 0, int steps = 0, int block = 0,
+                          int blocks = 0, int width = 0, int height = 0, int frames = 0,
+                          const ProgressMeta& meta = {}) noexcept {
   if (!fn) return;
-  h3_progress_event ev{};
+  tela_progress_event ev{};
   ev.stage = stage;
   ev.step = step;
   ev.steps = steps;
@@ -169,6 +190,16 @@ inline void emit_progress(h3_progress_fn fn, void* ctx, h3_stage stage, int step
   ev.width = width;
   ev.height = height;
   ev.frames = frames;
+  ev.gpu_name = meta.gpu_name;
+  ev.quant = meta.quant;
+  ev.cc = meta.cc;
+  ev.resident_blocks = meta.resident_blocks;
+  ev.total_blocks = meta.total_blocks;
+  ev.vram_budget = meta.vram_budget;
+  ev.stage_ms = meta.stage_ms;
+  ev.encode_ms = meta.encode_ms;
+  ev.dit_ms = meta.dit_ms;
+  ev.decode_ms = meta.decode_ms;
   fn(ctx, &ev);
 }
 
@@ -180,7 +211,7 @@ struct MediaInputView {
   float fps = 0.f;
 };
 
-inline MediaInputView require_media_input(const h3_inputs& in, std::string_view tag) {
+inline MediaInputView require_media_input(const tela_inputs& in, std::string_view tag) {
   if (in.guide && in.guide_frames > 0 && in.guide_width > 0 && in.guide_height > 0) {
     return {in.guide, in.guide_frames, in.guide_height, in.guide_width, in.guide_fps};
   }

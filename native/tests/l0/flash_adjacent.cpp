@@ -8,7 +8,7 @@
 #include <limits>
 #include <string_view>
 
-using namespace h3;
+using namespace tela;
 
 namespace {
 

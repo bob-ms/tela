@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <array>
 
-namespace h3::cli::serve_detail {
+namespace tela::cli::serve_detail {
 namespace {
 
 constexpr std::array k_edit_fields{"regions", "characters", "description", "crop", "routing", "face_masks"};

@@ -10,12 +10,13 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::gpu {
+namespace tela::gpu {
 
 struct Facts {
   int cc = 0;
   int sms = 0;
   std::size_t l2 = 0;
+  std::size_t persisting_l2_max = 0;
   std::size_t smem_per_sm = 0;
   std::size_t smem = 0;
   std::size_t vram = 0;

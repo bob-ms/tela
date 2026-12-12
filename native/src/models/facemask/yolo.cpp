@@ -9,7 +9,7 @@
 #include <format>
 #include <utility>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 namespace {
 
 constexpr int k_scales = 3;
@@ -47,7 +47,7 @@ Map bottleneck(const Network& net, Map in, const std::string& name, bool residua
   auto scope = net.ctx.scope();
   const auto hidden = silu(net, in, name + ".cv1", 1, 1);
   const auto result = silu(net, hidden, name + ".cv2", 1, 1);
-  H3_CHECK(result.channels == out.channels && result.size == out.size, "Invalid YOLO bottleneck channels");
+  TELA_CHECK(result.channels == out.channels && result.size == out.size, "Invalid YOLO bottleneck channels");
   if (!net.ctx.is_measuring()) {
     copy_channels(out, result, 0, 0, out.channels, net.ctx.stream);
     if (residual) add(out, in, net.ctx.stream);
@@ -58,7 +58,7 @@ Map bottleneck(const Network& net, Map in, const std::string& name, bool residua
 Map c2f(const Network& net, Map in, int id, int blocks, bool residual = false) {
   const auto prefix = layer(id);
   const auto projected = silu(net, in, prefix + ".cv1");
-  H3_CHECK(projected.channels % 2 == 0 && blocks <= 4, "Invalid YOLO split shape");
+  TELA_CHECK(projected.channels % 2 == 0 && blocks <= 4, "Invalid YOLO split shape");
   const int channels = projected.channels / 2;
   std::array<Map, 6> features{net.make(in.size, channels), net.make(in.size, channels)};
   if (!net.ctx.is_measuring()) {
@@ -102,7 +102,7 @@ Map proto(const Network& net, Map feature) {
   const auto expanded = net.linear(x, "model.22.proto.expand");
   const auto out = net.make({x.size.h * 2, x.size.w * 2}, expanded.channels / 4);
   const auto& bias = net.weights.at("model.22.proto.upsample.bias");
-  H3_CHECK(expanded.channels % 4 == 0 && bias.shape == std::vector<std::int64_t>{out.channels},
+  TELA_CHECK(expanded.channels % 4 == 0 && bias.shape == std::vector<std::int64_t>{out.channels},
            "Invalid YOLO mask prototype upsample shape");
   if (!net.ctx.is_measuring()) shuffle2(expanded, out, net.weights.device(bias), net.ctx.stream);
   return silu(net, silu(net, out, "model.22.proto.cv2", 1, 1), "model.22.proto.cv3");
@@ -121,11 +121,11 @@ Raw forward(Head head, const Network& net, std::span<const float> pixels, media:
   for (int i = 0; i < k_scales; ++i) {
     auto scope = net.ctx.scope();
     const auto box = prediction(net, f[i], 2, i), cls = prediction(net, f[i], 3, i);
-    H3_CHECK(box.channels == k_class_column && cls.channels == 1, "Invalid YOLO prediction head shape");
+    TELA_CHECK(box.channels == k_class_column && cls.channels == 1, "Invalid YOLO prediction head shape");
     Map joined{};
     if (head == Head::segmentation) {
       const auto coefficients = prediction(net, f[i], 4, i);
-      H3_CHECK(coefficients.channels == k_mask_coefficients, "Invalid YOLO mask coefficients shape");
+      TELA_CHECK(coefficients.channels == k_mask_coefficients, "Invalid YOLO mask coefficients shape");
       joined = net.concat(std::array{box, cls, coefficients});
     } else {
       joined = net.concat(std::array{box, cls});
@@ -135,7 +135,7 @@ Raw forward(Head head, const Network& net, std::span<const float> pixels, media:
   }
   if (head == Head::segmentation) {
     const auto prototypes = proto(net, f[0]);
-    H3_CHECK(prototypes.channels == k_mask_coefficients, "Invalid YOLO mask prototype channels");
+    TELA_CHECK(prototypes.channels == k_mask_coefficients, "Invalid YOLO mask prototype channels");
     raw.proto_size = prototypes.size;
     if (!net.ctx.is_measuring()) raw.proto = download(prototypes, net.ctx.stream);
   }
@@ -200,7 +200,7 @@ std::vector<Person> suppress(const Raw& raw, Head head, Letterbox plan) {
 }
 
 Raw infer(Head head, media::Rgb8View image, Letterbox plan, const std::filesystem::path& path, Execution run) {
-  H3_CHECK(!path.empty(), "Krea face masks need the converted YOLO weights under facemask/");
+  TELA_CHECK(!path.empty(), "Krea face masks need the converted YOLO weights under facemask/");
   gpu::DeviceGuard guard(run.device);
   const auto pixels = letterbox(image, plan);
   Weights weights(path);

@@ -10,7 +10,7 @@
 
 #include <format>
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 namespace {
 
 namespace fs = std::filesystem;
@@ -47,7 +47,7 @@ fs::path tokenizer_path(const fs::path& explicit_dir, std::span<const parse::Mod
       if (fs::is_regular_file(exe / dir / k_vocab)) return (exe / dir / k_vocab).parent_path();
   }
   const auto model_vocab = parse::find_first_file(roots, "text_encoders", std::span(&k_vocab, 1));
-  return model_vocab.empty() ? fs::path(H3_ASSETS_DIR) / "qwen2-tokenizer" : model_vocab.parent_path();
+  return model_vocab.empty() ? fs::path(TELA_ASSETS_DIR) / "qwen2-tokenizer" : model_vocab.parent_path();
 }
 
 fs::path find_encoder(std::string_view name, std::span<const parse::ModelRoot> roots) {
@@ -105,18 +105,18 @@ class KreaPipeline final : public engine::Pipeline {
  public:
   engine::ModelSpec spec() const override { return k_spec; }
   engine::RenderMeta meta() const override { return {"krea", options_.assets.checkpoint.stem().string()}; }
-  void configure(const engine::Options& opts, const gpu::Profile&, cudaStream_t, h3_progress_fn, void*) override {
+  void configure(const engine::Options& opts, const gpu::Profile&, cudaStream_t, tela_progress_fn, void*) override {
     auto next = keyframe_options(opts);
     if (!scene_ || options_.assets != next.assets) scene_ = std::make_unique<Scene>(next.assets);
     options_ = std::move(next);
   }
-  engine::RenderResult render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) override {
-    H3_CHECK(!in.guide && !in.sheet && !in.audio && !in.sheet_count && !in.guide_count && !in.audio_ref_count,
+  engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
+    TELA_CHECK(!in.guide && !in.sheet && !in.audio && !in.sheet_count && !in.guide_count && !in.audio_ref_count,
              "Krea scene edits and references are not supported yet");
     check_inputs(in);
     const auto& scene = options_.scene;
     const bool rediverse = scene.rediverse.value_or(true);
-    H3_CHECK(!rediverse || !options_.first_step_lora.path.empty(),
+    TELA_CHECK(!rediverse || !options_.first_step_lora.path.empty(),
              "Krea ReDiverse requires " + std::string(k_rediverse) + " under loras/");
     const bool default_size = in.width == 0 && in.height == 0;
     const SceneRequest request{default_size ? Config::scene_width : in.width, default_size ? Config::scene_height : in.height,
@@ -125,13 +125,13 @@ class KreaPipeline final : public engine::Pipeline {
                                scene.scheduler.value_or(sampler::Scheduler::beta), rediverse};
     return scene_->render(request, stream, {cancel_, fn, ctx});
   }
-  engine::RenderResult render_edit(const h3_inputs& in, const engine::Edits& edits, cudaStream_t stream,
-                                   h3_progress_fn fn, void* ctx) override {
+  engine::RenderResult render_edit(const tela_inputs& in, const engine::Edits& edits, cudaStream_t stream,
+                                   tela_progress_fn fn, void* ctx) override {
     check_inputs(in);
     validate_edit(options_.scene, options_.steps, !options_.loras.empty(), edits);
     if (!edits.characters.empty()) return render_faces(in, edits, stream, {cancel_, fn, ctx});
-    H3_CHECK(!edits.regions.empty(), "Krea regional edits require regions");
-    H3_CHECK(in.sheet_count == 1 && in.sheets && in.sheets[0].rgb,
+    TELA_CHECK(!edits.regions.empty(), "Krea regional edits require regions");
+    TELA_CHECK(in.sheet_count == 1 && in.sheets && in.sheets[0].rgb,
              "Krea regional edits require exactly one scene image");
     auto resolved = edits;
     for (auto& region : resolved.regions)
@@ -150,13 +150,13 @@ class KreaPipeline final : public engine::Pipeline {
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_ = flag; }
 
  private:
-  engine::RenderResult render_faces(const h3_inputs& in, const engine::Edits& edits, cudaStream_t stream,
+  engine::RenderResult render_faces(const tela_inputs& in, const engine::Edits& edits, cudaStream_t stream,
                                     SceneProgress progress) {
-    H3_CHECK(edits.regions.empty() && edits.crop == 0 && !edits.routing,
+    TELA_CHECK(edits.regions.empty() && edits.crop == 0 && !edits.routing,
              "Krea face pass takes a completed keyframe without regional edits");
-    H3_CHECK(in.sheet_count > 0 && in.sheets, "Krea face pass requires a keyframe at image[0]");
+    TELA_CHECK(in.sheet_count > 0 && in.sheets, "Krea face pass requires a keyframe at image[0]");
     const auto& frame = in.sheets[0];
-    H3_CHECK((in.width == 0 && in.height == 0) || (in.width == frame.width && in.height == frame.height),
+    TELA_CHECK((in.width == 0 && in.height == 0) || (in.width == frame.width && in.height == frame.height),
              "Krea face pass preserves keyframe dimensions");
     auto characters = edits.characters;
     for (auto& ch : characters)
@@ -165,11 +165,11 @@ class KreaPipeline final : public engine::Pipeline {
     return scene_->render({in.sheets, std::size_t(in.sheet_count)}, characters, options_.identity, stream, progress, edits.face_masks);
   }
 
-  void check_inputs(const h3_inputs& in) const {
-    H3_CHECK(scene_, "Krea pipeline is not configured");
-    H3_CHECK(!in.request && !in.guide && !in.audio && !in.guide_count && !in.audio_ref_count &&
+  void check_inputs(const tela_inputs& in) const {
+    TELA_CHECK(scene_, "Krea pipeline is not configured");
+    TELA_CHECK(!in.request && !in.guide && !in.audio && !in.guide_count && !in.audio_ref_count &&
                  in.frames >= 0 && in.frames <= 1, "Krea renders one still frame");
-    H3_CHECK(in.cfg_scale <= 1.f && (!in.prompt_neg || !*in.prompt_neg), "Krea does not support negative guidance");
+    TELA_CHECK(in.cfg_scale <= 1.f && (!in.prompt_neg || !*in.prompt_neg), "Krea does not support negative guidance");
   }
 
   KeyframeOptions options_{};

@@ -11,7 +11,7 @@
 #include <cmath>
 #include <format>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 namespace {
 
 using Json = nlohmann::json;
@@ -28,14 +28,14 @@ struct Config {
 Config config(const Weights& weights) {
   const auto model = Json::parse(weights.metadata().at("config"));
   const auto processor = Json::parse(weights.metadata().at("processor"));
-  H3_CHECK(model.at("model_type") == "segformer" && model.at("hidden_act") == "gelu" &&
+  TELA_CHECK(model.at("model_type") == "segformer" && model.at("hidden_act") == "gelu" &&
                model.at("reshape_last_stage") == true && processor.at("resample") == 2 &&
                processor.at("do_resize") == true && processor.at("do_rescale") == true &&
                processor.at("do_normalize") == true,
            "Unsupported face parser architecture or processor");
   auto sizes = [&](const char* key, int limit) {
     const auto values = model.at(key).get<std::array<int, k_stages>>();
-    H3_CHECK(std::ranges::all_of(values, [limit](int i) { return i > 0 && i <= limit; }),
+    TELA_CHECK(std::ranges::all_of(values, [limit](int i) { return i > 0 && i <= limit; }),
              "Unsupported Segformer " + std::string(key));
     return values;
   };
@@ -44,7 +44,7 @@ Config config(const Weights& weights) {
   const auto deviation = processor.at("image_std").get<std::array<float, 3>>();
   const auto scale = processor.at("rescale_factor").get<double>();
   const media::ImageSize input{shape.at("height"), shape.at("width")};
-  H3_CHECK(input.h > 0 && input.h <= 512 && input.w > 0 && input.w <= 512 && std::isfinite(scale) && scale > 0 &&
+  TELA_CHECK(input.h > 0 && input.h <= 512 && input.w > 0 && input.w <= 512 && std::isfinite(scale) && scale > 0 &&
                std::ranges::all_of(deviation, [](float v) { return std::isfinite(v) && v > 0; }),
            "Unsupported face parser input size or normalization");
   return {sizes("depths", 64), sizes("num_attention_heads", 16), sizes("patch_sizes", 7), sizes("strides", 4),
@@ -52,7 +52,7 @@ Config config(const Weights& weights) {
 }
 
 Map attend(const Network& net, Map q, Map k, Map v, int heads) {
-  H3_CHECK(q.channels % heads == 0 && k.channels == q.channels && v.channels == q.channels && k.size == v.size,
+  TELA_CHECK(q.channels % heads == 0 && k.channels == q.channels && v.channels == q.channels && k.size == v.size,
            "Invalid Segformer attention geometry");
   const auto joined = net.make(q.size, q.channels);
   const int d = q.channels / heads;
@@ -81,7 +81,7 @@ void attention(const Network& net, Map x, const std::string& layer, int heads, i
   const auto kv = reduction > 1 ? net.norm(net.conv(in, attn + ".sr", reduction), attn + ".layer_norm", k_norm_epsilon) : in;
   const auto k = net.linear(kv, attn + ".key"), v = net.linear(kv, attn + ".value");
   const auto out = net.linear(attend(net, q, k, v, heads), layer + ".attention.output.dense");
-  H3_CHECK(out.channels == x.channels, "Invalid Segformer output projection");
+  TELA_CHECK(out.channels == x.channels, "Invalid Segformer output projection");
   if (!net.ctx.is_measuring()) add(x, out, net.ctx.stream);
 }
 
@@ -92,7 +92,7 @@ void mix(const Network& net, Map x, const std::string& layer) {
   const auto spatial = net.depthwise(expand, layer + ".mlp.dwconv.dwconv");
   if (!net.ctx.is_measuring()) norm::gelu_exact(spatial.data, spatial.elements(), net.ctx.stream);
   const auto out = net.linear(spatial, layer + ".mlp.dense2");
-  H3_CHECK(out.channels == x.channels, "Invalid Segformer MLP output shape");
+  TELA_CHECK(out.channels == x.channels, "Invalid Segformer MLP output shape");
   if (!net.ctx.is_measuring()) add(x, out, net.ctx.stream);
 }
 
@@ -128,7 +128,7 @@ Plane classify(const Network& net, const Config& cfg, std::span<const float> inp
   std::array<Map, k_stages> stages{};
   for (int i = 0; i < k_stages; ++i) x = stages[i] = encode(net, x, i, cfg);
   const auto logits = decode(net, stages);
-  H3_CHECK(logits.channels <= 255, "Invalid Segformer number of labels");
+  TELA_CHECK(logits.channels <= 255, "Invalid Segformer number of labels");
   const auto classes = net.ctx.alloc<std::uint8_t>(size.h, size.w);
   if (net.ctx.is_measuring()) return {};
   argmax(logits, size, classes.data, net.ctx.stream);
@@ -143,8 +143,8 @@ Plane classify(const Network& net, const Config& cfg, std::span<const float> inp
 std::vector<Plane> labels(media::Rgb8View image, std::span<const engine::PixelBox> crops,
                           const std::filesystem::path& path, Execution run) {
   perf::Range range("face_parse");
-  H3_CHECK(!path.empty(), "Krea face masks need the converted Segformer weights under facemask/");
-  H3_CHECK(!crops.empty() && crops.size() <= 2, "Segformer needs one or two face crops");
+  TELA_CHECK(!path.empty(), "Krea face masks need the converted Segformer weights under facemask/");
+  TELA_CHECK(!crops.empty() && crops.size() <= 2, "Segformer needs one or two face crops");
   gpu::DeviceGuard guard(run.device);
   Weights weights(path);
   const auto cfg = config(weights);

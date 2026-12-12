@@ -11,11 +11,11 @@
 
 namespace {
 
-namespace media = h3::media;
-namespace krea = h3::models::krea;
-using h3::engine::Character;
-using h3::engine::PixelBox;
-using h3::Safetensors;
+namespace media = tela::media;
+namespace krea = tela::models::krea;
+using tela::engine::Character;
+using tela::engine::PixelBox;
+using tela::Safetensors;
 using Byte = std::uint8_t;
 
 media::ImageSize image_size(const Safetensors& f, const std::string& name) {
@@ -135,15 +135,15 @@ void check_plan() {
   check::require(krea::face::plan(none).empty(), "zero denoises still plan a render");
 }
 
-void check_zero_render(const h3::engine::Picture& source) {
-  const h3_picture keyframe{source.rgb.data(), source.width, source.height, 0, 0};
-  h3_inputs inputs{};
+void check_zero_render(const tela::engine::Picture& source) {
+  const tela_picture keyframe{source.rgb.data(), source.width, source.height, 0, 0};
+  tela_inputs inputs{};
   inputs.sheets = &keyframe;
   inputs.sheet_count = 1;
-  h3::engine::Edits edits;
+  tela::engine::Edits edits;
   edits.characters = {{.denoise = 0., .ref = 1}, {.denoise = 0., .ref = 2}};
   auto pipe = krea::family().create();
-  h3::engine::Options options;
+  tela::engine::Options options;
   options.device = -1;
   pipe->configure(options, {}, nullptr, nullptr, nullptr);
   const auto result = pipe->render_edit(inputs, edits, nullptr, nullptr, nullptr);
@@ -184,7 +184,7 @@ int check_fixture(const Safetensors& f) {
 
 int main(int argc, char** argv) {
   if (argc == 3 && std::string_view(argv[1]) == "--zero-frame")
-    return check::run("zero face render", [&] { check_zero_render(h3::engine::read_picture(argv[2])); });
+    return check::run("zero face render", [&] { check_zero_render(tela::engine::read_picture(argv[2])); });
   int status = check::run("face plan", check_plan);
   status |= check::run("zero face render", [] { check_zero_render({{0, 63, 255, 70, 3, 92}, 2, 1}); });
   if (argc == 1) return status | check_fixture(Safetensors(check::repo("native/tests/cpu/krea_face.safetensors")));

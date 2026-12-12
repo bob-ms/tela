@@ -9,7 +9,7 @@
 #include <limits>
 #include <utility>
 
-namespace h3::wan_vae {
+namespace tela::wan_vae {
 namespace {
 
 using namespace detail;
@@ -158,11 +158,11 @@ ops::ChwTile chw_tile(const TileGrid& grid, Extent full, int iy, int ix, int cha
 }
 
 TileGrid tile_grid(const nn::Ctx& c, const float* input, float* output, Extent full, int tile_px, int overlap_px) {
-  H3_CHECK(full.h > 0 && full.w > 0 && full.h % k_ratio == 0 && full.w % k_ratio == 0 &&
+  TELA_CHECK(full.h > 0 && full.w > 0 && full.h % k_ratio == 0 && full.w % k_ratio == 0 &&
                full.h <= std::numeric_limits<int>::max() / full.w,
            "ImageVae: expected positive size aligned to spatial ratio");
-  H3_CHECK(tile_px >= 0 && tile_px % k_ratio == 0, "ImageVae: invalid tile size");
-  H3_CHECK(c.is_measuring() || (input != nullptr && output != nullptr && input != output), "ImageVae: invalid I/O");
+  TELA_CHECK(tile_px >= 0 && tile_px % k_ratio == 0, "ImageVae: invalid tile size");
+  TELA_CHECK(c.is_measuring() || (input != nullptr && output != nullptr && input != output), "ImageVae: invalid I/O");
   return build_tile_grid(full.h, full.w, tile_px > 0 ? tile_px : std::max(full.h, full.w), overlap_px, k_ratio);
 }
 
@@ -190,7 +190,7 @@ void encode_tiles(nn::Ctx& c, const EncoderWeights& w, const float* input, float
 }
 
 void decode_tiles(nn::Ctx& c, const DecoderWeights& w, const float* input, float* output, Extent full, int tile_px) {
-  H3_CHECK(tile_px == 0 || tile_px > 2 * k_decode_halo_px, "ImageVae: decode tile must exceed convolution overlap");
+  TELA_CHECK(tile_px == 0 || tile_px > 2 * k_decode_halo_px, "ImageVae: decode tile must exceed convolution overlap");
   const auto grid = tile_grid(c, input, output, full, tile_px, 2 * k_decode_halo_px);
   const Extent latent{full.h / k_ratio, full.w / k_ratio};
   auto scope = c.scope();
@@ -209,7 +209,7 @@ void decode_tiles(nn::Ctx& c, const DecoderWeights& w, const float* input, float
 
 Extent pixel_extent(int lat_h, int lat_w) {
   constexpr int limit = std::numeric_limits<int>::max() / k_ratio;
-  H3_CHECK(lat_h > 0 && lat_h <= limit && lat_w > 0 && lat_w <= limit, "ImageVae: invalid latent size");
+  TELA_CHECK(lat_h > 0 && lat_h <= limit && lat_w > 0 && lat_w <= limit, "ImageVae: invalid latent size");
   return {lat_h * k_ratio, lat_w * k_ratio};
 }
 

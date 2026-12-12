@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 namespace {
 
 void copy_video(const float* src, int src_t, int src_off, float* dst, int dst_t, int dst_off, int count, int hw) {
@@ -165,6 +165,7 @@ Request build_window_request(const Request& base, const ContextWindow& win, bool
   r.video_w = base.video_w;
   r.audio_t = win.audio_len;
   r.audio_scale = base.audio_scale;
+  r.dial_shift = base.dial_shift;
   const int hw = r.video_h * r.video_w;
   const std::size_t vf = std::size_t(latent_channels) * r.video_t * hw;
   const std::size_t af = std::size_t(audio_in) * audio_streams * r.audio_t;
@@ -249,7 +250,7 @@ struct QkvStatsBank {
   std::size_t slot_floats = 0;
   std::size_t slot_bytes = 0;
   std::vector<std::vector<float>> stats;
-  std::vector<std::array<bool, block_count * 2>> valid;
+  std::vector<decltype(Buffers::qkv_stats_valid)> valid;
 };
 
 void copy_qkv_stats_branch0_d2h(const Buffers& b, QkvStatsBank& bank, std::size_t wi, cudaStream_t stream) {
@@ -689,7 +690,7 @@ void stage_phase1_step_noise(const Buffers& b, const Request& base, const Window
       base.step_noise_video[step].size() < ctx.total_v_floats)
     throw std::runtime_error("sampler: missing step_noise_video for phase 1 step " + std::to_string(step));
   const int slot = step & 1;
-  if (st.step_busy[slot]) st.step_ev[slot].sync();
+  if (st.step_busy[slot]) gpu::sync_stage(st.step_ev[slot]);
   copy_video(base.step_noise_video[step].data(), base.video_t, win.video_begin, st.step_nv[slot], ctx.win_t, 0, ctx.win_t, ctx.hw);
   CUDA_CHECK(cudaMemcpyAsync(b.latents.step_noise, st.step_nv[slot], ctx.win_v_floats * sizeof(float),
                              cudaMemcpyHostToDevice, stream));
@@ -748,7 +749,7 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
       marks[std::size_t(step + 1)].record(stream);
     } else {
       marks[1].record(stream);
-      marks[1].sync();
+      gpu::sync_diagnostic(marks[1]);
       float ms_f = 0.f;
       CUDA_CHECK(cudaEventElapsedTime(&ms_f, marks[0], marks[1]));
       result.step_ms.push_back(double(ms_f));
@@ -874,7 +875,7 @@ void prepare_phase2_state(Model& model, const Request& base, std::span<const Con
 
   const int spark_warmup = plan::warmup_steps(ctx.win_attn, ctx.eval_count);
   const int p2_spark_steps = ctx.eval_count - std::max(ctx.seq_evals, spark_warmup);
-  if (ctx.win_attn.variant == plan::Variant::spark && p2_spark_steps >= 2) {
+  if (ctx.win_attn.variant == plan::Variant::spark && ctx.win_attn.reblock_reuse && p2_spark_steps >= 2) {
     std::size_t total_bytes = 0;
     for (const ContextWindow& w : windows) {
       const int sp = plan::spark::sparse_rows(w.layout.plan);
@@ -974,7 +975,7 @@ void stage_joint_window(const Buffers& b, const Request& base, const WindowConte
                         std::size_t wi, const std::vector<float>& x_video, const std::vector<float>& x_audio,
                         std::size_t clean_a_slot, std::size_t mask_a_slot, std::size_t mask_v_slot, WinSlot& sl,
                         cudaStream_t stream) {
-  if (sl.h2d_busy) sl.h2d_ev.sync();
+  if (sl.h2d_busy) gpu::sync_stage(sl.h2d_ev);
   copy_video(x_video.data(), base.video_t, win.video_begin, sl.x_v, ctx.win_t, 0, ctx.win_t, ctx.hw);
   copy_audio(x_audio.data(), base.audio_t, win.audio_begin, sl.x_a, ctx.win_audio_t, 0, ctx.win_audio_t);
   if (clean_a_slot > 0 && base.clean_audio.size() >= ctx.total_a_floats)
@@ -1042,7 +1043,7 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     auto retire = [&](std::size_t r_wi, int r_slot) {
       const ContextWindow& rw = windows[r_wi];
       WinSlot& rsl = slots.s[r_slot];
-      rsl.d2h_ev.sync();
+      gpu::sync_download(rsl.d2h_ev);
       if (r_wi > 0) {
         const double l1 = overlap_rel_l1(prev_den_v.data(), windows[r_wi - 1].video_begin, ctx.win_t, rsl.den_v, rw.video_begin, ctx.win_t, ctx.hw);
         seam_sum += l1; seam_max = std::max(seam_max, l1); ++seam_pairs;
@@ -1200,10 +1201,14 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
                        const plan::Settings& attention, cudaStream_t stream, int seq_steps) {
   if (windows.empty()) throw std::runtime_error("sampler: render_windowed requires at least one window");
+  if (!base.control_latent.empty())
+    throw std::runtime_error("sampler: render_windowed does not support --controlnet yet; use --window-frames 0 or lower --frames/--size");
   if (base.cfg_scale > 1.0f)
     throw std::runtime_error("sampler: render_windowed does not support CFG (--cfg > 1.0); use --cfg 1.0 or increase --window-frames");
   if (!base.dwd_adapter.empty())
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
+  if (base.stop_after_step > 0)
+    throw std::runtime_error("sampler: render_windowed does not support --stop-after-step; increase --window-frames");
   const int steps = int(base.sigmas.size()) - 1;
   if (steps < 1) throw std::runtime_error("sampler: render_windowed needs at least 2 sigmas");
 

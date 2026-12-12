@@ -5,6 +5,7 @@
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/input.cuh"
+#include "kernels/linear/int8_sm75.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/find_mod.cuh"
 
@@ -18,7 +19,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::linear {
+namespace tela::linear {
 
 namespace {
 
@@ -1614,6 +1615,7 @@ void run_gemm(const typename Adapter::Arguments& args, cudaStream_t stream, cons
   CUDA_CHECK(cudaGetLastError());
 }
 
+
 }
 
 namespace int8 {
@@ -1641,7 +1643,7 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* me
 }
 
 Coded quantize_bf16(const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream) {
-  H3_CHECK(x && memory && rows > 0 && cols > 0, "int8 BF16 rounding: invalid input");
+  TELA_CHECK(x && memory && rows > 0 && cols > 0, "int8 BF16 rounding: invalid input");
   const CodedBuf out = coded_at(memory, rows, cols);
   quantize_to<false>(Bf16Activations{{x}}, out.codes, out.scale, rows, cols, false, 0, stream);
   return out.view();
@@ -1704,6 +1706,10 @@ void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
+  if (kernels::device_cc() < 80) {
+    int8_sm75::multiply(x, w, y, stream);
+    return;
+  }
   const bool small_l2 = device_l2_bytes() < (32ull << 20);
   if (w.rows >= 16384 && (w.rows % 8 == 0) && (w.cols % 16 == 0) &&
       (reinterpret_cast<std::uintptr_t>(y) % 16 == 0)) {
@@ -1721,6 +1727,10 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
   for (const void* p : {static_cast<const void*>(gate.h), static_cast<const void*>(gate.table)})
     if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 multiply_gate: h and table must be 16-byte aligned");
   if (x.rows == 0) return;
+  if (kernels::device_cc() < 80) {
+    int8_sm75::multiply_gate(x, w, gate, stream);
+    return;
+  }
   const int m = x.rows, n = w.rows, k = w.cols;
   if (k % 16 == 0) {
     launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
@@ -1748,6 +1758,10 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight cols must be a multiple of 16");
   if (reinterpret_cast<std::uintptr_t>(y) % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: output must be 16-byte aligned");
   if (x.rows == 0) return;
+  if (kernels::device_cc() < 80) {
+    int8_sm75::multiply_swiglu(x, w, y, stream);
+    return;
+  }
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLU::SharedStorage);
   kernels::configure_smem<dual_swiglu_kernel>(int(smem_bytes));

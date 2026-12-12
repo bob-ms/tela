@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 inline constexpr std::size_t k_max_video_jobs = 64;
 inline constexpr std::size_t k_max_image_artifacts = 32;
@@ -61,7 +61,7 @@ struct RenderResult {
   std::optional<engine::FaceMaskReport> face_masks;
 };
 
-using ProgressFn = std::function<void(int, const h3_progress_event*)>;
+using ProgressFn = std::function<void(int, const tela_progress_event*)>;
 
 struct FreedVram {
   std::uint64_t free_mb, total_mb;

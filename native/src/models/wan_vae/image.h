@@ -2,9 +2,9 @@
 
 #include "models/wan_vae/wan_vae.h"
 
-namespace h3 { class Heap; }
+namespace tela { class Heap; }
 
-namespace h3::wan_vae {
+namespace tela::wan_vae {
 
 class ImageVae {
  public:

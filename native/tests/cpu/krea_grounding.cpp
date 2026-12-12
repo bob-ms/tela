@@ -8,7 +8,7 @@
 #include <cmath>
 
 namespace {
-using namespace h3;
+using namespace tela;
 
 void resize() {
   constexpr std::array gray{0, 5, 40, 120, 255, 10, 25, 60, 160, 200, 20, 80, 100, 170, 210};

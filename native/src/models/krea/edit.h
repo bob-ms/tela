@@ -5,7 +5,7 @@
 
 #include <vector>
 
-namespace h3::models::krea::edit {
+namespace tela::models::krea::edit {
 
 struct Fitted {
   engine::PixelBox crop;

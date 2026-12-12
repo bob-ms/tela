@@ -9,7 +9,7 @@
 #include <numeric>
 #include <string>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 namespace {
 
 constexpr int k_max_channels = 4096;
@@ -25,13 +25,13 @@ struct Affine {
 
 Affine affine(const Weights& weights, std::string_view name, int rank, int inputs) {
   const auto& weight = weights.at(std::string(name) + ".weight");
-  H3_CHECK(weight.dtype == Dtype::f32 && int(weight.shape.size()) == rank && weight.shape[1] == inputs &&
+  TELA_CHECK(weight.dtype == Dtype::f32 && int(weight.shape.size()) == rank && weight.shape[1] == inputs &&
                weight.shape[0] > 0 && weight.shape[0] <= k_max_channels,
            "Invalid face mask layer " + std::string(name));
   const int outputs = int(weight.shape[0]);
   const auto bias_name = std::string(name) + ".bias";
   const auto* b = weights.has(bias_name) ? &weights.at(bias_name) : nullptr;
-  H3_CHECK(!b || (b->dtype == Dtype::f32 && b->shape.size() == 1 && b->shape[0] == outputs),
+  TELA_CHECK(!b || (b->dtype == Dtype::f32 && b->shape.size() == 1 && b->shape[0] == outputs),
            "Invalid face mask bias " + bias_name);
   return {weight, b, inputs, outputs};
 }
@@ -47,14 +47,14 @@ void project(const Network& network, const Affine& layer, Map columns, Map out, 
 }
 
 Weights::Weights(const std::filesystem::path& path) : file_(path) {
-  H3_CHECK(file_.shard_count() == 1 && file_.mapped().size() <= k_max_weights_bytes,
+  TELA_CHECK(file_.shard_count() == 1 && file_.mapped().size() <= k_max_weights_bytes,
            "Face mask weights must be one safetensors file of at most 512 MiB");
   offsets_.reserve(file_.names().size());
   for (const auto& name : file_.names()) {
     const auto& tensor = file_.at(name);
-    H3_CHECK(tensor.dtype == Dtype::f32 && tensor.bytes > 0, "Face mask weights must contain nonempty F32 tensors");
+    TELA_CHECK(tensor.dtype == Dtype::f32 && tensor.bytes > 0, "Face mask weights must contain nonempty F32 tensors");
     const auto offset = round_up(bytes_, k_cublas_align);
-    H3_CHECK(offset <= k_max_weights_bytes && tensor.bytes <= k_max_weights_bytes - offset,
+    TELA_CHECK(offset <= k_max_weights_bytes && tensor.bytes <= k_max_weights_bytes - offset,
              "Aligned face mask weights exceed 512 MiB");
     offsets_.emplace(&tensor, offset);
     bytes_ = offset + tensor.bytes;
@@ -73,7 +73,7 @@ const float* Weights::device(const TensorView& tensor) const {
 }
 
 Map Network::make(media::ImageSize size, int channels) const {
-  H3_CHECK(size.h > 0 && size.w > 0 && size.h <= 1024 && size.w <= 1024 && channels > 0,
+  TELA_CHECK(size.h > 0 && size.w > 0 && size.h <= 1024 && size.w <= 1024 && channels > 0,
            "Invalid face mask feature shape");
   return {ctx.alloc<float>(size.h * size.w, channels).data, size, channels};
 }
@@ -91,7 +91,7 @@ Map Network::linear(Map input, std::string_view name) const {
 Map Network::conv(Map input, std::string_view name, int stride, int pad) const {
   const auto layer = affine(weights, name, 4, input.channels);
   const auto& shape = layer.weight.shape;
-  H3_CHECK(shape[2] == shape[3] && shape[2] > 0 && shape[2] <= 8, "Invalid face mask convolution kernel");
+  TELA_CHECK(shape[2] == shape[3] && shape[2] > 0 && shape[2] <= 8, "Invalid face mask convolution kernel");
   const int k = int(shape[2]);
   const auto out = make({(input.size.h + 2 * pad - k) / stride + 1, (input.size.w + 2 * pad - k) / stride + 1},
                         layer.outputs);
@@ -116,7 +116,7 @@ Map Network::conv(Map input, std::string_view name, int stride, int pad) const {
 
 Map Network::depthwise(Map input, std::string_view name) const {
   const auto layer = affine(weights, name, 4, 1);
-  H3_CHECK(layer.outputs == input.channels && layer.weight.shape[2] == 3 && layer.weight.shape[3] == 3 && layer.bias,
+  TELA_CHECK(layer.outputs == input.channels && layer.weight.shape[2] == 3 && layer.weight.shape[3] == 3 && layer.bias,
            "Invalid face mask depthwise convolution");
   const auto out = make(input.size, input.channels);
   if (!ctx.is_measuring())
@@ -127,7 +127,7 @@ Map Network::depthwise(Map input, std::string_view name) const {
 Map Network::norm(Map input, std::string_view name, float epsilon) const {
   auto vector = [&](const char* suffix) -> const TensorView& {
     const auto& tensor = weights.at(std::string(name) + suffix);
-    H3_CHECK(tensor.shape.size() == 1 && tensor.shape[0] == input.channels && tensor.dtype == Dtype::f32,
+    TELA_CHECK(tensor.shape.size() == 1 && tensor.shape[0] == input.channels && tensor.dtype == Dtype::f32,
              "Invalid face mask layer norm " + std::string(name));
     return tensor;
   };
@@ -141,11 +141,11 @@ Map Network::norm(Map input, std::string_view name, float epsilon) const {
 }
 
 Map Network::concat(std::span<const Map> maps) const {
-  H3_CHECK(!maps.empty(), "Face mask feature concatenation has no inputs");
+  TELA_CHECK(!maps.empty(), "Face mask feature concatenation has no inputs");
   const auto shape = maps.front().size;
   const int channels = std::accumulate(maps.begin(), maps.end(), 0,
       [&](int sum, Map part) {
-        H3_CHECK(part.size == shape, "Mismatched face mask feature image shapes");
+        TELA_CHECK(part.size == shape, "Mismatched face mask feature image shapes");
         return sum + part.channels;
       });
   const auto out = make(shape, channels);

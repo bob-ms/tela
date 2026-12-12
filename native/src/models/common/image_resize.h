@@ -5,7 +5,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::media {
+namespace tela::media {
 
 struct ImageSize {
   int h = 0, w = 0;

@@ -5,7 +5,7 @@
 #include <string>
 #include <utility>
 
-namespace h3::model {
+namespace tela::model {
 namespace {
 
 constexpr int k_inner = heads * head_dim;
@@ -44,8 +44,13 @@ constexpr BlockTailMap k_block_linear_tails[] = {
     {".norm1.linear", ".adaln_proj.linear", 0, false, true},
 };
 
+bool is_h3_dial_tensor(std::string_view name) noexcept {
+  return name.find("dials_shift") != std::string_view::npos || name == k_dial_bias_names[0] ||
+         name == k_dial_bias_names[1] || name.ends_with(".condition_proj.diff_b");
+}
+
 bool is_dit_overlay_tensor_name(std::string_view name) noexcept {
-  if (name.starts_with("dwd_") || lora::parse_adapter_key(name).has_value()) return false;
+  if (name.starts_with("dwd_") || is_h3_dial_tensor(name) || lora::parse_adapter_key(name).has_value()) return false;
   const std::string_view bare = lora::strip_prefixes(name);
   if (bare == "adaln_t_table" || bare == "rope.inv_freq" || bare == "time_embedder.table") return true;
   static constexpr std::string_view k_prefixes[] = {
@@ -211,7 +216,13 @@ bool is_h3_basis_tensor(std::string_view tensor_name) noexcept {
   return false;
 }
 
-lora::KeyPolicy lora_policy() noexcept { return {nullptr, &policy_alias, &policy_overlay, &policy_external}; }
+std::string_view policy_unmatched_hint(const void*, std::string_view name) {
+  return is_h3_dial_tensor(name) ? "a MiniMax-H3 dial tensor; pass this file to --dial instead of --lora" : "";
+}
+
+lora::KeyPolicy lora_policy() noexcept {
+  return {nullptr, &policy_alias, &policy_overlay, &policy_external, &policy_unmatched_hint};
+}
 
 bool has_dit_overlay_tensors(const std::filesystem::path& path) {
   return any_tensor_name(path, is_dit_overlay_tensor_name);

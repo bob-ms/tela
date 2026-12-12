@@ -6,7 +6,7 @@
 
 #include <cmath>
 
-namespace h3::models::krea::kernels {
+namespace tela::models::krea::kernels {
 namespace {
 
 using Bf16 = __nv_bfloat16;
@@ -109,7 +109,7 @@ __global__ void swiglu_kernel(Bf16* __restrict__ gate, const Bf16* __restrict__ 
 
 template <bool Pack>
 void rearrange(const Bf16* src, Bf16* dst, int height, int width, cudaStream_t stream) {
-  H3_CHECK(src && dst && height > 0 && width > 0, "Krea patches: invalid input");
+  TELA_CHECK(src && dst && height > 0 && width > 0, "Krea patches: invalid input");
   const int grid_w = div_up(width, Config::patch), grid_h = div_up(height, Config::patch);
   const int count = grid_w * grid_h * Config::patch_dim;
   patches<Pack><<<div_up(count, k_threads), k_threads, 0, stream>>>(src, dst, height, width, grid_w, count);
@@ -119,7 +119,7 @@ void rearrange(const Bf16* src, Bf16* dst, int height, int width, cudaStream_t s
 }
 
 std::vector<float2> rope_axes(int patch_rows, int patch_cols, bool reference) {
-  H3_CHECK(patch_rows > 0 && patch_cols > 0, "Krea RoPE: invalid grid");
+  TELA_CHECK(patch_rows > 0 && patch_cols > 0, "Krea RoPE: invalid grid");
   const auto spatial_pairs = std::size_t(patch_rows) * k_row_pairs + std::size_t(patch_cols) * k_col_pairs;
   std::vector<float2> axes(spatial_pairs + (reference ? k_time_pairs : 0));
   auto fill = [](float2* dst, int positions, int pairs) {
@@ -138,7 +138,7 @@ std::vector<float2> rope_axes(int patch_rows, int patch_cols, bool reference) {
 
 std::vector<float2> positioned_rope(std::span<const float> positions) {
   constexpr int axes[]{k_time_pairs, k_row_pairs, k_col_pairs};
-  H3_CHECK(positions.size() % std::size(axes) == 0, "Krea RoPE: expected time/y/x triples");
+  TELA_CHECK(positions.size() % std::size(axes) == 0, "Krea RoPE: expected time/y/x triples");
   const auto rows = positions.size() / std::size(axes);
   std::vector<float2> table(rows * k_pairs);
   int begin = 0;
@@ -156,7 +156,7 @@ std::vector<float2> positioned_rope(std::span<const float> positions) {
 
 void rope(float2* table, const float2* axes, int text_rows, int patch_rows, int patch_cols, cudaStream_t stream,
           bool reference) {
-  H3_CHECK(table && axes && text_rows >= 0 && patch_rows > 0 && patch_cols > 0, "Krea RoPE: invalid input");
+  TELA_CHECK(table && axes && text_rows >= 0 && patch_rows > 0 && patch_cols > 0, "Krea RoPE: invalid input");
   const int target_rows = patch_rows * patch_cols, ref_rows = reference ? target_rows : 0;
   rope_kernel<<<text_rows + ref_rows + target_rows, k_pairs, 0, stream>>>(table, axes, text_rows, patch_rows, patch_cols,
                                                                         ref_rows);
@@ -164,7 +164,7 @@ void rope(float2* table, const float2* axes, int text_rows, int patch_rows, int 
 }
 
 void timestep(const float* time, Bf16* out, int count, cudaStream_t stream) {
-  H3_CHECK(time && out && count > 0, "Krea timestep: invalid input");
+  TELA_CHECK(time && out && count > 0, "Krea timestep: invalid input");
   timestep_kernel<<<count, Config::timestep_dim / 2, 0, stream>>>(time, out);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -178,28 +178,28 @@ void unpatchify(const Bf16* tokens, Bf16* image, int height, int width, cudaStre
 }
 
 void project_text(const Bf16* taps, const Bf16* weight, Bf16* out, int rows, cudaStream_t stream) {
-  H3_CHECK(taps && weight && out && rows > 0, "Krea text projection: invalid input");
+  TELA_CHECK(taps && weight && out && rows > 0, "Krea text projection: invalid input");
   const auto count = std::size_t(rows) * Config::text_width;
   project_text_kernel<<<div_up(count, std::size_t(k_threads)), k_threads, 0, stream>>>(taps, weight, out, count);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void affine(Bf16* x, const Bf16* scale, const Bf16* shift, int rows, int cols, cudaStream_t stream) {
-  H3_CHECK(x && scale && shift && rows > 0 && cols > 0, "Krea affine: invalid input");
+  TELA_CHECK(x && scale && shift && rows > 0 && cols > 0, "Krea affine: invalid input");
   const int count = rows * cols;
   affine_kernel<<<div_up(count, k_threads), k_threads, 0, stream>>>(x, scale, shift, cols, count);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void gated_residual(Bf16* x, const Bf16* update, const Bf16* gate, int rows, int cols, cudaStream_t stream) {
-  H3_CHECK(x && update && gate && rows > 0 && cols > 0, "Krea gated residual: invalid input");
+  TELA_CHECK(x && update && gate && rows > 0 && cols > 0, "Krea gated residual: invalid input");
   const int count = rows * cols;
   gated_residual_kernel<<<div_up(count, k_threads), k_threads, 0, stream>>>(x, update, gate, cols, count);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void swiglu(Bf16* gate, const Bf16* up, int rows, int cols, cudaStream_t stream) {
-  H3_CHECK(gate && up && rows > 0 && cols > 0, "Krea SwiGLU: invalid input");
+  TELA_CHECK(gate && up && rows > 0 && cols > 0, "Krea SwiGLU: invalid input");
   const int count = rows * cols;
   swiglu_kernel<<<div_up(count, k_threads), k_threads, 0, stream>>>(gate, up, count);
   CUDA_CHECK(cudaGetLastError());

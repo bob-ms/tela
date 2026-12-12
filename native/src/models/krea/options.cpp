@@ -6,7 +6,7 @@
 
 #include <algorithm>
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 namespace {
 
 [[noreturn]] void invalid(const std::string& field, std::string_view reason) {

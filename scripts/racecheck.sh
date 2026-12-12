@@ -86,6 +86,8 @@ TESTS=(
   "test_kernels_attn_window2d --fast"
   "test_relayvsr_ops"
   "test_relayvsr_dit_and_flash_vae"
+  "test_h3_latent_upscaler"
+  "test_kernels_controlnet"
 )
 
 START_S=$(date +%s.%N)
@@ -98,7 +100,7 @@ for entry in "${TESTS[@]}"; do
   bin="${BUILD_DIR}/${parts[0]}"
   args=("${parts[@]:1}")
   if [[ ! -x "${bin}" ]]; then
-    echo "error: missing test binary: ${bin} (build with -DH3_TESTS=ON)" >&2
+    echo "error: missing test binary: ${bin} (build with -DTELA_TESTS=ON)" >&2
     exit 1
   fi
 

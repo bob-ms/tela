@@ -5,7 +5,7 @@
 #include <numeric>
 #include <stdexcept>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 namespace {
 
 using media::ImageSize;

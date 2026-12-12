@@ -14,14 +14,14 @@
 #include <utility>
 #include <vector>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 struct Encoder;
 struct Grid;
 struct VisionFeatures;
 class Tokenizer;
 }
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 
 inline constexpr std::array<int, Config::text_layers> k_text_taps{2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35};
 

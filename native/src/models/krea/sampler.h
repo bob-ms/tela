@@ -6,7 +6,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::models::krea::sampler {
+namespace tela::models::krea::sampler {
 
 enum class Scheduler : std::uint8_t { simple, beta };
 using Evaluate = std::function<void(float timestep, std::span<const float> x, std::span<float> velocity)>;

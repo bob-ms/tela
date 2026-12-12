@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::lora {
+namespace tela::lora {
 
 enum class Apply : std::uint8_t { fold, branch };
 inline constexpr std::pair<std::string_view, Apply> apply_names[] = {{"fold", Apply::fold}, {"branch", Apply::branch}};
@@ -54,6 +54,7 @@ struct KeyPolicy {
   std::optional<Alias> (*alias)(const void* ctx, std::string_view raw_key) = nullptr;
   bool (*is_overlay)(const void* ctx, std::string_view tensor_name) = nullptr;
   bool (*is_external_adapter)(const void* ctx, std::string_view tensor_name) = nullptr;
+  std::string_view (*unmatched_hint)(const void* ctx, std::string_view tensor_name) = nullptr;
   bool use_metadata_alpha = true;
   bool reject_unmatched_tensors = false;
 };

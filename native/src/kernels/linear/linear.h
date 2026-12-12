@@ -12,7 +12,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::linear {
+namespace tela::linear {
 
 enum class Format : std::uint8_t {
   int8,
@@ -112,6 +112,13 @@ void multiply_gate(Format format, Path path, const Coded& x, const Weight& w, co
 
 void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 
+enum class SwiGLUQuantGate : std::uint8_t { ready, old_arch, small_smem, unsupported_format, unknown };
+SwiGLUQuantGate swiglu_quant_gate(Format format, Path path, int group_size = 0);
+const char* swiglu_quant_gate_tag(SwiGLUQuantGate gate);
+inline bool swiglu_quant_supported(Format format, Path path, int group_size = 0) {
+  return swiglu_quant_gate(format, path, group_size) == SwiGLUQuantGate::ready;
+}
+
 void quantize_weight(Format format, const float* w, std::optional<std::uint64_t> seed, const Weight& out,
                      cudaStream_t stream);
 void dequantize_weight(Format format, const Weight& w, float* out, cudaStream_t stream);
@@ -175,6 +182,9 @@ inline std::size_t swiglu_quant_scratch_bytes(int rows, int h, int group, int ra
   return splits * std::size_t(rows) * std::size_t(rank) * sizeof(float);
 }
 
+inline constexpr std::size_t k_swiglu_quant128_smem_bytes = 50176;
+inline constexpr std::size_t k_swiglu_quant256_smem_bytes = 99584;
+
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream,
                                const SwiGLUBranch* branches = nullptr, int branch_count = 0,
@@ -195,6 +205,7 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+inline constexpr std::size_t k_swiglu_quant_smem_bytes = 100992;
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream,
                                const SwiGLUBranch* branches = nullptr, int branch_count = 0,

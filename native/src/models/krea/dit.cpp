@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 namespace {
 
 using Bf16 = __nv_bfloat16;
@@ -214,34 +214,34 @@ struct Grid {
 
 Grid grid(ForwardShape shape, const Conditioning& cond) {
   constexpr int k_rows_max = std::numeric_limits<int>::max() / Config::width;
-  H3_CHECK(shape.text_rows > 0 && shape.text_rows <= k_rows_max / Config::text_layers,
+  TELA_CHECK(shape.text_rows > 0 && shape.text_rows <= k_rows_max / Config::text_layers,
            "Krea DiT: invalid text shape");
   const auto rows = [](Patches p) {
-    H3_CHECK(p.height > 0 && p.width > 0 && std::int64_t(p.patch_height()) * p.patch_width() <= k_rows_max,
+    TELA_CHECK(p.height > 0 && p.width > 0 && std::int64_t(p.patch_height()) * p.patch_width() <= k_rows_max,
              "Krea DiT: invalid patch grid");
     return p.rows();
   };
   const bool positioned = !cond.positions.empty();
-  H3_CHECK(positioned ? !cond.references.empty() && cond.references.size() <= 2 : cond.references.size() <= 1,
+  TELA_CHECK(positioned ? !cond.references.empty() && cond.references.size() <= 2 : cond.references.size() <= 1,
            "Krea DiT: invalid reference count");
   Grid result{{shape.height, shape.width}, shape.text_rows, 0, shape.text_rows};
   const int target_rows = rows(result.target);
   for (const auto& ref : cond.references) {
     const int ref_rows = rows({ref.height, ref.width});
-    H3_CHECK(ref.latent.size() == std::size_t(ref.height) * ref.width * Config::latent_channels &&
+    TELA_CHECK(ref.latent.size() == std::size_t(ref.height) * ref.width * Config::latent_channels &&
                  (positioned ? ref.height % Config::patch == 0 && ref.width % Config::patch == 0 :
                   ref.height == shape.height && ref.width == shape.width),
              "Krea DiT: invalid reference latent shape");
     result.last_ref_begin = result.target_begin();
     result.ref_rows += ref_rows;
   }
-  H3_CHECK(result.target_begin() + target_rows <= k_rows_max, "Krea DiT: too many tokens");
-  H3_CHECK(!positioned || (cond.positions.size() == std::size_t(result.rows()) * 3 &&
+  TELA_CHECK(result.target_begin() + target_rows <= k_rows_max, "Krea DiT: too many tokens");
+  TELA_CHECK(!positioned || (cond.positions.size() == std::size_t(result.rows()) * 3 &&
                           std::ranges::all_of(cond.positions, [](float pos) { return std::isfinite(pos); })),
            "Krea DiT: invalid rotary positions");
-  H3_CHECK(cond.routing.empty() || (!positioned && result.ref_rows && cond.routing.size() == std::size_t(result.rows())),
+  TELA_CHECK(cond.routing.empty() || (!positioned && result.ref_rows && cond.routing.size() == std::size_t(result.rows())),
            "Krea DiT: invalid routing shape");
-  H3_CHECK(cond.last_ref_weight == 1.f ||
+  TELA_CHECK(cond.last_ref_weight == 1.f ||
                (result.ref_rows && std::isfinite(cond.last_ref_weight) && cond.last_ref_weight > 0.f),
            "Krea DiT: invalid reference weight");
   return result;
@@ -334,7 +334,7 @@ void feed_forward(nn::Ctx& c, Act h, const Block& b, Bindings bindings, const Bf
 }
 
 void copy(nn::Ctx& c, Act to, Input from) {
-  H3_CHECK(to.bytes() == from.bytes(), "Krea DiT: activation copy size mismatch");
+  TELA_CHECK(to.bytes() == from.bytes(), "Krea DiT: activation copy size mismatch");
   if (!c.is_measuring()) CUDA_CHECK(cudaMemcpyAsync(to.data, from.data, from.bytes(), cudaMemcpyDeviceToDevice, c.stream));
 }
 
@@ -613,7 +613,7 @@ struct Dit::State {
         heap.reserve(bytes * Config::blocks);
         heap.reserve_host(bytes * Config::blocks);
       }
-      H3_CHECK(bytes == block_bytes, "Krea DiT: inconsistent block layout");
+      TELA_CHECK(bytes == block_bytes, "Krea DiT: inconsistent block layout");
       heap.alloc_unmapped(bytes);
       pack.read(heap.host_mut_at(std::size_t(i) * block_bytes), uploader);
     }
@@ -636,7 +636,7 @@ std::unique_ptr<Dit> Dit::load(const std::filesystem::path& path, int device) {
 
 Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t cap, cudaStream_t stream,
                        const LoraSets& sets) {
-  H3_CHECK(cond.context && !cond.timesteps.empty() && cond.timesteps.size() <= std::numeric_limits<int>::max() &&
+  TELA_CHECK(cond.context && !cond.timesteps.empty() && cond.timesteps.size() <= std::numeric_limits<int>::max() &&
                std::ranges::all_of(cond.timesteps, [](float t) { return std::isfinite(t); }),
            "Krea DiT: missing context or invalid timesteps");
   auto& state = *state_;
@@ -653,7 +653,7 @@ Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t
     std::fill(bias.begin() + g.last_ref_begin, bias.begin() + g.target_begin(), log_weight);
   }
   for (const auto& region : sets.regions)
-    H3_CHECK(region.joint.size() == std::size_t(g.rows()) && region.refiner.size() == std::size_t(shape.text_rows) &&
+    TELA_CHECK(region.joint.size() == std::size_t(g.rows()) && region.refiner.size() == std::size_t(shape.text_rows) &&
                  region.layerwise.size() == region.refiner.size() * Config::text_layers,
              "Krea DiT: invalid regional LoRA mask shape");
   AdapterKey key(sets);
@@ -675,7 +675,7 @@ Residency Dit::prepare(ForwardShape shape, const Conditioning& cond, std::size_t
   const auto resident_budget = vram::usable_bytes(state.device, owned, cap);
   const auto all_resident_bytes = state.heap.used() + fixed + std::max(prep_bytes, work.forward);
   const auto streamed_base = fixed + std::max(prep_bytes, work.forward + ring_bytes);
-  H3_CHECK(all_resident_bytes <= resident_budget || streamed_base <= resident_budget,
+  TELA_CHECK(all_resident_bytes <= resident_budget || streamed_base <= resident_budget,
            "Krea DiT: VRAM budget cannot hold the requested scratch and weight ring");
   const int resident = all_resident_bytes <= resident_budget ? Config::blocks :
                        vram::fit_resident(resident_budget - streamed_base, layers);
@@ -786,7 +786,7 @@ void Dit::park(cudaStream_t stream) {
 
 void Dit::evaluate(const Bf16* latent, Bf16* velocity, int timestep_index, LoraPass pass) {
   const auto& state = *state_;
-  H3_CHECK(state.request && latent && velocity && timestep_index >= 0 && timestep_index < state.request->rest.time.rows,
+  TELA_CHECK(state.request && latent && velocity && timestep_index >= 0 && timestep_index < state.request->rest.time.rows,
            "Krea DiT: evaluate requires prepared inputs and a valid step");
   gpu::DeviceGuard guard(state.device);
   const auto& run = *state.request;

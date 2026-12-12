@@ -6,7 +6,7 @@
 #include <numeric>
 #include <stdexcept>
 
-namespace h3::model::schedule {
+namespace tela::model::schedule {
 namespace {
 
 constexpr int k_flux_timesteps = 10000;

@@ -23,9 +23,9 @@
 namespace {
 
 namespace fs = std::filesystem;
-namespace krea = h3::models::krea;
-using h3::Safetensors;
-using h3::read_as;
+namespace krea = tela::models::krea;
+using tela::Safetensors;
+using tela::read_as;
 using Json = nlohmann::json;
 using Bf16 = __nv_bfloat16;
 
@@ -132,13 +132,13 @@ int main() {
     const auto spread = Json::parse(std::ifstream(goldens / "bars/rest-forward-spread.json"));
     const auto& image = bars.at("observed_spread").at("image");
     const FrameBar frame{image.at("psnr_db").get<double>(), image.at("ssim").get<double>()};
-    auto stream = h3::gpu::Stream::create(true, true);
+    auto stream = tela::gpu::Stream::create(true, true);
     const char* encoder = std::getenv("KREA_TE_WEIGHTS");
     const auto te = encoder ? fs::path(encoder) :
         check::data(fs::path("krea") / krea::k_scene_encoder);
     krea::Scene scene({checkpoint, te, check::repo("native/assets/qwen2-tokenizer"),
                       check::model("vae/qwen_image_vae.safetensors")});
-    const auto filter = h3::os::env_var("KREA_SCENE_CASE");
+    const auto filter = tela::os::env_var("KREA_SCENE_CASE");
     check::require(filter.empty() || filter == "1632x1264-base" || filter == "2816x1584-base", "no scene rest case selected");
     const bool small = filter == "2816x1584-base" || run_case(scene, {1632, 1264}, goldens, spread, frame, stream);
     const bool large = filter == "1632x1264-base" || run_case(scene, {2816, 1584}, goldens, spread, frame, stream);

@@ -5,7 +5,7 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "engine/image_edit.h"
 
 #include <nlohmann/json.hpp>
@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 using parse::ascii_lower;
 
@@ -54,34 +54,44 @@ struct RenderSpec {
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
-struct MediaRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; };
-using SheetRef = MediaRef;
+// Ref short-edge cap.
+inline constexpr int k_ref_max_short_edge = 2048;
+struct MediaRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; bool prompt_only = false; };
+struct SheetRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; int short_edge = 0; bool prompt_only = false; };
 using GuideRef = MediaRef;
 enum class RefKind : std::uint8_t { image, video, audio };
-struct ParsedRef { RefKind kind = RefKind::image; std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; };
+struct ParsedRef {
+  RefKind kind = RefKind::image;
+  std::filesystem::path path;
+  double mp = 0.0;
+  std::uint64_t window_mask = 0;
+  int short_edge = 0;
+  bool prompt_only = false;
+};
 
 struct RefBundle {
   std::vector<GuideRef> guides;
   std::vector<SheetRef> sheets;
   std::vector<std::filesystem::path> audios;
   void add(const std::string& spec);
+  bool has_prompt_refs() const noexcept;
 };
 
 struct LoadedRefs {
   std::vector<engine::Picture> sheets;
-  std::vector<h3_picture> sheet_views;
+  std::vector<tela_picture> sheet_views;
   std::vector<engine::Clip> clips;
-  std::vector<h3_video> guide_views;
+  std::vector<tela_video> guide_views;
   std::vector<engine::Pcm> sounds;
-  std::vector<h3_audio_ref> audio_views;
+  std::vector<tela_audio_ref> audio_views;
 };
 
 struct OwnedOutput {
   std::vector<std::uint8_t> frames;
   std::vector<float> audio;
-  h3_outputs meta{};
-  h3_outputs view() const noexcept {
-    h3_outputs v = meta;
+  tela_outputs meta{};
+  tela_outputs view() const noexcept {
+    tela_outputs v = meta;
     v.frames = frames.empty() ? nullptr : frames.data();
     v.audio = audio.empty() ? nullptr : audio.data();
     v.audio_samples = int(audio.size() / 2);
@@ -162,16 +172,17 @@ void apply_size_spec(const std::string& value, int& width, int& height, std::vec
 std::string resolve_prompt_text(const std::string& value, std::string_view param = "prompt");
 bool is_image_output_ext(const std::filesystem::path& path);
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
-void write_output_media(const h3_outputs& outputs, const std::filesystem::path& path,
+void write_output_media(const tela_outputs& outputs, const std::filesystem::path& path,
                         const engine::VideoEncodeOptions& encode = {}, double fps = 24.0);
 
-std::vector<h3_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs);
-std::vector<h3_video> make_guide_views(const std::vector<engine::Clip>& clips, const std::vector<GuideRef>& refs);
-std::vector<h3_audio_ref> make_audio_views(const std::vector<engine::Pcm>& sounds);
-h3_inputs build_inputs(const std::vector<h3_video>& guides, const std::vector<h3_picture>& sheets,
-                       const std::vector<h3_audio_ref>& audios, const std::string& prompt, int width, int height,
+std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs);
+std::vector<tela_video> make_guide_views(const std::vector<engine::Clip>& clips, const std::vector<GuideRef>& refs);
+std::vector<tela_audio_ref> make_audio_views(const std::vector<engine::Pcm>& sounds);
+tela_inputs build_inputs(const std::vector<tela_video>& guides, const std::vector<tela_picture>& sheets,
+                       const std::vector<tela_audio_ref>& audios, const std::string& prompt, int width, int height,
                        int frames, std::uint64_t seed, const std::string& prompt_neg = {}, float cfg_scale = 0.0f);
 RefBundle parse_refs(const std::vector<std::string>& refs);
+std::string prompt_refs_value(const RefBundle& refs);
 LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps = 24.0);
 LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps = 24.0);
 void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::string> opts);
@@ -192,7 +203,7 @@ bool parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
 void validate_spec_geometry(const RenderSpec& spec);
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family = nullptr);
 void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family = nullptr,
-                                const engine::Edits* edits = nullptr);
+                                const engine::ModelSpec* spec = nullptr, const engine::Edits* edits = nullptr);
 
 void partition_startup_options(std::span<const std::string> engine_options, ServeOptionPolicy& policy,
                                const std::filesystem::path& default_preset = {});

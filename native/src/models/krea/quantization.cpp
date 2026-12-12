@@ -4,7 +4,7 @@
 
 #include <stdexcept>
 
-namespace h3::models::krea::quantization {
+namespace tela::models::krea::quantization {
 namespace {
 
 using Json = nlohmann::json;

@@ -3,7 +3,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::model::schedule {
+namespace tela::model::schedule {
 
 std::vector<float> flux(double mu);
 std::vector<float> simple(std::span<const float> table, int steps, int first_step = 0);

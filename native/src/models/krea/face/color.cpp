@@ -5,7 +5,7 @@
 #include <cmath>
 #include <stdexcept>
 
-namespace h3::models::krea::face {
+namespace tela::models::krea::face {
 namespace {
 
 using Triplet = std::array<float, 3>;

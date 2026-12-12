@@ -3,7 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace h3::conv {
+namespace tela::conv {
 
 struct Conv3dParams {
   const __nv_bfloat16* x = nullptr;
@@ -29,6 +29,7 @@ struct Conv3dParams {
   int frames_in = 0;
   bool replicate_first_frame = false;
   int pad_t = -1;
+  int pad_t_back = 0;
 };
 
 bool supports_bf16_3d(int c_in, int c_out) noexcept;

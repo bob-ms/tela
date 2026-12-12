@@ -3,7 +3,7 @@
 #include "core/check.h"
 #include "kernels/common/reduce.cuh"
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 namespace {
 
 constexpr int k_threads = 128;

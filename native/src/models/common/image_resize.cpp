@@ -8,7 +8,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace h3::media {
+namespace tela::media {
 namespace {
 
 constexpr int k_channels = vae::k_rgb_channels;

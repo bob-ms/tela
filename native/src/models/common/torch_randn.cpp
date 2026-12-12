@@ -6,7 +6,7 @@
 #include <numbers>
 #include <random>
 
-namespace h3::torch_randn {
+namespace tela::torch_randn {
 namespace {
 
 constexpr std::size_t k_pairs = 8;

@@ -5,7 +5,7 @@
 
 #include <string_view>
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 
 inline constexpr std::string_view k_scene_encoder = "Huihui-Qwen3-VL-4B-Instruct-abliterated_bf16.safetensors";
 enum class SceneEncoder : std::uint8_t { huihui, stock };

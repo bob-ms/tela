@@ -26,11 +26,11 @@ using embed_test::download_f64;
 using embed_test::scalar;
 using embed_test::upload;
 using embed_test::values;
-using h3::Safetensors;
-using h3::TensorView;
+using tela::Safetensors;
+using tela::TensorView;
 using test_gpu::DeviceBuf;
-namespace embed = h3::embed;
-namespace layout = h3::layout;
+namespace embed = tela::embed;
+namespace layout = tela::layout;
 
 
 constexpr std::string_view prefix = "model.diffusion_model.";
@@ -97,7 +97,7 @@ int test_step(const Safetensors& request, const Safetensors& steps, const Safete
   const float audio_scale = scalar(request.at("audio_scale"));
   const float carry = audio_scale == 1.f
                           ? 1.f
-                          : h3::model::shift_sigma(sigma_v, scalar(request.at("shift_video")), scalar(request.at("shift_audio"))) / sigma_v;
+                          : tela::model::shift_sigma(sigma_v, scalar(request.at("shift_video")), scalar(request.at("shift_audio"))) / sigma_v;
   embed::patchify(latent.ptr, t, lat_h, lat_w, video_rows.ptr, nullptr);
   embed::pack_audio(audio.ptr, audio_t, carry, audio_rows.ptr, nullptr);
 
@@ -128,7 +128,7 @@ int test_step(const Safetensors& request, const Safetensors& steps, const Safete
   const auto unique_t = values(steps.at(name + ".unique_t"));
   const std::vector<float> t_floats(unique_t.begin(), unique_t.end());
   const DeviceBuf<float> curve_t(t_floats), curve(t_floats.size() * 8);
-  embed::sample_curve(table.ptr, h3::model::default_curve_dim, curve_t.ptr, int(t_floats.size()), curve.ptr, nullptr);
+  embed::sample_curve(table.ptr, tela::model::default_curve_dim, curve_t.ptr, int(t_floats.size()), curve.ptr, nullptr);
   failures += !within("curve rows", download_f64(curve, unused), ops.at("t_emb"), bar);
 
   const auto mod_segments = values(steps.at(name + ".mod_segments"));

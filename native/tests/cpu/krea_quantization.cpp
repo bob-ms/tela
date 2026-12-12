@@ -5,7 +5,7 @@
 #include <array>
 #include <string_view>
 
-using namespace h3;
+using namespace tela;
 
 namespace {
 

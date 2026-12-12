@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/ring.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "preview_color.h"
 
 #include <array>
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 inline constexpr int k_max_preview_frames = 8;
 inline constexpr std::array<std::string_view, 5> k_sfumato_glyphs = {"\xc2\xb7", "\xe2\x96\x91", "\xe2\x96\x92", "\xe2\x96\x93", "\xe2\x96\x88"};
@@ -34,7 +34,7 @@ enum class HudPhase : std::uint8_t { calibrate, encode, sample, decode, done };
 
 struct HudSnapshot {
   HudPhase phase = HudPhase::encode;
-  std::string calibrate_label, output_name = "out.mp4", gpu_name = "GPU", quant = "W4A4";
+  std::string calibrate_label, output_name = "out.mp4", gpu_name = "GPU", quant = "INT8";
   int cc = 0, frames = 0, width = 0, height = 0;
   int step = 0, steps = 6, block = 0, blocks = 50, packed_rows = 0, resident_blocks = 50, total_blocks = 50;
   bool is_spark = true, has_decode = true;
@@ -87,19 +87,19 @@ class PreviewHud {
   void finish();
   HudSnapshot snapshot() const;
   bool has_decoded_preview() const;
-  static void callback(void* ctx, const h3_progress_event* event);
+  static void callback(void* ctx, const tela_progress_event* event);
 
  private:
   struct BlockTick { PreviewHud* hud; int step, steps, block, blocks; };
   struct StepReady { PreviewHud* hud; int buf_idx, step, steps, num_frames, video_h, video_w; double step_ms, dit_ms, step_tflops; };
 
-  void on_event(const h3_progress_event& ev);
-  void apply_common_locked(const h3_progress_event& ev);
-  void on_calibrate(const h3_progress_event& ev);
-  void on_stage_start(const h3_progress_event& ev, bool is_encode);
-  void on_step_x0(const h3_progress_event& ev);
-  void on_decode_done(const h3_progress_event& ev);
-  void on_done(const h3_progress_event& ev);
+  void on_event(const tela_progress_event& ev);
+  void apply_common_locked(const tela_progress_event& ev);
+  void on_calibrate(const tela_progress_event& ev);
+  void on_stage_start(const tela_progress_event& ev, bool is_encode);
+  void on_step_x0(const tela_progress_event& ev);
+  void on_decode_done(const tela_progress_event& ev);
+  void on_done(const tela_progress_event& ev);
   void on_block_host(const BlockTick& tick);
   void on_step_ready_host(const StepReady& ready);
   void sync_stream();

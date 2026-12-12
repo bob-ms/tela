@@ -11,9 +11,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
-namespace h3::os {
+namespace tela::os {
 
 #ifdef _WIN32
 inline constexpr bool k_is_windows = true;
@@ -109,8 +110,8 @@ class Process {
   Process& operator=(const Process&) = delete;
 
   void write_all(const void* data, std::size_t bytes) const;
-  std::vector<std::uint8_t> read_all() const;
-  int finish();
+  std::vector<std::uint8_t> read_all(int timeout_ms = 0) const;
+  int finish(int timeout_ms = 0);
 
  private:
   std::string name_;
@@ -242,6 +243,7 @@ void* load_symbol(void* lib, const char* name) noexcept;
 
 bool is_tty(int fd) noexcept;
 void init_console_utf8() noexcept;
+std::string system_acp_to_utf8(std::string_view raw) noexcept;
 std::vector<std::string> command_line_args(int argc, char** argv);
 std::filesystem::path executable_dir();
 std::filesystem::path home_dir();
@@ -259,7 +261,7 @@ int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin
 
 }
 
-namespace h3 {
+namespace tela {
 
 struct ByteSource {
   const std::byte* data = nullptr;

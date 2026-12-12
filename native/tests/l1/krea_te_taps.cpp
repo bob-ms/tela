@@ -16,8 +16,8 @@
 
 namespace {
 
-namespace krea = h3::models::krea;
-namespace te = h3::text_encoder;
+namespace krea = tela::models::krea;
+namespace te = tela::text_encoder;
 namespace fs = std::filesystem;
 constexpr auto k_stage = "goldens/krea/stage0";
 constexpr auto k_scene_te = "krea/Huihui-Qwen3-VL-4B-Instruct-abliterated_";
@@ -29,7 +29,7 @@ nlohmann::json te_bar(const fs::path& path) {
   return report.at("metrics").at("P4").at("te_bf16_original").at("scene");
 }
 
-bool measure(std::string_view mode, const fs::path& model, const h3::TensorView& oracle,
+bool measure(std::string_view mode, const fs::path& model, const tela::TensorView& oracle,
              const nlohmann::json& bar, cudaStream_t stream) {
   const auto encoder = te::open(model, check::repo("native/assets/qwen2-tokenizer"), {.load_vision = false});
   const auto& cfg = te::config(*encoder);
@@ -63,12 +63,12 @@ int main(int argc, char** argv) {
     check::require(argc == 1 || bf16_only, "usage: test_krea_te_taps [--bf16-only]");
     const auto golden = check::data(fs::path(k_stage) / "2816x1584-base/dump/te.safetensors");
     const auto bf16 = check::data(std::string(k_scene_te) + "bf16.safetensors");
-    const h3::Safetensors file(golden);
-    const auto& oracle = h3::expect_tensor(file, "taps", h3::Dtype::f32,
+    const tela::Safetensors file(golden);
+    const auto& oracle = tela::expect_tensor(file, "taps", tela::Dtype::f32,
         {1, krea::Config::text_layers, std::ssize(krea_k1::ids) - krea_k1::conditioning_begin, krea::Config::text_width});
     const auto bar = te_bar(check::data_root() / k_stage / "bars/bars.json");
     test_gpu::require_cuda();
-    auto stream = h3::gpu::Stream::create(true, true);
+    auto stream = tela::gpu::Stream::create(true, true);
     if (bar.empty()) std::puts("TE bar unavailable; reporting measurements only");
     else std::printf("TE bar %s\n", bar.dump().c_str());
     const bool bf16_pass = measure("bf16", bf16, oracle, bar, stream);

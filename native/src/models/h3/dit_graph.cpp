@@ -1,4 +1,5 @@
 #include "models/h3/dit_graph.h"
+#include "models/h3/controlnet.h"
 
 #include "core/check.h"
 #include "core/duty.h"
@@ -8,7 +9,7 @@
 #include <bit>
 #include <memory>
 
-namespace h3::model {
+namespace tela::model {
 
 Model::Model() = default;
 Model::~Model() = default;
@@ -176,7 +177,7 @@ void DitGraphCache::evict_branch(int cfg_branch) noexcept {
   evict_if([&](const GraphEntry& e) { return e.key.cfg_branch == cfg_branch; });
 }
 
-GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps,
+GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps, float sigma,
                            const plan::Settings& attention, cudaStream_t stream) {
   if (attention.cuda_graph == plan::CudaGraph::off) return {false, "disabled"};
   if (gpu::is_paced()) return {false, "gpu_limit"};
@@ -185,6 +186,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
   if (model.buffers.branch_streamed) return {false, "streamed_branch"};
   if (request.layout_no_kf.rows > 0) return {false, "dynamic_layout"};
+  if (controlnet::is_on(request, sigma)) return {false, "controlnet"};
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
@@ -212,9 +214,9 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   return {true, nullptr};
 }
 
-void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, const plan::Settings& attention,
-                         cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
-  const GraphGate gate = check_graph_gate(model, request, step, steps, attention, stream);
+void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, float sigma,
+                         const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
+  const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream);
   if (!gate.eligible) {
     perf::state().cuda_graph.record_off(gate.reason);
     run_eager(ctx, true);
@@ -282,16 +284,16 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   if (res.status == GraphReplay::fallback) {
     (void)cudaGetLastError();
     if (!cached) set_perf_fusions(saved_perf);
-    const bool warn = attention.cuda_graph == plan::CudaGraph::on;
-    perf::state().cuda_graph.record_off("capture_failed", warn);
-    if (warn && res.error) perf::state().note("cuda_graph", res.error);
+    perf::state().cuda_graph.record_off("capture_failed");
+    if (attention.cuda_graph == plan::CudaGraph::on && res.error) perf::state().note("cuda_graph", res.error);
     run_eager(ctx, true);
     return;
   }
 
   merge_perf_snapshot(entry->payload);
-  if (res.status == GraphReplay::captured) perf::state().cuda_graph.record_capture();
-  perf::state().cuda_graph.record_replay();
+  const int graph_nodes = entry->node_count;
+  if (res.status == GraphReplay::captured) perf::state().cuda_graph.record_capture(graph_nodes);
+  perf::state().cuda_graph.record_replay(graph_nodes);
 }
 
 }

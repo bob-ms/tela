@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace h3::gpu {
+namespace tela::gpu {
 namespace {
 
 std::string_view label(linear::Format format) { return parse::name_of(linear::format_names, format); }
@@ -51,6 +51,7 @@ Facts read(int device) {
   facts.cc = props.major * 10 + props.minor;
   facts.sms = props.multiProcessorCount;
   facts.l2 = props.l2CacheSize > 0 ? std::size_t(props.l2CacheSize) : 0;
+  facts.persisting_l2_max = props.persistingL2CacheMaxSize > 0 ? std::size_t(props.persistingL2CacheMaxSize) : 0;
   facts.smem_per_sm = props.sharedMemPerMultiprocessor;
   facts.smem = props.sharedMemPerBlockOptin;
   facts.vram = props.totalGlobalMem;

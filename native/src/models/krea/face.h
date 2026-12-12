@@ -9,7 +9,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::models::krea::face {
+namespace tela::models::krea::face {
 
 inline constexpr std::uint64_t k_seed = 7;
 inline constexpr int k_grounding_px = 768;

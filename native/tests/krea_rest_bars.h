@@ -18,7 +18,7 @@ struct Bar {
 };
 
 inline Bar for_case(const nlohmann::json& report, const std::string& name) {
-  constexpr int steps = h3::models::krea::Config::scene_steps - 1;
+  constexpr int steps = tela::models::krea::Config::scene_steps - 1;
   check::require(report.at("complete").get<bool>(), "incomplete rest-forward spread");
   Bar bar;
   for (const char* perturbation : {"P1", "P5"}) {

@@ -69,8 +69,8 @@ struct FrameBar {
   double psnr_db, ssim;
 };
 
-inline bool compare_rgb(const h3::engine::RenderResult& got, const std::filesystem::path& expected, FrameBar bar) {
-  const auto oracle = h3::engine::read_picture(expected);
+inline bool compare_rgb(const tela::engine::RenderResult& got, const std::filesystem::path& expected, FrameBar bar) {
+  const auto oracle = tela::engine::read_picture(expected);
   check::require(got.width == oracle.width && got.height == oracle.height && got.frame_count == 1 &&
                      got.frames.size() == oracle.rgb.size(), "unexpected frame geometry");
   double squared = 0.;

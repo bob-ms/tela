@@ -9,7 +9,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace h3::models::krea::edit {
+namespace tela::models::krea::edit {
 namespace {
 
 using media::ImageSize;

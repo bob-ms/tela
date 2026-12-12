@@ -8,7 +8,7 @@
 #include <charconv>
 #include <format>
 
-namespace h3::models::krea::adapters {
+namespace tela::models::krea::adapters {
 namespace {
 
 constexpr auto k_apply = lora::Apply::branch;
@@ -151,14 +151,14 @@ Plan plan(std::span<const lora::Linear> linears, const LoraSets& sets, PinnedUpl
       const auto& linear = linears[slot];
       const auto& adapter = stacks[i];
       const auto& stack = adapter.stack;
-      H3_CHECK(!lora::has_bias_entries(stack, k_apply, linear.key), "Krea LoRA: full bias deltas are not supported");
+      TELA_CHECK(!lora::has_bias_entries(stack, k_apply, linear.key), "Krea LoRA: full bias deltas are not supported");
       const auto size = lora::factor_bytes(stack, k_apply, linear.key);
       if (size == 0) continue;
       auto* dst = result.host.data() + offset;
       auto factors = lora::read_factors_host(stack, k_apply, linear.key, dst,
                                             reinterpret_cast<std::uintptr_t>(dst), &uploader);
       if (adapter.region) {
-        H3_CHECK(linear.branch == lora::BranchKind::kernel, "Krea regional LoRA: cannot mask " + linear.key);
+        TELA_CHECK(linear.branch == lora::BranchKind::kernel, "Krea regional LoRA: cannot mask " + linear.key);
         const auto domain = mask_domain(linear.key);
         result.layer_rows[slot] = int(adapter.scales()[domain].size());
         for (auto& factor : factors) factor.row_scale = result.scales.data() + adapter.scale_offsets[domain];

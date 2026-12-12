@@ -15,7 +15,7 @@
 #include <functional>
 #include <string_view>
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 
 struct SceneAssets {
   std::filesystem::path checkpoint, text_encoder, tokenizer, vae;
@@ -41,7 +41,7 @@ struct SceneRequest {
 struct RegionalRequest {
   int width, height;
   std::uint64_t seed;
-  const h3_picture& scene;
+  const tela_picture& scene;
   const engine::Edits& edits;
   std::filesystem::path noise;
   std::span<const Lora> loras;
@@ -89,7 +89,7 @@ struct SceneReplay {
 
 struct SceneProgress {
   const std::atomic<bool>* cancel = nullptr;
-  h3_progress_fn notify = nullptr;
+  tela_progress_fn notify = nullptr;
   void* ctx = nullptr;
 };
 
@@ -108,7 +108,7 @@ class Scene {
                               SceneProgress progress = {}, const SceneReplay& replay = {});
   engine::RenderResult render(media::Rgb8View frame, std::span<const FaceCrop> crops, cudaStream_t stream,
                               SceneProgress progress = {});
-  engine::RenderResult render(std::span<const h3_picture> images, std::span<const engine::Character> characters,
+  engine::RenderResult render(std::span<const tela_picture> images, std::span<const engine::Character> characters,
                               const Lora& identity, cudaStream_t stream, SceneProgress progress = {},
                               const std::optional<engine::FaceMaskOptions>& mask_options = std::nullopt);
   engine::HostWeights free_vram(cudaStream_t stream);

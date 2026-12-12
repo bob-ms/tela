@@ -7,7 +7,7 @@
 
 namespace {
 
-using namespace h3::models::krea;
+using namespace tela::models::krea;
 
 void test_rope(bool reference) {
   constexpr int text = 2, height = 3, width = 4, pairs = Config::head_dim / 2;

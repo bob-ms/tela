@@ -10,8 +10,8 @@
 #include <string_view>
 #include <vector>
 
-using namespace h3;
-using namespace h3::wan_vae;
+using namespace tela;
+using namespace tela::wan_vae;
 
 namespace {
 

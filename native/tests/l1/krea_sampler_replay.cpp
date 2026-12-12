@@ -14,9 +14,9 @@
 
 namespace {
 
-using h3::Safetensors;
-using h3::read_as;
-using namespace h3::models::krea;
+using tela::Safetensors;
+using tela::read_as;
+using namespace tela::models::krea;
 namespace fs = std::filesystem;
 
 struct Difference {
@@ -50,7 +50,7 @@ struct Pass {
     const auto dit_x = read_as<float>(dit, "x");
     check::require(x.size() == dit_x.size(), "DiT input size mismatch");
     for (std::size_t i = 0; i < x.size(); ++i) dit_diff.compare(__bfloat162float(__float2bfloat16_rn(x[i])), dit_x[i]);
-    h3::read_into(dit, "output", velocity.data(), velocity.size());
+    tela::read_into(dit, "output", velocity.data(), velocity.size());
   }
 };
 

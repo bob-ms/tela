@@ -7,7 +7,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::models::facemask {
+namespace tela::models::facemask {
 
 struct Box {
   double x0, y0, x1, y1;

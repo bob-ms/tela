@@ -8,7 +8,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace h3::models::krea::regional {
+namespace tela::models::krea::regional {
 namespace {
 
 std::size_t rgb_size(Canvas canvas) {

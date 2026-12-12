@@ -12,7 +12,7 @@
 #include <span>
 #include <string_view>
 
-namespace h3::models::relayvsr {
+namespace tela::models::relayvsr {
 
 struct Options {
   std::filesystem::path vae;
@@ -29,8 +29,10 @@ FlashConfig probe_flash_config(const Safetensors& st, int expected_upscale_facto
 std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st);
 Options parse(const engine::Options& base);
 linear::Format resolve_weight_format(const ArchConfig& arch, const Options& opts);
+void check_scale_match(const Options& opts, int upscale_factor);
 std::filesystem::path resolve_alias(std::string_view alias, std::span<const parse::ModelRoot> roots);
-std::filesystem::path resolve_vae_path(const engine::Options& base, const Options& opts, int upscale_factor = 2);
+std::filesystem::path resolve_vae_path(const engine::Options& base, const Options& opts, int upscale_factor = 2,
+                                       bool emit_log = true);
 void validate(const engine::Options& base);
 
 }

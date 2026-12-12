@@ -20,7 +20,7 @@
 #include <limits>
 #include <numeric>
 
-namespace h3::models::krea {
+namespace tela::models::krea {
 namespace {
 
 using Bf16 = __nv_bfloat16;
@@ -41,7 +41,7 @@ struct Canvas {
 
 Canvas canvas(int width, int height, int steps) {
   constexpr int multiple = ImageVae::spatial_ratio * Config::patch;
-  H3_CHECK(width > 0 && height > 0 && width % multiple == 0 && height % multiple == 0 &&
+  TELA_CHECK(width > 0 && height > 0 && width % multiple == 0 && height % multiple == 0 &&
                std::int64_t(width) * height <= std::numeric_limits<int>::max() / k_rgb_channels,
            "Krea width and height must be positive multiples of 16");
   return {height, width, steps};
@@ -64,10 +64,10 @@ void cancelled(SceneProgress progress) {
   if (progress.cancel && progress.cancel->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
 }
 
-void report(SceneProgress progress, Canvas size, h3_stage stage, int step = 0, double ms = 0.,
+void report(SceneProgress progress, Canvas size, tela_stage stage, int step = 0, double ms = 0.,
             std::span<const float> x0 = {}) {
   if (!progress.notify) return;
-  h3_progress_event event{};
+  tela_progress_event event{};
   event.stage = stage;
   event.step = step;
   event.steps = size.steps;
@@ -117,14 +117,14 @@ Residency sample(Dit& dit, const Sampling& req, Canvas size, std::vector<float>&
                  std::vector<double>& step_ms) {
   const bool rest_only = !replay.first_exit.empty();
   const auto sigmas = sampler::schedule(req.scheduler, size.steps, req.denoise);
-  H3_CHECK(sigmas.size() == std::size_t(size.steps) + 1, "Krea scene: invalid active denoise schedule");
+  TELA_CHECK(sigmas.size() == std::size_t(size.steps) + 1, "Krea scene: invalid active denoise schedule");
   const auto path_noise = noise(req.noise, req.seed, size);
   auto plan = nn::Ctx::measure();
   const auto context = req.text;
-  H3_CHECK(!context.empty() && context.size() % k_tap_width == 0, "Krea: invalid DiT conditioning shape");
+  TELA_CHECK(!context.empty() && context.size() % k_tap_width == 0, "Krea: invalid DiT conditioning shape");
   const int rows = int(context.size() / k_tap_width), elems = size.latent_elems();
   const int start_step = rest_only ? 1 : 0;
-  H3_CHECK(replay.inputs.empty() || replay.inputs.size() == sigmas.size() - 1 - start_step,
+  TELA_CHECK(replay.inputs.empty() || replay.inputs.size() == sigmas.size() - 1 - start_step,
            "Krea scene: diagnostic inputs must cover all evaluated steps");
   (void)plan.alloc<Bf16>(1, elems);
   (void)plan.alloc<Bf16>(1, elems);
@@ -155,7 +155,7 @@ Residency sample(Dit& dit, const Sampling& req, Canvas size, std::vector<float>&
       std::ranges::transform(host_x, input.begin(), [](float f) { return __float2bfloat16_rn(f); });
     } else {
       const auto& saved = replay.inputs[step - start_step];
-      H3_CHECK(saved.timestep == sigma && saved.latent.size() == input.size(), "Krea: invalid diagnostic step");
+      TELA_CHECK(saved.timestep == sigma && saved.latent.size() == input.size(), "Krea: invalid diagnostic step");
       step_input = saved.latent;
     }
     CUDA_CHECK(cudaMemcpyAsync(x.data, step_input.data(), x.bytes(), cudaMemcpyHostToDevice, stream));
@@ -168,10 +168,10 @@ Residency sample(Dit& dit, const Sampling& req, Canvas size, std::vector<float>&
     ++step;
   };
   const sampler::ObserveX0 observe = progress.notify ? sampler::ObserveX0([&](std::span<const float> x0) {
-    report(progress, size, H3_STAGE_STEP_X0, step - 1, step_ms.back(), x0);
+    report(progress, size, TELA_STAGE_STEP_X0, step - 1, step_ms.back(), x0);
   }) : sampler::ObserveX0{};
   if (rest_only) {
-    H3_CHECK(replay.first_exit.size() == latent.size(), "Krea rest pass: saved exit latent shape mismatch");
+    TELA_CHECK(replay.first_exit.size() == latent.size(), "Krea rest pass: saved exit latent shape mismatch");
     std::ranges::copy(replay.first_exit, latent.begin());
     sampler::to_vae(latent, size.channel_elems());
     sampler::sample(latent, size.channel_elems(), {}, std::span(sigmas).subspan(1), evaluate, observe);
@@ -231,19 +231,19 @@ std::vector<float> unit_rgb(std::span<const std::uint8_t> pixels) {
   return result;
 }
 
-media::Rgb8View picture(const h3_picture& source) {
+media::Rgb8View picture(const tela_picture& source) {
   const media::ImageSize size{source.height, source.width};
-  H3_CHECK(source.rgb && size.h > 0 && size.w > 0, "Krea: invalid input image");
+  TELA_CHECK(source.rgb && size.h > 0 && size.w > 0, "Krea: invalid input image");
   return {{source.rgb, media::rgb_elements(size)}, size};
 }
 
-std::vector<float> cover(const h3_picture& source, Canvas size) {
+std::vector<float> cover(const tela_picture& source, Canvas size) {
   const auto rgb = unit_rgb(picture(source).pixels);
   return regional::cover(rgb, {source.width, source.height}, {size.width, size.height});
 }
 
 std::vector<float> encode_image(const ImageVae& vae, Canvas size, std::span<const float> rgb, cudaStream_t stream) {
-  H3_CHECK(rgb.size() == std::size_t(size.pixels()) * k_rgb_channels, "Krea: invalid VAE image shape");
+  TELA_CHECK(rgb.size() == std::size_t(size.pixels()) * k_rgb_channels, "Krea: invalid VAE image shape");
   perf::Range range("vae_encode");
   const auto scratch_bytes = vae.encode_scratch_bytes(size.height, size.width);
   auto measure = nn::Ctx::measure();
@@ -319,7 +319,7 @@ struct Scene::State {
     if (!encoder || vision != grounded) {
       encoder.reset();
       const auto& path = vision ? assets.grounded_encoder : assets.text_encoder;
-      H3_CHECK(!path.empty(), vision ? "Krea regional requires a grounded text encoder" : "Krea scene requires a text encoder");
+      TELA_CHECK(!path.empty(), vision ? "Krea regional requires a grounded text encoder" : "Krea scene requires a text encoder");
       encoder = text_encoder::open(path, assets.tokenizer,
           {.load_vision = vision, .vram_budget_bytes = assets.vram_budget_bytes});
       grounded = vision;
@@ -354,32 +354,32 @@ engine::RenderResult Scene::State::finish(Canvas size, const Sampling& req, cons
   result.latent_c = Config::latent_channels;
   result.latent_h = size.lat_h();
   result.latent_w = size.lat_w();
-  H3_CHECK(req.initial.empty() || req.initial.size() == std::size_t(size.latent_elems()),
+  TELA_CHECK(req.initial.empty() || req.initial.size() == std::size_t(size.latent_elems()),
            "Krea: invalid initial VAE latent shape");
   result.latent.assign(req.initial.begin(), req.initial.end());
   result.latent.resize(size.latent_elems());
   result.step_ms.reserve(size.steps);
   result.encode_ms = elapsed_ms(start);
-  report(progress, size, H3_STAGE_ENCODE_DONE, 0, result.encode_ms);
+  report(progress, size, TELA_STAGE_ENCODE_DONE, 0, result.encode_ms);
   cancelled(progress);
 
   const auto sampling = Clock::now();
   if (!dit) dit = Dit::load(assets.checkpoint, assets.device);
   Decode decode(image_vae(stream), size);
-  report(progress, size, H3_STAGE_SAMPLE_START);
+  report(progress, size, TELA_STAGE_SAMPLE_START);
   const auto placement = sample(*dit, req, size, result.latent, replay, progress, assets.vram_budget_bytes,
                                 stream, result.step_ms);
   result.sample_ms = elapsed_ms(sampling);
   result.peak_bytes = placement.peak_bytes + decode.buffer.capacity();
   cancelled(progress);
 
-  report(progress, size, H3_STAGE_DECODE_START);
+  report(progress, size, TELA_STAGE_DECODE_START);
   const auto decoding = Clock::now();
   result.frames = decode.run(result.latent, stream);
   result.decode_ms = elapsed_ms(decoding);
-  report(progress, size, H3_STAGE_DECODE_DONE, 0, result.decode_ms);
+  report(progress, size, TELA_STAGE_DECODE_DONE, 0, result.decode_ms);
   cancelled(progress);
-  report(progress, size, H3_STAGE_DONE, 0, elapsed_ms(start));
+  report(progress, size, TELA_STAGE_DONE, 0, elapsed_ms(start));
   perf::state().emit(Config::blocks - placement.resident_blocks, Config::blocks, result.encode_ms, result.sample_ms,
                      result.decode_ms, elapsed_ms(start));
   return result;
@@ -387,11 +387,11 @@ engine::RenderResult Scene::State::finish(Canvas size, const Sampling& req, cons
 
 engine::RenderResult Scene::render(const SceneRequest& req, cudaStream_t stream, SceneProgress progress, const SceneReplay& replay) {
   const auto size = canvas(req.width, req.height, req.steps);
-  H3_CHECK(!req.prompt.empty(), "Krea scene requires a prompt");
+  TELA_CHECK(!req.prompt.empty(), "Krea scene requires a prompt");
   auto& state = *state_;
   gpu::DeviceGuard guard(state.assets.device);
   const auto start = Clock::now();
-  report(progress, size, H3_STAGE_ENCODE_START);
+  report(progress, size, TELA_STAGE_ENCODE_START);
   std::vector<Bf16> native_text;
   auto text = replay.conditioning;
   if (text.empty()) {
@@ -413,12 +413,12 @@ engine::RenderResult Scene::render(const SceneRequest& req, cudaStream_t stream,
 engine::RenderResult Scene::render(const RegionalRequest& req, cudaStream_t stream, SceneProgress progress,
                                    const SceneReplay& replay) {
   const auto size = canvas(req.width, req.height, Config::regional_steps);
-  H3_CHECK(req.edits.crop >= 0 && 2 * std::int64_t(req.edits.crop) < size.width, "Krea regional: crop must satisfy 2*crop < width");
-  H3_CHECK(!req.identity.path.empty(), "Krea regional: an identity-edit LoRA is required");
+  TELA_CHECK(req.edits.crop >= 0 && 2 * std::int64_t(req.edits.crop) < size.width, "Krea regional: crop must satisfy 2*crop < width");
+  TELA_CHECK(!req.identity.path.empty(), "Krea regional: an identity-edit LoRA is required");
   auto& state = *state_;
   gpu::DeviceGuard guard(state.assets.device);
   const auto start = Clock::now();
-  report(progress, size, H3_STAGE_ENCODE_START);
+  report(progress, size, TELA_STAGE_ENCODE_START);
   if (state.dit) state.dit->release_request();
   const auto rgb = cover(req.scene, size);
   auto& encoder = state.open_encoder(true);
@@ -462,13 +462,13 @@ engine::RenderResult Scene::render(const RegionalRequest& req, cudaStream_t stre
 engine::RenderResult Scene::render(const FacePatch& req, cudaStream_t stream, SceneProgress progress,
                                    const SceneReplay& replay) {
   const auto& cond = req.cond;
-  H3_CHECK(cond.denoise > 0. && cond.denoise <= 1., "Krea face patch requires active denoise");
-  H3_CHECK(!cond.prompt.empty(), "Krea face patch requires a prompt");
+  TELA_CHECK(cond.denoise > 0. && cond.denoise <= 1., "Krea face patch requires active denoise");
+  TELA_CHECK(!cond.prompt.empty(), "Krea face patch requires a prompt");
   const auto size = canvas(req.source.size.w, req.source.size.h, cond.steps);
   auto& state = *state_;
   gpu::DeviceGuard guard(state.assets.device);
   const auto start = Clock::now();
-  report(progress, size, H3_STAGE_ENCODE_START);
+  report(progress, size, TELA_STAGE_ENCODE_START);
   if (state.dit) state.dit->release_request();
   std::vector<Bf16> native_text;
   auto text = replay.conditioning;
@@ -506,7 +506,7 @@ engine::RenderResult Scene::render(const FacePatch& req, cudaStream_t stream, Sc
     }
     refs = std::span(native_refs).first(ref_count);
   }
-  H3_CHECK(refs.size() == ref_count && refs[0].height == size.lat_h() && refs[0].width == size.lat_w() &&
+  TELA_CHECK(refs.size() == ref_count && refs[0].height == size.lat_h() && refs[0].width == size.lat_w() &&
                (!cond.reference || (refs[1].height == ref_size.lat_h() && refs[1].width == ref_size.lat_w())),
            "Krea face: invalid reference grids");
   const auto layout = edit::layout(req.source.size, req.source.size, fitted.size, int(text.size() / k_tap_width), true);
@@ -523,19 +523,19 @@ struct FaceProgress {
   int offset, total;
 };
 
-void relay_face_progress(void* ctx, const h3_progress_event* event) {
+void relay_face_progress(void* ctx, const tela_progress_event* event) {
   const auto& [sink, offset, total] = *static_cast<const FaceProgress*>(ctx);
   switch (event->stage) {
-    case H3_STAGE_ENCODE_START:
-    case H3_STAGE_ENCODE_DONE:
-    case H3_STAGE_SAMPLE_START:
+    case TELA_STAGE_ENCODE_START:
+    case TELA_STAGE_ENCODE_DONE:
+    case TELA_STAGE_SAMPLE_START:
       if (offset != 0) return;
       break;
-    case H3_STAGE_DECODE_START:
-    case H3_STAGE_DECODE_DONE:
+    case TELA_STAGE_DECODE_START:
+    case TELA_STAGE_DECODE_DONE:
       if (offset + event->steps != total) return;
       break;
-    case H3_STAGE_DONE: return;
+    case TELA_STAGE_DONE: return;
     default: break;
   }
   auto adjusted = *event;
@@ -549,7 +549,7 @@ void relay_face_progress(void* ctx, const h3_progress_event* event) {
 engine::RenderResult Scene::render(media::Rgb8View frame, std::span<const FaceCrop> crops, cudaStream_t stream,
                                    SceneProgress progress) {
   const auto [height, width] = frame.size;
-  H3_CHECK(frame.pixels.size() == media::rgb_elements(frame.size), "Krea face: invalid keyframe shape");
+  TELA_CHECK(frame.pixels.size() == media::rgb_elements(frame.size), "Krea face: invalid keyframe shape");
   engine::RenderResult result{.frame_count = 1, .width = width, .height = height};
   if (crops.empty()) {
     result.frames.assign(frame.pixels.begin(), frame.pixels.end());
@@ -563,7 +563,7 @@ engine::RenderResult Scene::render(media::Rgb8View frame, std::span<const FaceCr
     cancelled(progress);
     const auto crop = regional::crop(frame.pixels, {width, height}, pass.box);
     const media::ImageSize size{pass.box.h, pass.box.w};
-    H3_CHECK(pass.mask.size() == std::size_t(size.h) * size.w, "Krea face: invalid crop mask shape");
+    TELA_CHECK(pass.mask.size() == std::size_t(size.h) * size.w, "Krea face: invalid crop mask shape");
     const auto pixels = unit_rgb(media::resize_lanczos({crop, size}, pass.upscale));
     FaceProgress relay{progress, int(result.step_ms.size()), total};
     const SceneProgress patch_progress{progress.cancel, progress.notify ? relay_face_progress : nullptr, &relay};
@@ -579,22 +579,22 @@ engine::RenderResult Scene::render(media::Rgb8View frame, std::span<const FaceCr
   }
   result.frames.resize(composite.size());
   std::ranges::transform(composite, result.frames.begin(), [](float f) { return std::uint8_t(std::clamp(f, 0.f, 1.f) * 255.f); });
-  report(progress, {height, width, total}, H3_STAGE_DONE);
+  report(progress, {height, width, total}, TELA_STAGE_DONE);
   return result;
 }
 
-engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span<const engine::Character> characters,
+engine::RenderResult Scene::render(std::span<const tela_picture> images, std::span<const engine::Character> characters,
                                    const Lora& identity, cudaStream_t stream, SceneProgress progress,
                                    const std::optional<engine::FaceMaskOptions>& mask_options) {
-  H3_CHECK(!images.empty(), "Krea face pass requires a keyframe");
+  TELA_CHECK(!images.empty(), "Krea face pass requires a keyframe");
   const auto frame = picture(images.front());
   const auto passes = face::plan(characters);
   for (const auto& pass : passes) {
     const auto& slot = characters[pass.slot];
-    H3_CHECK(!pass.ref || (*pass.ref > 0 && *pass.ref < images.size()), "Krea face pass requires a reference image");
-    H3_CHECK(slot.identity_strength.value_or(identity.strength) == 0.f || !identity.path.empty(),
+    TELA_CHECK(!pass.ref || (*pass.ref > 0 && *pass.ref < images.size()), "Krea face pass requires a reference image");
+    TELA_CHECK(slot.identity_strength.value_or(identity.strength) == 0.f || !identity.path.empty(),
              "Krea face pass requires an identity-edit LoRA");
-    H3_CHECK(!slot.mask || (slot.mask->image > 0 && slot.mask->image < images.size()),
+    TELA_CHECK(!slot.mask || (slot.mask->image > 0 && slot.mask->image < images.size()),
              "Krea face pass requires a valid crop mask image index");
   }
   const auto needs_mask = [&](const face::Pass& pass) { return !characters[pass.slot].mask; };
@@ -608,8 +608,8 @@ engine::RenderResult Scene::render(std::span<const h3_picture> images, std::span
   const auto supplied = [&](const engine::CharacterMask& binding) {
     const auto mask = picture(images[binding.image]);
     const auto box = binding.box;
-    H3_CHECK((mask.size == media::ImageSize{box.h, box.w}), "Krea face: mask size must match its crop box");
-    H3_CHECK(box.x >= 0 && box.y >= 0 && box.x <= frame.size.w - mask.size.w && box.y <= frame.size.h - mask.size.h,
+    TELA_CHECK((mask.size == media::ImageSize{box.h, box.w}), "Krea face: mask size must match its crop box");
+    TELA_CHECK(box.x >= 0 && box.y >= 0 && box.x <= frame.size.w - mask.size.w && box.y <= frame.size.h - mask.size.h,
              "Krea face: crop box extends beyond the keyframe");
     std::vector<float> alpha(mask.pixels.size() / k_rgb_channels);
     for (std::size_t i = 0; i < alpha.size(); ++i) alpha[i] = float(mask.pixels[i * k_rgb_channels]) / 255.f;

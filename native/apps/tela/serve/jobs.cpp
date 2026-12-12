@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 namespace {
 
 namespace fs = std::filesystem;
@@ -278,7 +278,7 @@ void serve_detail::ServerCore::run_job_worker() {
     int preview_steps = 0;
     bool logged_preview_error = false;
     double preview_ms = 0., preview_max_ms = 0.;
-    const ProgressFn on_progress = [&](int pct, const h3_progress_event* step) {
+    const ProgressFn on_progress = [&](int pct, const tela_progress_event* step) {
       std::shared_ptr<const JobPreview> preview;
       if (step) {
         const auto start = Clock::now();
@@ -335,6 +335,19 @@ void serve_detail::ServerCore::run_job_worker() {
       }
       events_cv.notify_all();
     };
+    auto log_job_error = [&](std::string_view job_id, std::string_view msg) {
+      if (backend.log_format == "json") {
+        const std::string line =
+            nlohmann::json{{"ts", unix_now()}, {"event", "video_job_failed"}, {"job_id", job_id}, {"error", msg}}
+                .dump() +
+            "\n";
+        std::fwrite(line.data(), 1, line.size(), stderr);
+      } else {
+        std::fprintf(stderr, "tela serve: video job %.*s failed: %.*s\n", int(job_id.size()), job_id.data(),
+                     int(msg.size()), msg.data());
+      }
+      std::fflush(stderr);
+    };
     try {
       auto art = std::make_shared<ArtifactFile>(rec->output_path);
       if (!backend.render) throw std::runtime_error("render backend not configured");
@@ -342,8 +355,13 @@ void serve_detail::ServerCore::run_job_worker() {
       art->bytes = fs::file_size(rec->output_path);
       renders.fetch_add(1, std::memory_order_relaxed);
       finish(std::move(res), std::move(art), std::nullopt);
-    } catch (const std::exception& e) { finish(std::nullopt, nullptr, e.what()); }
-    catch (...) { finish(std::nullopt, nullptr, std::string("unknown render error")); }
+    } catch (const std::exception& e) {
+      log_job_error(rec->id, e.what());
+      finish(std::nullopt, nullptr, e.what());
+    } catch (...) {
+      log_job_error(rec->id, "unknown render error");
+      finish(std::nullopt, nullptr, std::string("unknown render error"));
+    }
     if (preview_steps > 0)
       std::fprintf(stderr, "[tela:perf] job=%s preview_steps=%d preview_mean_ms=%.3f preview_max_ms=%.3f\n",
                    rec->id.c_str(), preview_steps, preview_ms / preview_steps, preview_max_ms);

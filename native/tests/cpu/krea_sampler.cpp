@@ -15,8 +15,8 @@
 
 namespace {
 
-namespace schedules = h3::model::schedule;
-using namespace h3::models::krea::sampler;
+namespace schedules = tela::model::schedule;
+using namespace tela::models::krea::sampler;
 
 #include "krea_sampler_fixtures.inc"
 
@@ -40,7 +40,7 @@ void expect_flux() {
   static_assert(std::endian::native == std::endian::little);
   const auto table = schedules::flux(1.15);
   check::require(table.size() == 10000, "Flux must have 10000 sigmas");
-  check::require(h3::Sha256::hex_of(table.data(), table.size() * sizeof(float)) == k_flux_sha256,
+  check::require(tela::Sha256::hex_of(table.data(), table.size() * sizeof(float)) == k_flux_sha256,
                  "Flux table SHA-256 mismatch");
 }
 
@@ -71,7 +71,7 @@ void expect_partial() {
 }
 
 void expect_vae_space() {
-  constexpr std::size_t channels = h3::models::krea::Config::latent_channels;
+  constexpr std::size_t channels = tela::models::krea::Config::latent_channels;
   std::array<float, 2 * channels * k_channel_elems> latent{};
   latent[1] = 1.f;
   latent[3] = -1.f;
@@ -108,7 +108,7 @@ void expect_split() {
 }
 
 void expect_x0() {
-  std::array<float, h3::models::krea::Config::latent_channels * k_channel_elems> latent{};
+  std::array<float, tela::models::krea::Config::latent_channels * k_channel_elems> latent{};
   auto noise = latent;
   noise.fill(1.f);
   const std::array sigmas{1.f, .5f, 0.f};

@@ -8,7 +8,7 @@
 #include <numeric>
 #include <stdexcept>
 
-namespace h3::models::krea::regional {
+namespace tela::models::krea::regional {
 namespace {
 
 constexpr double k_base_strength = 1.1;

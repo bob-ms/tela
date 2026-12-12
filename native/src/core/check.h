@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3 {
+namespace tela {
 
 template <class Fn>
 class ScopeGuard {
@@ -49,6 +49,7 @@ struct GpuVramSnapshot {
   std::vector<GpuProcess> processes;
 };
 
+std::string short_process_name(std::string_view raw) noexcept;
 std::string format_oom(const GpuVramSnapshot& snap, std::string_view detail = {}, std::uint64_t self_pid = 0);
 std::string oom_message(int device, std::string_view detail = {});
 bool is_preflight_oom(const GpuVramSnapshot& snap, std::uint64_t min_free_mib, std::uint64_t self_pid = 0) noexcept;
@@ -62,13 +63,18 @@ inline void throw_if_cancelled(const std::atomic<bool>* flag) {
 
 }
 
-#define CUDA_CHECK(expr) ::h3::check((expr), #expr, __FILE__, __LINE__)
-#define H3_CHECK(cond, msg)            \
+#define CUDA_CHECK(expr) ::tela::check((expr), #expr, __FILE__, __LINE__)
+#define TELA_CHECK(cond, msg)            \
   do {                                 \
     if (!(cond)) throw std::runtime_error(msg); \
   } while (0)
 
-namespace h3::gpu {
+namespace tela::gpu {
+
+namespace detail {
+GpuVramSnapshot query_vram(int device, std::string_view cuda_bus, std::string_view smi = "nvidia-smi",
+                           bool include_processes = true) noexcept;
+}
 
 inline void sync_download(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
 inline void sync_setup(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }

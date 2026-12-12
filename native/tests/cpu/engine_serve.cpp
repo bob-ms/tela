@@ -26,7 +26,13 @@
 #include <thread>
 #include <vector>
 
-using namespace h3;
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+using namespace tela;
 namespace fs = std::filesystem;
 using check::require;
 
@@ -451,7 +457,7 @@ void test_openai_images_generations_and_edits() {
     if (progress) {
       constexpr int channels = 16, width = 32, height = 16;
       std::vector<float> x0(channels * width * height);
-      h3_progress_event ev{.stage = H3_STAGE_STEP_X0, .step = 0, .steps = 2,
+      tela_progress_event ev{.stage = TELA_STAGE_STEP_X0, .step = 0, .steps = 2,
                            .video_t = 1, .video_h = height, .video_w = width,
                            .denoised = x0.data(), .latent_channels = channels};
       progress(50, &ev);
@@ -667,7 +673,7 @@ void test_openai_videos_contract() {
     if (on_progress) {
       constexpr int channels = 24, width = 8, height = 16, frames = 3;
       std::vector<float> x0(channels * width * height * frames);
-      const h3_progress_event ev{.stage = H3_STAGE_STEP_X0, .step = 1, .steps = 4,
+      const tela_progress_event ev{.stage = TELA_STAGE_STEP_X0, .step = 1, .steps = 4,
                                  .video_t = frames, .video_h = height, .video_w = width,
                                  .denoised = x0.data(), .latent_channels = channels};
       on_progress(51, &ev);
@@ -1010,6 +1016,107 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   server.stop();
 }
 
+void test_video_job_failure_logging() {
+  TempDir tmp("serve_video_err_log");
+  auto run_mode = [&](std::string log_fmt) {
+    const fs::path log_file = tmp.dir / ("err_" + log_fmt + ".log");
+#ifdef _WIN32
+    auto fd_dup = _dup;
+    auto fd_dup2 = _dup2;
+    auto fd_close = _close;
+    auto fd_fileno = _fileno;
+#else
+    auto fd_dup = ::dup;
+    auto fd_dup2 = ::dup2;
+    auto fd_close = ::close;
+    auto fd_fileno = ::fileno;
+#endif
+    std::fflush(stderr);
+    const int saved = fd_dup(2);
+    std::FILE* out = std::fopen(log_file.string().c_str(), "w");
+    require(out != nullptr && saved >= 0, "stderr capture open");
+    fd_dup2(fd_fileno(out), 2);
+    try {
+      cli::RenderBackend backend;
+      backend.work_dir = tmp.dir / ("work_" + log_fmt);
+      backend.log_format = log_fmt;
+      backend.initially_ready = true;
+      backend.render = [](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+        throw std::runtime_error("boom_gpu_oom");
+      };
+      cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+      server.start();
+      httplib::Client c("127.0.0.1", server.port());
+      const auto post = c.Post("/v1/videos", R"({"prompt":"boom"})", "application/json");
+      require(post && post->status == 202, "enqueue failing video job");
+      const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
+      bool failed = false;
+      for (int i = 0; i < 200; ++i) {
+        const auto get = c.Get("/v1/videos/" + vid);
+        if (get && get->status == 200 && nlohmann::json::parse(get->body).at("status") == "failed") {
+          failed = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      server.stop();
+      require(failed, "failing video job reached failed status");
+    } catch (...) {
+      std::fflush(stderr);
+      fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
+      throw;
+    }
+    std::fflush(stderr);
+    fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
+    std::ifstream in(log_file);
+    return std::string((std::istreambuf_iterator<char>(in)), {});
+  };
+
+  const std::string text_log = run_mode("text");
+  require(text_log.find("tela serve: video job ") != std::string::npos &&
+              text_log.find("boom_gpu_oom") != std::string::npos,
+          "text log-format logs video job failure: " + text_log);
+
+  const std::string json_log = run_mode("json");
+  require(json_log.find("\"event\":\"video_job_failed\"") != std::string::npos &&
+              json_log.find("boom_gpu_oom") != std::string::npos,
+          "json log-format logs video_job_failed JSON: " + json_log);
+}
+
+void test_controlnet_http_preflight() {
+  const engine::Family* h3_fam = nullptr;
+  for (const engine::Family& f : engine::families())
+    if (std::string_view(f.name) == "h3") { h3_fam = &f; break; }
+  require(h3_fam != nullptr, "h3 family registered");
+
+  const engine::ModelSpec tela_video{.family = "h3", .supports_video = true, .supports_controlnet = true};
+  const engine::ModelSpec h3_image{.family = "h3", .supports_video = false, .supports_controlnet = false};
+  const auto expect_bad = [&](std::vector<std::string> opts, const engine::ModelSpec& spec, std::string_view needle,
+                              const char* label) {
+    bool threw = false;
+    try {
+      cli::preflight_validate_options(opts, h3_fam, &spec);
+    } catch (const cli::BadRequest& e) {
+      threw = true;
+      require(e.status == 400 && std::string_view(e.what()).find(needle) != std::string_view::npos,
+              std::string(label) + ": expected 400 containing '" + std::string(needle) + "', got: " + e.what());
+    }
+    require(threw, std::string(label) + ": must reject upfront with BadRequest(400)");
+  };
+
+  expect_bad({"controlnet=union.safetensors"}, tela_video, "--control", "controlnet without control on H3 video");
+  expect_bad({"control=depth.mp4"}, tela_video, "--controlnet", "control without controlnet on H3 video");
+  expect_bad({"controlnet=union.safetensors", "control=depth.mp4", "step-cache=tea"}, tela_video, "--step-cache",
+             "controlnet + step-cache on H3 video");
+  expect_bad({"controlnet=union.safetensors", "control=depth.mp4", "window-frames=49"}, tela_video, "--window-frames",
+             "controlnet + window-frames on H3 video");
+  expect_bad({"controlnet=union.safetensors", "control=depth.mp4"}, h3_image, "does not support",
+             "controlnet on unsupported image-only H3");
+
+  const std::vector<std::string> valid = {"controlnet=union.safetensors:1.0:0.0:1.0", "control=depth.mp4"};
+  cli::preflight_validate_options(valid, h3_fam, &tela_video);
+}
+
 }
 
 int main() {
@@ -1022,5 +1129,7 @@ int main() {
     test_openai_error_envelope_and_wire_http();
     test_http_smuggling_fail_closed();
     test_prod_lifecycle_and_tsan_concurrency();
+    test_video_job_failure_logging();
+    test_controlnet_http_preflight();
   });
 }
