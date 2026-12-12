@@ -259,6 +259,10 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   if (!model.controlnet) throw std::runtime_error("controlnet: the request carries a control latent but no --controlnet is loaded");
   if (!model.weights.has_audio)
     throw std::runtime_error("controlnet: Fun ControlNet-Union is a video model; the loaded checkpoint is image-only");
+  if (model.weights.curve_dim != k_curve_dim)
+    throw std::runtime_error(std::format("controlnet: the control blocks take a {}-wide timestep curve, but this "
+                                         "checkpoint's adaln_t_table is {} wide; omit --controlnet",
+                                         k_curve_dim, model.weights.curve_dim));
   if (request.control_latent.size() != request.video.size())
     throw std::runtime_error(std::format("controlnet: control latent has {} values, the video latent {}",
                                          request.control_latent.size(), request.video.size()));

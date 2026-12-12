@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -269,6 +270,17 @@ void test_skip_rows() {
     require(receives_skip(kind), "text, reference and video rows receive the control skip");
 }
 
+void test_curve_width_must_match_the_checkpoint() {
+  model::Model model;
+  model.controlnet = std::make_unique<model::ControlNet>();
+  model.weights.curve_dim = 17;
+  model::Request request;
+  request.control_latent.assign(1, 0.f);
+  request.video.assign(1, 0.f);
+  expect_error([&] { model::controlnet::prepare(model, request, plan::Settings{}, nullptr); },
+               "adaln_t_table is 17 wide", "a ControlNet on a checkpoint whose AdaLN curve is not 8 wide");
+}
+
 }  // namespace
 
 int main() {
@@ -280,5 +292,6 @@ int main() {
     test_probe(scratch.dir);
     test_schedule();
     test_skip_rows();
+    test_curve_width_must_match_the_checkpoint();
   });
 }
