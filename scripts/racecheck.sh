@@ -86,6 +86,8 @@ TESTS=(
   "test_kernels_attn_window2d --fast"
   "test_relayvsr_ops"
   "test_relayvsr_dit_and_flash_vae"
+  "test_ideogram4_attn_d256"
+  "test_ideogram4_ops_and_vae"
   "test_h3_latent_upscaler"
   "test_kernels_controlnet"
 )
