@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -384,7 +385,7 @@ Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin,
   return {Bf16Source::dev_stage, {}, dev_out.codes, bytes};
 }
 
-std::size_t block_header_bytes() {
+std::size_t block_header_bytes(int curve_dim) {
   std::size_t off = 0;
   auto add = [&](std::size_t b) { off = round_up(off, std::size_t(256)) + b; };
   add(std::size_t(hidden) * sizeof(__nv_bfloat16));
@@ -396,7 +397,7 @@ std::size_t block_header_bytes() {
   return off;
 }
 
-void load_block_header(const Load& l, int i, Block& block) {
+void load_block_header(const Load& l, int i, int curve_dim, Block& block) {
   using bf16 = __nv_bfloat16;
   const std::string at = "blocks." + std::to_string(i) + ".";
   const std::string adaln_key = "diffusion_model." + at + "adaln_proj.linear";
@@ -496,6 +497,14 @@ std::size_t load_arena_floor_bytes(const Model& model) {
          std::max({sc.attn_scratch, sc.out_scratch, sc.mlp_scratch});
 }
 
+}
+
+int curve_dim_of(const Safetensors& file, std::string_view table_name) {
+  const TensorView& v = file.at(table_name);
+  if (v.shape.size() != 2 || v.shape[0] != curve_rows || v.shape[1] < 1 || v.shape[1] > std::numeric_limits<int>::max())
+    throw std::runtime_error(file.path().string() + ": " + std::string(table_name) + " has shape " + format_shape(v.shape) +
+                             ", expected [" + std::to_string(curve_rows) + ", curve_dim >= 1]");
+  return int(v.shape[1]);
 }
 
 namespace {
@@ -603,7 +612,7 @@ void load_output_head(const detail::Load& l, std::string_view prefix, int out_di
 
 void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weights& w) {
   using bf16 = __nv_bfloat16;
-  w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, curve_dim});
+  w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, w.curve_dim});
   w.inv_freq = detail::upload<float>(l, "rope.inv_freq", {rope_freqs});
   w.has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
@@ -620,7 +629,7 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
     w.io.audio_patch_bias = detail::upload_bias_with_fold(l, "audio_patch_proj.bias", hidden, ap.key);
   }
   w.head_norm = detail::upload<bf16>(l, "final_layer.norm.weight", {hidden});
-  const lora::Linear ha{"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, curve_dim, 0,
+  const lora::Linear ha{"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, w.curve_dim, 0,
                         lora::BranchKind::shadow_fold, true};
   w.io.head_adaln = detail::load_bf16_weight(l, ha);
   w.io.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden, ha.key);
@@ -662,7 +671,7 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
   const std::size_t owned = model.heap.mapped() + model.arena.capacity() + model.branch_heap.mapped();
   plan.effective_budget_bytes = vram::usable_bytes(model.heap.device(), owned, w4a4.vram_budget);
 
-  std::size_t total_blocks_est = std::size_t(block_count) * detail::block_header_bytes();
+  std::size_t total_blocks_est = std::size_t(block_count) * detail::block_header_bytes(model.weights.curve_dim);
   std::size_t refiner_cond_bytes = 0;
   const Format target = model.profile.precision.weights;
 
@@ -834,10 +843,11 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   model.refiner_pinned.reset();
   model.vram_budget = w4a4.vram_budget;
   Weights& w = model.weights = {};
+  w.curve_dim = detail::detect_curve_dim(l);
 
   const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
-  const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
+  const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1, w.curve_dim);
   const ResidencyPlan plan =
       plan_dit_residency(model, l, h3_lin, stack, w4a4, self_contained_w4a4 || self_contained_nvfp4);
 

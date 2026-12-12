@@ -64,7 +64,7 @@ void push_pair(std::vector<TensorRec>& t, const std::string& stem, std::string_v
 }
 
 fs::path write_stub_ckpt(const fs::path& path, bool audio, int pdd = 1, bool with_basis = false) {
-  std::vector<TensorRec> t = {{"adaln_t_table", {model::curve_rows, model::curve_dim}, 0.f},
+  std::vector<TensorRec> t = {{"adaln_t_table", {model::curve_rows, model::default_curve_dim}, 0.f},
                               {"final_layer.video_out.weight", {std::int64_t(pdd) * model::video_in, model::hidden}}};
   if (audio) {
     t.push_back({"audio_patch_proj.weight", {model::hidden, model::audio_in}});

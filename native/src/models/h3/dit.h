@@ -129,6 +129,7 @@ struct Weights {
   const __nv_bfloat16* refiner_norm = nullptr;
   HeadIoWeights io{}, base_io{};
   const float* curve_table = nullptr;
+  int curve_dim = default_curve_dim;
   const float* inv_freq = nullptr;
   const __nv_bfloat16* head_norm = nullptr;
   bool has_audio = true;
@@ -255,9 +256,11 @@ struct H3Linears {
   std::span<const lora::Linear> head_io() const noexcept { return {all.data() + head_io_begin, head_io_count}; }
 };
 
-H3Linears linears_for(bool has_audio = true, int pdd_steps = 1, int pdd_audio_steps = 1);
+H3Linears linears_for(bool has_audio = true, int pdd_steps = 1, int pdd_audio_steps = 1,
+                      int curve_dim = default_curve_dim);
 H3Linears linears_for(const Safetensors& ckpt);
 H3Linears linears_for(const Weights& w);
+int curve_dim_of(const Safetensors& file, std::string_view table_name);
 std::vector<lora::Linear> linears();
 std::vector<hessian::LayerSpec> default_dit_layers(int blocks = block_count);
 

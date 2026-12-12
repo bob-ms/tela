@@ -15,6 +15,7 @@
 #include "models/common/vram.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/kernels/dit_embed.h"
+#include "models/h3/kernels/dwd_kernels.h"
 #include "plan/cache.h"
 
 #include <algorithm>
@@ -90,7 +91,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
     }
   }
   upload(b.curve_t, t, stream);
-  embed::sample_curve(model.weights.curve_table, b.curve_t, int(t.size()), b.curve, stream);
+  embed::sample_curve(model.weights.curve_table, model.weights.curve_dim, b.curve_t, int(t.size()), b.curve, stream);
   upload(b.ranges, ranges, stream);
   if (b.row_mod) upload(b.row_mod, row_mod, stream);
   if (b.video_head_t) upload(b.video_head_t, video_head_t, stream);
@@ -241,7 +242,7 @@ int video_segment_rows(const layout::Layout& layout) {
   return it != layout.segments.end() ? (it->end - it->begin) : 0;
 }
 
-std::size_t dwd_capture_bytes(const layout::Layout& layout, bool enabled) {
+std::size_t dwd_capture_bytes(const layout::Layout& layout, int curve_dim, bool enabled) {
   if (!enabled) return 0;
   const int v_rows = video_segment_rows(layout);
   if (v_rows <= 0) return 0;
@@ -739,9 +740,9 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.res_prev2, s.hist >= 2 ? s.floats : 0, setup, head);
   slots.add(b.text, std::size_t(s.text) * hidden, setup, head);
   slots.add(b.rope, std::size_t(s.rows) * 3 * rope_freqs * 4, setup, head);
-  slots.add(b.curve, std::size_t(s.steps) * s.timesteps * curve_dim, setup, head);
+  slots.add(b.curve, std::size_t(s.steps) * s.timesteps * model.weights.curve_dim, setup, head);
   slots.add(b.ranges, std::size_t(s.steps) * s.range_count, setup, head);
-  slots.add(b.step_curve, std::size_t(s.timesteps) * curve_dim, setup, head);
+  slots.add(b.step_curve, std::size_t(s.timesteps) * model.weights.curve_dim, setup, head);
   slots.add(b.step_ranges, std::size_t(s.step_ranges_cap), setup, head);
   if (s.use_row_mod) {
     b.row_mod_stride = s.rows;
@@ -893,7 +894,7 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   const DitShape shape = make_dit_shape(request, evals);
   const DitPlanPick plan = eval_dit_modes(model, shape, &request, attention, true, [&](const plan::Settings& ma) {
     return cfg_vram_bytes(request, ma, evals, shape.floats) +
-           dwd_capture_bytes(request.layout, !request.dwd_adapter.empty());
+           dwd_capture_bytes(request.layout, w.curve_dim, !request.dwd_adapter.empty());
   });
 
   int chosen_idx = plan.picked.index;
@@ -1009,6 +1010,10 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                       DwdCapture& dwd_capture, Result& result, const TimerEvents& timer, cudaStream_t stream) {
   if (has_dwd && has_cfg)
     throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
+  if (has_dwd && model.weights.curve_dim != dwd::k_t_dim)
+    throw std::runtime_error(std::format("dwd_adapter: the DWD head takes a {}-wide timestep curve, but this checkpoint's "
+                                         "adaln_t_table is {} wide; omit --dwd-adapter",
+                                         dwd::k_t_dim, model.weights.curve_dim));
   Buffers& b = model.buffers;
   const int steps = int(request.sigmas.size()) - 1;
   const int eval_count = int(evals.size());
@@ -1040,10 +1045,10 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     detail::mask_input_at(request, b.latents, ev, x_src, b.x_in, stream);
     const DwdCapture* cap_ptr = nullptr;
     if (allow_dwd && has_dwd && dwd_video_rows > 0) {
-      dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
+      dwd_cap_arena.resize(dwd_capture_bytes(request.layout, model.weights.curve_dim, true));
       Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
       dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
-      dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
+      dwd_capture.t_emb = da.alloc<float>(model.weights.curve_dim, 256);
       cap_ptr = &dwd_capture;
     }
     evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream);

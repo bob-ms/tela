@@ -36,7 +36,7 @@ namespace fs = std::filesystem;
 using bf16 = __nv_bfloat16;
 
 constexpr int k_adaln_rows = 18 * model::hidden;
-constexpr int k_adaln_cols = model::curve_dim;
+constexpr int k_adaln_cols = model::default_curve_dim;
 
 void populate_minimal_h3_heap(model::Model& m, Rng& rng, int pdd_steps, cudaStream_t stream,
                               std::vector<bf16>& out_adaln0, std::vector<float>& out_adaln0_b,

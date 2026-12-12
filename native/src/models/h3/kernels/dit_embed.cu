@@ -5,6 +5,7 @@
 #include "models/h3/config.h"
 
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -176,15 +177,14 @@ __global__ void rope_kernel(const double* positions, int rows, const float* inv_
 }
 
 constexpr int k_curve_points = 1025;
-constexpr int k_curve_width = 8;
 
-__global__ void curve_kernel(const float* table, const float* t, int n, float* out) {
+__global__ void curve_kernel(const float* table, int width, const float* t, int n, float* out) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n * k_curve_width) return;
-  const float position = fminf(fmaxf(t[i / k_curve_width], 0.f), 1.f) * (k_curve_points - 1);
+  if (i >= n * width) return;
+  const float position = fminf(fmaxf(t[i / width], 0.f), 1.f) * (k_curve_points - 1);
   const int low = min(int(floorf(position)), k_curve_points - 2);
   const float weight = position - low;
-  const float start = table[low * k_curve_width + i % k_curve_width], end = table[(low + 1) * k_curve_width + i % k_curve_width];
+  const float start = table[low * width + i % width], end = table[(low + 1) * width + i % width];
   out[i] = fabsf(weight) < 0.5f ? start + weight * (end - start) : end - (end - start) * (1.f - weight);
 }
 
@@ -254,9 +254,11 @@ void build_rope(const double* positions, int rows, const float* inv_freq, __nv_b
   CUDA_CHECK(cudaGetLastError());
 }
 
-void sample_curve(const float* table, const float* t, int n, float* out, cudaStream_t stream) {
+void sample_curve(const float* table, int width, const float* t, int n, float* out, cudaStream_t stream) {
   require(n > 0, "sample_curve needs rows");
-  curve_kernel<<<blocks_for(std::size_t(n) * k_curve_width, k_block), k_block, 0, stream>>>(table, t, n, out);
+  require(width > 0, "sample_curve needs a positive curve width");
+  require(std::size_t(n) * width <= std::size_t(std::numeric_limits<int>::max()), "sample_curve: n * width overflows int");
+  curve_kernel<<<blocks_for(std::size_t(n) * width, k_block), k_block, 0, stream>>>(table, width, t, n, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

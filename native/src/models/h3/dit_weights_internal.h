@@ -144,8 +144,8 @@ struct Bf16Materialized {
 };
 Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin, void* d_out,
                                          __nv_bfloat16* host_dst, std::vector<__nv_bfloat16>& host_tmp);
-std::size_t block_header_bytes();
-void load_block_header(const Load& l, int i, Block& block);
+std::size_t block_header_bytes(int curve_dim);
+void load_block_header(const Load& l, int i, int curve_dim, Block& block);
 void download_stage_range(const Load& l, std::byte* host_dst, const std::byte* stage_src, std::size_t bytes);
 void save_stage_range(Model& model, const Load& l, std::size_t heap_off, const std::byte* stage_src,
                       std::size_t bytes);
@@ -161,7 +161,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
   Weights& w = model.weights;
   const std::size_t gran = model.heap.ensure_granularity();
   if (gran == 0) throw std::runtime_error("model::load: heap granularity is zero");
-  const std::size_t hdr_bytes = block_header_bytes();
+  const std::size_t hdr_bytes = block_header_bytes(w.curve_dim);
   std::array<std::size_t, block_count> aligned_bytes{};
   std::size_t max_block_raw = 0, max_linear_out = 0, total_blocks = 0, total_logical = w.non_block_bytes;
   for (int i = 0; i < block_count; ++i) {
@@ -240,7 +240,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     if (!l.block_host_direct) {
       dev_copies.clear();
       l.block_dev_copies = &dev_copies;
-      load_block_header(l, i, block);
+      load_block_header(l, i, w.curve_dim, block);
       if (!(host_direct_non_resident && i < resident)) {
         if (!dev_copies.empty()) {
           upload_batch(l, dev_copies);
@@ -249,7 +249,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
         l.block_dev_copies = nullptr;
       }
     } else {
-      load_block_header(l, i, block);
+      load_block_header(l, i, w.curve_dim, block);
     }
     w.block_span[i].header_bytes = model.heap.used() - w.block_offset[i];
     if (streamed_single_lin) {
@@ -331,6 +331,11 @@ inline PddConfig detect_pdd_config(const Safetensors& file, const Load& l) {
   };
   return parse_pdd_config(cfg_json, head_rows("final_layer.video_out.weight"),
                           head_rows("final_layer.audio_out.weight"));
+}
+
+inline int detect_curve_dim(const Load& l) {
+  const ResolvedTensor res = resolve_tensor(l, "adaln_t_table", false);
+  return curve_dim_of(*res.file, res.name);
 }
 
 inline bool is_image_checkpoint(const Safetensors& file, const Load& l) {

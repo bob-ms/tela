@@ -520,7 +520,7 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   const layout::Layout& layout = request.active_layout(sigma);
   const auto video = std::find_if(layout.segments.begin(), layout.segments.end(),
                                   [](const layout::Segment& segment) { return segment.kind == layout::Kind::video; });
-  const float* curve = b.curve + std::size_t(eval_idx) * b.timesteps * curve_dim;
+  const float* curve = b.curve + std::size_t(eval_idx) * b.timesteps * w.curve_dim;
   if (capture != nullptr) {
     const int v_rows = video->end - video->begin;
     const __nv_bfloat16* vh = b.h + std::size_t(layout.engine_row[video->begin]) * hidden;
@@ -528,11 +528,11 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
       CUDA_CHECK(cudaMemcpyAsync(capture->video_h, vh, std::size_t(v_rows) * hidden * sizeof(__nv_bfloat16),
                                  cudaMemcpyDeviceToDevice, stream));
     if (capture->t_emb)
-      CUDA_CHECK(cudaMemcpyAsync(capture->t_emb, curve + std::size_t(mod.video_t) * curve_dim,
-                                 std::size_t(curve_dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(capture->t_emb, curve + std::size_t(mod.video_t) * w.curve_dim,
+                                 std::size_t(w.curve_dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
-  norm::project_adaln(curve, int(mod.timesteps.size()), w.io.head_adaln, w.io.head_adaln_bias, 2 * hidden, b.head_adaln,
-                      stream);
+  norm::project_adaln(curve, int(mod.timesteps.size()), w.curve_dim, w.io.head_adaln, w.io.head_adaln_bias, 2 * hidden,
+                      b.head_adaln, stream);
   const int v_rows = video->end - video->begin;
   const bool per_row_head = (b.video_head_t != nullptr && b.video_head_stride == v_rows);
   const float* shift = per_row_head ? b.head_adaln : (b.head_adaln + std::size_t(mod.video_t) * 2 * hidden);
@@ -730,7 +730,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 
 }
 
-H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps) {
+H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps, int curve_dim) {
   H3Linears h{};
   h.all.reserve(264);
   h.block_gemms_begin = 0;
@@ -774,11 +774,13 @@ H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps) {
 H3Linears linears_for(const Safetensors& ckpt) {
   bool has_audio = true;
   const PddConfig pdd = probe_checkpoint_pdd(ckpt, has_audio);
-  return linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
+  const std::string table = ckpt.has("adaln_t_table") ? "adaln_t_table" : "model.diffusion_model.adaln_t_table";
+  const int curve_dim = ckpt.has(table) ? curve_dim_of(ckpt, table) : default_curve_dim;
+  return linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1, curve_dim);
 }
 
 H3Linears linears_for(const Weights& w) {
-  return linears_for(w.has_audio, w.head.pdd_steps, w.has_audio ? w.head.pdd_audio_steps : 1);
+  return linears_for(w.has_audio, w.head.pdd_steps, w.has_audio ? w.head.pdd_audio_steps : 1, w.curve_dim);
 }
 
 std::vector<lora::Linear> linears() { return linears_for().all; }
@@ -960,7 +962,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const std::int32_t* row_mod =
       b.row_mod ? (b.use_step_staging ? b.step_row_mod : (b.row_mod + std::size_t(at.step) * b.row_mod_stride))
                 : nullptr;
-  const float* curve = b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * curve_dim);
+  const float* curve =
+      b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * w.curve_dim);
 
   const BlockSpan& sp = w.block_span[at.block];
   const std::uintptr_t blk_old = model.heap.base_address() + w.block_offset[at.block];
@@ -987,7 +990,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   }
 
   constexpr int stride = 6 * hidden;
-  norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
+  norm::project_adaln(curve, num_timesteps, w.curve_dim, block.adaln, block.adaln_bias, modalities * stride, b.adaln,
+                      stream);
   const float* table = b.adaln;
   const bool fused_quant = linear::is_quantized(precision.weights);
 

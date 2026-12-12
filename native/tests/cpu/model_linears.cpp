@@ -86,6 +86,44 @@ int main() {
                     {"p10_foreign.safetensors", "lora_unet_blocks_0.lora_down.weight"});
     }
 
+    {
+      check::ScratchDir scratch("model_linears_curve");
+      const std::vector<float> table_buf(std::size_t(model::curve_rows) * 17, 0.f);
+      auto table = [&](std::vector<std::int64_t> shape) {
+        std::size_t count = 1;
+        for (std::int64_t d : shape) count *= std::size_t(d);
+        return TensorView{Dtype::f32, std::move(shape), reinterpret_cast<const std::byte*>(table_buf.data()),
+                          count * sizeof(float)};
+      };
+      auto adaln_cols = [](const model::H3Linears& h) {
+        std::set<int> cols;
+        for (const lora::Linear& l : h.block_adalns()) cols.insert(l.cols);
+        for (const lora::Linear& l : h.head_io())
+          if (l.key == "diffusion_model.final_layer.adaln_proj.linear") cols.insert(l.cols);
+        return cols;
+      };
+      for (const auto& [root, width] : {std::pair<std::string, int>{"model.diffusion_model.", 17}, {"", 17},
+                                        {"model.diffusion_model.", 8}, {"", 1}}) {
+        const std::filesystem::path file = scratch.dir / ("curve_" + std::to_string(width) + ".safetensors");
+        write_safetensors(file, Tensors{{root + "adaln_t_table", table({model::curve_rows, width})}});
+        const Safetensors st(file);
+        check::require(model::curve_dim_of(st, root + "adaln_t_table") == width, "curve_dim_of reads the table's width");
+        const model::H3Linears h = model::linears_for(st);
+        check::require(adaln_cols(h) == std::set<int>{width},
+                       "linears_for(checkpoint): every adaln_proj takes the table's width " + std::to_string(width));
+      }
+      check::require(adaln_cols(model::linears_for()) == std::set<int>{model::default_curve_dim},
+                     "linears_for() keeps the default curve width");
+      for (const auto& [shape, label] : {std::pair<std::vector<std::int64_t>, std::string>{{8, model::curve_rows}, "[8, 1025]"},
+                                         {{model::curve_rows, 0}, "[1025, 0]"},
+                                         {{model::curve_rows}, "[1025]"}}) {
+        const std::filesystem::path file = scratch.dir / "curve_bad.safetensors";
+        write_safetensors(file, Tensors{{"adaln_t_table", table(shape)}});
+        const Safetensors st(file);
+        require_names(check::error_of([&] { (void)model::linears_for(st); }), {"adaln_t_table", label});
+      }
+    }
+
     std::filesystem::path ckpt_path;
     try {
       ckpt_path = check::checkpoint();
@@ -94,7 +132,7 @@ int main() {
     }
     if (!ckpt_path.empty()) {
       const Safetensors checkpoint(ckpt_path);
-      for (const lora::Linear& linear : linears) {
+      for (const lora::Linear& linear : model::linears_for(checkpoint).all) {
         const std::string name = "model." + linear.key + ".weight";
         const TensorView& view = checkpoint.at(name);
         check::require(view.shape.size() == 2 && view.shape[0] == linear.rows && view.shape[1] == linear.cols,

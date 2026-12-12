@@ -89,7 +89,7 @@ void test_curve(Run& run, const h3::Safetensors& cases) {
   const int n = int(t_view.shape[0]);
   const auto table = upload<float>(cases.at("curve.table")), t = upload<float>(t_view);
   const DeviceBuf<float> out(std::size_t(n) * 8);
-  embed::sample_curve(table.ptr, t.ptr, n, out.ptr, nullptr);
+  embed::sample_curve(table.ptr, 8, t.ptr, n, out.ptr, nullptr);
   judge(run, "curve", download_f64(out, run.raw), cases.at("curve.ref"), cases.at("curve.oracle"), false);
 }
 
@@ -211,6 +211,28 @@ void test_inpaint_embed() {
   std::printf("inpaint_embed (per-row head_adaln + feathered denoise) ok\n");
 }
 
+void check_synthetic_curve(int width) {
+  std::vector<float> c_tbl(std::size_t(1025) * width), c_t(31);
+  for (std::size_t i = 0; i < c_tbl.size(); ++i) c_tbl[i] = std::sin(float(i) * 0.009f);
+  for (std::size_t i = 0; i < c_t.size(); ++i) c_t[i] = -0.1f + 1.2f * float(i) / float(c_t.size() - 1);
+  const DeviceBuf<float> d_ctbl(c_tbl), d_ct(c_t);
+  DeviceBuf<float> d_cout(c_t.size() * width);
+  embed::sample_curve(d_ctbl.ptr, width, d_ct.ptr, int(c_t.size()), d_cout.ptr, nullptr);
+  std::vector<unsigned char> unused;
+  const auto got_curve = download_f64(d_cout, unused);
+  std::vector<double> ref_curve(c_t.size() * width);
+  for (std::size_t i = 0; i < ref_curve.size(); ++i) {
+    const double pos = std::clamp(double(c_t[i / width]), 0.0, 1.0) * 1024.0;
+    const int lo = std::min(int(std::floor(pos)), 1023);
+    const double wt = pos - double(lo);
+    const double s = double(c_tbl[std::size_t(lo) * width + i % width]);
+    const double e = double(c_tbl[std::size_t(lo + 1) * width + i % width]);
+    ref_curve[i] = s + wt * (e - s);
+  }
+  const auto pc = test_gpu::compare_parity(got_curve.data(), ref_curve.data(), ref_curve.size());
+  require(pc.rel_l2 < 1e-6 && pc.max_abs < 1e-5, "synthetic sample_curve FP64 parity failed at width " + std::to_string(width));
+}
+
 void test_synthetic_oracles() {
   constexpr int t = 2, h = 6, w = 8;
   constexpr std::size_t lat_n = std::size_t(24) * t * h * w;
@@ -277,23 +299,7 @@ void test_synthetic_oracles() {
   require(pp.rel_l2 < 5e-3 && pp.rms_ratio >= 0.99 && pp.rms_ratio <= 1.01,
           "synthetic project FP64 parity failed: rel_l2=" + std::to_string(pp.rel_l2));
 
-  std::vector<float> c_tbl(1025 * 8), c_t(31);
-  for (std::size_t i = 0; i < c_tbl.size(); ++i) c_tbl[i] = std::sin(float(i) * 0.009f);
-  for (std::size_t i = 0; i < c_t.size(); ++i) c_t[i] = -0.1f + 1.2f * float(i) / float(c_t.size() - 1);
-  const DeviceBuf<float> d_ctbl(c_tbl), d_ct(c_t);
-  DeviceBuf<float> d_cout(c_t.size() * 8);
-  embed::sample_curve(d_ctbl.ptr, d_ct.ptr, int(c_t.size()), d_cout.ptr, nullptr);
-  const auto got_curve = download_f64(d_cout, unused);
-  std::vector<double> ref_curve(c_t.size() * 8);
-  for (std::size_t i = 0; i < ref_curve.size(); ++i) {
-    const double pos = std::clamp(double(c_t[i / 8]), 0.0, 1.0) * 1024.0;
-    const int lo = std::min(int(std::floor(pos)), 1023);
-    const double wt = pos - double(lo);
-    const double s = double(c_tbl[std::size_t(lo) * 8 + i % 8]), e = double(c_tbl[std::size_t(lo + 1) * 8 + i % 8]);
-    ref_curve[i] = s + wt * (e - s);
-  }
-  const auto pc = test_gpu::compare_parity(got_curve.data(), ref_curve.data(), ref_curve.size());
-  require(pc.rel_l2 < 1e-6 && pc.max_abs < 1e-5, "synthetic sample_curve FP64 parity failed");
+  for (int width : {8, 17, 1, 3}) check_synthetic_curve(width);
 
   constexpr int r_rows = 23;
   std::vector<double> r_pos(std::size_t(r_rows) * 3);

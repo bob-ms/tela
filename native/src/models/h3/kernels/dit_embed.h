@@ -17,7 +17,7 @@ void project(const float* rows, int n, int k, const __nv_bfloat16* w, const floa
 
 void build_rope(const double* positions, int rows, const float* inv_freq, __nv_bfloat16* out, cudaStream_t stream);
 
-void sample_curve(const float* table, const float* t, int n, float* out, cudaStream_t stream);
+void sample_curve(const float* table, int width, const float* t, int n, float* out, cudaStream_t stream);
 
 void run_head(const __nv_bfloat16* x, int n, const __nv_bfloat16* norm_weight, float eps, const float* shift,
               const float* scale, const __nv_bfloat16* w, const float* b, int outputs, float* y, cudaStream_t stream,

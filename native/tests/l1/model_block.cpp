@@ -104,8 +104,8 @@ int main() {
           const Safetensors tables(tables_dump / ("step" + std::to_string(step)) / "step.safetensors");
           const model::Modulation mod = model::assign_modulation(request, request.sigmas[step]);
           const std::vector<float> curve = check::read<float>(tables, "t_emb");
-          check::require(curve.size() == mod.timesteps.size() * model::curve_dim, "the dump's timesteps differ from ours");
-          upload(b.curve + std::size_t(step) * b.timesteps * model::curve_dim, curve);
+          check::require(curve.size() == mod.timesteps.size() * model.weights.curve_dim, "the dump's timesteps differ from ours");
+          upload(b.curve + std::size_t(step) * b.timesteps * model.weights.curve_dim, curve);
           upload(b.ranges + std::size_t(step) * b.range_count, mod.ranges);
           upload(b.rope, reorder(layout, check::read<__nv_bfloat16>(tables, "rope_freqs"), true));
           upload(b.h, reorder(layout, check::read<__nv_bfloat16>(dump, "x_in"), true));

@@ -25,6 +25,7 @@ std::uint64_t hash_weights(const Model& model) {
   mix(static_cast<std::uint64_t>(model.branch_heap.base_address()));
   mix(static_cast<std::uint64_t>(model.branch_heap.mapped()));
   mix(model.weights.branch_generation);
+  mix(static_cast<std::uint64_t>(model.weights.curve_dim));
   mix_ptr(model.weights.io.video_patch);
   mix_ptr(model.weights.io.audio_patch);
   mix_ptr(model.weights.io.head_adaln);
@@ -115,7 +116,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
   };
 }
 
-void stage_step_tables(const Buffers& b, int step, cudaStream_t stream) {
+void stage_step_tables(const Buffers& b, int curve_dim, int step, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpyAsync(b.step_curve, b.curve + std::size_t(step) * b.timesteps * curve_dim,
                              std::size_t(b.timesteps) * curve_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(b.step_ranges, b.ranges + std::size_t(step) * b.range_count,
@@ -251,7 +252,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
     }
   }
 
-  stage_step_tables(b, step, stream);
+  stage_step_tables(b, model.weights.curve_dim, step, stream);
   GraphPerfSnapshot saved_perf{};
   if (!cached) {
     saved_perf = take_perf_snapshot();

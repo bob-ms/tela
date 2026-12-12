@@ -128,7 +128,7 @@ void check_project(const Golden& g, const Safetensors& checkpoint, const std::ve
     std::vector<float> bias;
     for (__half h : half_bias) bias.push_back(is_reference_bias ? __bfloat162float(__float2bfloat16_rn(__half2float(h))) : __half2float(h));
     float* d_bias = upload(bias);
-    norm::project_adaln(d_curve, n, d_w, d_bias, outputs, d_out, nullptr);
+    norm::project_adaln(d_curve, n, curve_dim, d_w, d_bias, outputs, d_out, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
     const std::vector<float> got = download(d_out, std::size_t(n) * outputs);
     for (int k = 0; k < tables; ++k) {

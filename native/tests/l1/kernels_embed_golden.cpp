@@ -128,7 +128,7 @@ int test_step(const Safetensors& request, const Safetensors& steps, const Safete
   const auto unique_t = values(steps.at(name + ".unique_t"));
   const std::vector<float> t_floats(unique_t.begin(), unique_t.end());
   const DeviceBuf<float> curve_t(t_floats), curve(t_floats.size() * 8);
-  embed::sample_curve(table.ptr, curve_t.ptr, int(t_floats.size()), curve.ptr, nullptr);
+  embed::sample_curve(table.ptr, h3::model::default_curve_dim, curve_t.ptr, int(t_floats.size()), curve.ptr, nullptr);
   failures += !within("curve rows", download_f64(curve, unused), ops.at("t_emb"), bar);
 
   const auto mod_segments = values(steps.at(name + ".mod_segments"));

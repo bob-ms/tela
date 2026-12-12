@@ -103,6 +103,21 @@ __global__ void project_kernel(const float* __restrict__ curve, int n, const uin
   }
 }
 
+__global__ void project_any_kernel(const float* __restrict__ curve, int n, int curve_dim,
+                                   const __nv_bfloat16* __restrict__ w, const float* __restrict__ bias, int outputs,
+                                   float* __restrict__ out) {
+  const int column = blockIdx.x * blockDim.x + threadIdx.x;
+  if (column >= outputs) return;
+  const __nv_bfloat16* w_row = w + std::size_t(column) * curve_dim;
+  const double b = bias[column];
+  for (int row = 0; row < n; ++row) {
+    const float* c = curve + std::size_t(row) * curve_dim;
+    double sum = b;
+    for (int k = 0; k < curve_dim; ++k) sum = fma(double(c[k]), double(__bfloat162float(w_row[k])), sum);
+    out[std::size_t(row) * outputs + column] = __double2float_rn(sum);
+  }
+}
+
 template <bool PerRow, int Threads, int MaxPerThread>
 __global__ void __launch_bounds__(Threads)
 modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weight, float eps, const float* shift,
@@ -715,12 +730,18 @@ void launch_modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float 
 
 }
 
-void project_adaln(const float* curve, int n, const __nv_bfloat16* w, const float* bias, int outputs, float* out,
-                   cudaStream_t stream) {
-  require_vectors(curve, "curve", vector_width);
-  require_vectors(w, "w", vector_width);
-  project_kernel<<<blocks_for(outputs, block_threads), block_threads, 0, stream>>>(
-      curve, n, reinterpret_cast<const uint4*>(w), bias, outputs, out);
+void project_adaln(const float* curve, int n, int curve_dim, const __nv_bfloat16* w, const float* bias, int outputs,
+                   float* out, cudaStream_t stream) {
+  if (curve_dim < 1) throw std::invalid_argument("norm: project_adaln needs curve_dim >= 1");
+  if (curve_dim == vector_width) {
+    require_vectors(curve, "curve", vector_width);
+    require_vectors(w, "w", vector_width);
+    project_kernel<<<blocks_for(outputs, block_threads), block_threads, 0, stream>>>(
+        curve, n, reinterpret_cast<const uint4*>(w), bias, outputs, out);
+  } else {
+    project_any_kernel<<<blocks_for(outputs, block_threads), block_threads, 0, stream>>>(curve, n, curve_dim, w, bias,
+                                                                                         outputs, out);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

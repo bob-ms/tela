@@ -181,7 +181,7 @@ struct SyntheticDit {
     m.alloc<__nv_bfloat16>(hidden, 256);
     m.alloc<__nv_bfloat16>(head_dim, 256);
     m.alloc<__nv_bfloat16>(head_dim, 256);
-    m.alloc<__nv_bfloat16>(std::size_t(k_adaln_rows) * curve_dim, 256);
+    m.alloc<__nv_bfloat16>(std::size_t(k_adaln_rows) * default_curve_dim, 256);
     m.alloc<float>(k_adaln_rows, 256);
 
     measure_weight(m, linear::Format::bf16, 3 * k_inner, hidden);
@@ -192,14 +192,14 @@ struct SyntheticDit {
     m.alloc<__nv_bfloat16>(hidden, 256);
     m.alloc<__nv_bfloat16>(hidden, 256);
 
-    m.alloc<float>(std::size_t(curve_rows) * curve_dim, 256);
+    m.alloc<float>(std::size_t(curve_rows) * default_curve_dim, 256);
     m.alloc<float>(rope_freqs, 256);
     m.alloc<__nv_bfloat16>(std::size_t(hidden) * video_in, 256);
     m.alloc<float>(hidden, 256);
     m.alloc<__nv_bfloat16>(std::size_t(hidden) * audio_in, 256);
     m.alloc<float>(hidden, 256);
     m.alloc<__nv_bfloat16>(hidden, 256);
-    m.alloc<__nv_bfloat16>(std::size_t(2 * hidden) * curve_dim, 256);
+    m.alloc<__nv_bfloat16>(std::size_t(2 * hidden) * default_curve_dim, 256);
     m.alloc<float>(2 * hidden, 256);
     m.alloc<__nv_bfloat16>(std::size_t(video_in) * hidden, 256);
     m.alloc<float>(video_in, 256);
@@ -234,7 +234,7 @@ struct SyntheticDit {
     shared.norm2 = alloc_bf16(hidden, 0.05f, 1.0f);
     shared.q_norm = alloc_bf16(head_dim, 0.05f, 1.0f);
     shared.k_norm = alloc_bf16(head_dim, 0.05f, 1.0f);
-    shared.adaln = alloc_bf16(std::size_t(k_adaln_rows) * curve_dim, 0.01f);
+    shared.adaln = alloc_bf16(std::size_t(k_adaln_rows) * default_curve_dim, 0.01f);
     shared.adaln_bias = alloc_f32(k_adaln_rows, 0.01f);
     shared.base_adaln = shared.adaln;
     shared.base_adaln_bias = shared.adaln_bias;
@@ -255,7 +255,7 @@ struct SyntheticDit {
     w.condition = make_linear_weight(b, linear::Format::bf16, hidden, text_dim, 909u, stream);
     w.condition.bias = alloc_bf16(hidden, 0.01f);
     w.refiner_norm = alloc_bf16(hidden, 0.05f, 1.0f);
-    w.curve_table = alloc_f32(std::size_t(curve_rows) * curve_dim, 0.25f);
+    w.curve_table = alloc_f32(std::size_t(curve_rows) * default_curve_dim, 0.25f);
     {
       auto* p = b.alloc<float>(rope_freqs, 256);
       std::vector<float> inv(rope_freqs);
@@ -271,7 +271,7 @@ struct SyntheticDit {
     w.io.audio_patch = alloc_bf16(std::size_t(hidden) * audio_in, 0.01f);
     w.io.audio_patch_bias = alloc_f32(hidden, 0.01f);
     w.head_norm = alloc_bf16(hidden, 0.05f, 1.0f);
-    w.io.head_adaln = alloc_bf16(std::size_t(2 * hidden) * curve_dim, 0.01f);
+    w.io.head_adaln = alloc_bf16(std::size_t(2 * hidden) * default_curve_dim, 0.01f);
     w.io.head_adaln_bias = alloc_f32(2 * hidden, 0.01f);
     w.base_io = w.io;
     w.head.video_w = alloc_bf16(std::size_t(video_in) * hidden, 0.01f);

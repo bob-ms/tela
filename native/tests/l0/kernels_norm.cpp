@@ -76,25 +76,54 @@ std::vector<float> float_values(Random& random, std::size_t count, float scale) 
   return out;
 }
 
-void check_project(int n, int outputs, std::uint64_t seed, bool do_lock = true) {
-  Random random{seed};
-  const std::vector<float> curve = float_values(random, std::size_t(n) * 8, 1.f), bias = float_values(random, outputs, 1.f);
-  const std::vector<bf16> w = bf16_values(random, std::size_t(outputs) * 8, 1.f, false);
-  const DeviceBuf<float> d_curve(curve), d_bias(bias);
-  const DeviceBuf<bf16> d_w(w);
+std::vector<float> run_project(const std::vector<float>& curve, int n, int curve_dim, const std::vector<bf16>& w,
+                               const std::vector<float>& bias, int outputs, int offset = 0) {
+  std::vector<float> curve_at(std::size_t(offset), 0.f);
+  std::vector<bf16> w_at(std::size_t(offset), bf16{});
+  curve_at.insert(curve_at.end(), curve.begin(), curve.end());
+  w_at.insert(w_at.end(), w.begin(), w.end());
+  const DeviceBuf<float> d_curve(curve_at), d_bias(bias);
+  const DeviceBuf<bf16> d_w(w_at);
   DeviceBuf<float> d_out(std::size_t(n) * outputs);
-  norm::project_adaln(d_curve.ptr, n, d_w.ptr, d_bias.ptr, outputs, d_out.ptr, nullptr);
+  norm::project_adaln(d_curve.ptr + offset, n, curve_dim, d_w.ptr + offset, d_bias.ptr, outputs, d_out.ptr, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
-  const std::vector<float> got = d_out.download();
+  return d_out.download();
+}
+
+void check_project(int n, int outputs, std::uint64_t seed, bool do_lock = true, int curve_dim = 8, int offset = 0) {
+  Random random{seed};
+  const std::vector<float> curve = float_values(random, std::size_t(n) * curve_dim, 1.f), bias = float_values(random, outputs, 1.f);
+  const std::vector<bf16> w = bf16_values(random, std::size_t(outputs) * curve_dim, 1.f, false);
+  const std::vector<float> got = run_project(curve, n, curve_dim, w, bias, outputs, offset);
   if (do_lock) lock(got);
   Error error;
   for (int r = 0; r < n; ++r)
     for (int o = 0; o < outputs; ++o) {
       double want = bias[o];
-      for (int k = 0; k < 8; ++k) want += double(curve[r * 8 + k]) * double(__bfloat162float(w[std::size_t(o) * 8 + k]));
+      for (int k = 0; k < curve_dim; ++k)
+        want += double(curve[std::size_t(r) * curve_dim + k]) * double(__bfloat162float(w[std::size_t(o) * curve_dim + k]));
       error.add(got[std::size_t(r) * outputs + o], want, double(float(want)));
     }
-  error.require_floor("project_adaln n=" + std::to_string(n) + " outputs=" + std::to_string(outputs), floor_margin);
+  error.require_floor("project_adaln n=" + std::to_string(n) + " outputs=" + std::to_string(outputs) +
+                          " curve_dim=" + std::to_string(curve_dim) + " offset=" + std::to_string(offset),
+                      floor_margin);
+}
+
+void check_project_padded(int n, int outputs, int curve_dim, std::uint64_t seed) {
+  Random random{seed};
+  const std::vector<float> curve = float_values(random, std::size_t(n) * 8, 1.f), bias = float_values(random, outputs, 1.f);
+  const std::vector<bf16> w = bf16_values(random, std::size_t(outputs) * 8, 1.f, false);
+  std::vector<float> wide_curve(std::size_t(n) * curve_dim, 0.f);
+  std::vector<bf16> wide_w(std::size_t(outputs) * curve_dim, __float2bfloat16_rn(0.f));
+  for (int r = 0; r < n; ++r) std::copy_n(curve.begin() + std::size_t(r) * 8, 8, wide_curve.begin() + std::size_t(r) * curve_dim);
+  for (int o = 0; o < outputs; ++o) std::copy_n(w.begin() + std::size_t(o) * 8, 8, wide_w.begin() + std::size_t(o) * curve_dim);
+  const std::vector<float> narrow = run_project(curve, n, 8, w, bias, outputs);
+  const std::vector<float> wide = run_project(wide_curve, n, curve_dim, wide_w, bias, outputs, 1);
+  for (std::size_t i = 0; i < narrow.size(); ++i)
+    require(narrow[i] == wide[i], "project_adaln curve_dim=" + std::to_string(curve_dim) +
+                                      " zero-padded from 8 differs from the curve_dim=8 path at " + std::to_string(i));
+  std::printf("  project_adaln curve_dim=%d zero-padded matches curve_dim=8 exactly (%zu outputs)\n", curve_dim,
+              narrow.size());
 }
 
 std::vector<norm::Range> make_ranges(Random& random, int rows, int mods) {
@@ -220,6 +249,8 @@ int main(int argc, char** argv) {
   return test_gpu::run("kernels_norm", [fast] {
     if (fast) {
       check_project(2, 1000, 7, false);
+      check_project(2, 1000, 7, false, 17, 1);
+      check_project_padded(2, 1000, 17, 9);
       check_rows({.rows = 128, .mods = 3, .stride = 6 * k_default_width, .is_plain = false, .seed = 203u, .do_lock = false});
       check_rows({.rows = 128, .mods = 1, .stride = 0, .is_plain = true, .seed = 300u, .do_lock = false});
       for (int w : {1024, 2048, 3584, 5120})
@@ -227,6 +258,11 @@ int main(int argc, char** argv) {
     } else {
       for (int n : {1, 2, 4, 12}) check_project(n, 96768, 100 + n);
       check_project(3, 1000, 7);
+      for (int curve_dim : {1, 3, 9, 17}) check_project(4, 96768, 500 + curve_dim, false, curve_dim, 1);
+      check_project(12, 10752, 517, false, 17);
+      for (int curve_dim : {9, 16, 17}) check_project_padded(4, 96768, curve_dim, 600 + curve_dim);
+      require(!check::error_of([] { norm::project_adaln(nullptr, 1, 0, nullptr, nullptr, 1, nullptr, nullptr); }).empty(),
+              "curve_dim 0 must throw");
       for (int mods : {1, 2, 3, 5, 12}) check_rows({.rows = 3000 + 37 * mods, .mods = mods, .stride = 6 * k_default_width, .is_plain = false, .seed = 200u + mods});
       check_rows({.rows = 2500, .mods = 1, .stride = 0, .is_plain = true, .seed = 300});
       check_rows({.rows = 410001, .mods = 12, .stride = 6 * k_default_width, .is_plain = false, .seed = 400});
