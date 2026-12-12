@@ -1,6 +1,7 @@
 #include "models/h3/refmod.h"
 
 #include "core/parse.h"
+#include "engine/options.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <numbers>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace h3::refmod {
@@ -22,6 +24,8 @@ using Json = nlohmann::json;
 using OrderedJson = nlohmann::ordered_json;
 
 [[noreturn]] void fail(const std::string& msg) { throw std::runtime_error("refmod: " + msg); }
+
+constexpr std::uint64_t k_max_header_bytes = 64ull << 20;
 
 constexpr std::array<std::pair<std::string_view, float>, 4> k_retention_presets = {{
     {"fully_preserved", 1.0f},
@@ -150,15 +154,17 @@ int int_or(const Json& obj, const char* key, int fallback) {
   return (it != obj.end() && it->is_number_integer()) ? it->get<int>() : fallback;
 }
 
-Kind infer_kind(const Json& meta, const TensorView& view) {
+Kind infer_kind(const Json& meta, std::span<const std::int64_t> shape) {
   const std::string k = str_or(meta, "kind");
   if (k == "audio") return Kind::audio;
   if (k == "image") return Kind::image;
   if (k == "video") return Kind::video;
-  if (view.shape.size() == 4) return Kind::audio;
-  if (view.shape.size() == 5) return view.shape[2] == 1 ? Kind::image : Kind::video;
+  if (shape.size() == 4) return Kind::audio;
+  if (shape.size() == 5) return shape[2] == 1 ? Kind::image : Kind::video;
   fail("cannot infer RefMod kind from metadata or tensor shape");
 }
+
+Kind infer_kind(const Json& meta, const TensorView& view) { return infer_kind(meta, std::span(view.shape)); }
 
 Item parse_item(const Json& meta, const Safetensors& st, std::string_view tensor_name,
                 std::string_view fallback_name) {
@@ -226,8 +232,7 @@ OrderedJson item_metadata_json(const Item& item) {
   return meta;
 }
 
-Json read_meta_json(const Safetensors& st, const fs::path& path) {
-  const auto& hdr = st.metadata();
+Json parse_meta_json(const std::unordered_map<std::string, std::string>& hdr, const fs::path& path) {
   for (std::string_view key : {k_meta_key, k_audio_meta_key}) {
     if (const auto it = hdr.find(std::string(key)); it != hdr.end()) {
       const Json parsed = Json::parse(it->second, nullptr, false);
@@ -245,6 +250,71 @@ Json read_meta_json(const Safetensors& st, const fs::path& path) {
     }
   }
   fail(path.string() + ": missing RefMod metadata (header '" + std::string(k_meta_key) + "' or sidecar .json)");
+}
+
+Json read_meta_json(const Safetensors& st, const fs::path& path) { return parse_meta_json(st.metadata(), path); }
+
+struct Header {
+  std::unordered_map<std::string, std::string> metadata;
+  std::unordered_map<std::string, std::vector<std::int64_t>> shapes;
+};
+
+Header read_header(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) fail(path.string() + ": cannot open");
+  std::uint64_t header_bytes = 0;
+  if (!in.read(reinterpret_cast<char*>(&header_bytes), sizeof(header_bytes)))
+    fail(path.string() + ": shorter than the 8-byte safetensors header length");
+  std::error_code ec;
+  const std::uintmax_t file_bytes = fs::file_size(path, ec);
+  if (ec || header_bytes > k_max_header_bytes || header_bytes > file_bytes - sizeof(header_bytes))
+    fail(path.string() + ": safetensors header length " + std::to_string(header_bytes) + " is out of range");
+  std::string text(static_cast<std::size_t>(header_bytes), '\0');
+  if (!in.read(text.data(), static_cast<std::streamsize>(text.size()))) fail(path.string() + ": truncated header");
+  const Json root = Json::parse(text, nullptr, false);
+  if (!root.is_object()) fail(path.string() + ": malformed safetensors header");
+  Header out;
+  for (const auto& [name, entry] : root.items()) {
+    if (name == "__metadata__") {
+      if (!entry.is_object()) continue;
+      for (const auto& [k, v] : entry.items())
+        if (v.is_string()) out.metadata.emplace(k, v.get<std::string>());
+      continue;
+    }
+    const auto shape = entry.is_object() ? entry.find("shape") : entry.end();
+    if (shape == entry.end() || !shape->is_array()) fail(path.string() + ": tensor " + name + " has no shape");
+    std::vector<std::int64_t>& dims = out.shapes[name];
+    for (const auto& d : *shape) {
+      if (!d.is_number_unsigned()) fail(path.string() + ": tensor " + name + " has a malformed shape");
+      dims.push_back(d.get<std::int64_t>());
+    }
+  }
+  return out;
+}
+
+engine::RefModKind to_engine_kind(Kind kind) noexcept {
+  if (kind == Kind::audio) return engine::RefModKind::audio;
+  return kind == Kind::video ? engine::RefModKind::video : engine::RefModKind::image;
+}
+
+engine::RefModMember describe_member(const Json& meta, const Header& hdr, const std::string& tensor_name,
+                                     std::string_view fallback_name, const fs::path& path) {
+  const auto it = hdr.shapes.find(tensor_name);
+  if (it == hdr.shapes.end()) fail(path.string() + ": missing tensor " + tensor_name);
+  const std::vector<std::int64_t>& shape = it->second;
+  const Kind kind = infer_kind(meta, std::span(shape));
+  const std::size_t rank = kind == Kind::audio ? 4 : 5;
+  if (shape.size() != rank) fail(path.string() + ": tensor " + tensor_name + " has rank " + std::to_string(shape.size()));
+  engine::RefModMember m;
+  m.kind = to_engine_kind(kind);
+  m.t = static_cast<int>(kind == Kind::audio ? shape[3] : shape[2]);
+  m.h = kind == Kind::audio ? 0 : static_cast<int>(shape[3]);
+  m.w = kind == Kind::audio ? 0 : static_cast<int>(shape[4]);
+  m.tokens = token_count(kind, m.t, m.h, m.w);
+  m.name = str_or(meta, "name", fallback_name);
+  m.description = str_or(meta, "description");
+  m.concept_type = str_or(meta, "concept_type", kind == Kind::audio ? "voice" : "generic");
+  return m;
 }
 
 void write_tensor_data(SafetensorsStreamWriter& writer, std::span<const float> src, Dtype dtype) {
@@ -331,10 +401,12 @@ std::string ensure_safetensors_ext(std::string_view name) {
 
 }
 
-int Item::token_count() const noexcept {
+int token_count(Kind kind, int t, int h, int w) noexcept {
   if (kind == Kind::audio) return model::audio_streams * t;
   return t * (h / model::patch) * (w / model::patch);
 }
+
+int Item::token_count() const noexcept { return refmod::token_count(kind, t, h, w); }
 
 std::string_view kind_name(Kind kind) noexcept {
   switch (kind) {
@@ -643,6 +715,35 @@ std::vector<Item> load(const fs::path& path, ComponentFilter filter) {
   return {parse_item(meta, st, "latent", fallback_name)};
 }
 
+engine::RefModInfo describe(const fs::path& path) {
+  const Header hdr = read_header(path);
+  const Json meta = parse_meta_json(hdr.metadata, path);
+  const std::string fallback_name = path.stem().string();
+  engine::RefModInfo info;
+  if (str_or(meta, "kind") == "bundle") {
+    const auto it = meta.find("members");
+    if (it == meta.end() || !it->is_array() || it->empty() || it->size() > k_max_bundle_members)
+      fail(path.string() + ": RefMod bundle must contain 1..256 members");
+    for (std::size_t i = 0; i < it->size(); ++i) {
+      const Json& member = (*it)[i];
+      if (!member.is_object()) fail(path.string() + ": malformed bundle member " + std::to_string(i));
+      info.members.push_back(
+          describe_member(member, hdr, "ref_" + std::to_string(i), fallback_name + "_" + std::to_string(i), path));
+    }
+    info.format_version = int_or(meta, "_format_version", 5);
+  } else {
+    info.members.push_back(describe_member(meta, hdr, "latent", fallback_name, path));
+    info.format_version = int_or(meta, "_format_version", 4);
+  }
+  const engine::RefModMember& first = info.members.front();
+  info.name = str_or(meta, "name", first.name.empty() ? std::string_view(fallback_name) : first.name);
+  info.description = str_or(meta, "description", first.description);
+  info.concept_type = str_or(meta, "concept_type", first.concept_type);
+  if (info.concept_type.empty()) info.concept_type = "generic";
+  for (const engine::RefModMember& m : info.members) info.tokens += m.tokens;
+  return info;
+}
+
 void save(const fs::path& path, std::span<const Item> items, std::string_view bundle_name, Dtype store_dtype) {
   if (items.empty() || items.size() > k_max_bundle_members)
     fail("save requires 1..256 items");
@@ -680,6 +781,11 @@ void save(const fs::path& path, std::span<const Item> items, std::string_view bu
     meta["_format_version"] = 5;
     meta["kind"] = "bundle";
     meta["name"] = bundle_name.empty() ? path.stem().string() : std::string(bundle_name);
+    const Item& first = items.front();
+    if (std::ranges::all_of(items, [&](const Item& i) { return i.description == first.description; }))
+      meta["description"] = first.description;
+    if (std::ranges::all_of(items, [&](const Item& i) { return i.concept_type == first.concept_type; }))
+      meta["concept_type"] = first.concept_type.empty() ? std::string("generic") : first.concept_type;
     meta["members"] = std::move(members);
   }
 

@@ -816,6 +816,10 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 | `GET /v1/videos/{id}/events` | SSE | Stream progress, preview, and terminal events |
 | `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` bytes |
 | `DELETE /v1/videos/{id}` | sync | Remove a video job and its artifact; cancel a queued or running job |
+| `GET /v1/refmods` | sync | List the RefMods in `$TELA_MODELS/refmods/` from their safetensors headers: `id`, `name`, `concept_type`, `description`, `format` (`v4`/`v5`), `bytes`, `tokens`, `created_at` and `members` |
+| `GET /v1/refmods/{id}` | sync | One RefMod's entry |
+| `POST /v1/refmods` | sync (`201`) | Bake a v4 (one source) or v5 (2–256 sources) RefMod from server paths (`--allow-local-paths`): `{"id", "sources":[{"path","kind"?,"megapixels"?}], "name"?, "concept_type"?, "description"?, "dtype"? (f16), "retention"?, "max_frames"? (121), "max_seconds"? (15), "overwrite"?}`; `409` when the id exists without `overwrite`. Waits for the render lane and parks the resident weights first when under 16 GiB of VRAM is free |
+| `DELETE /v1/refmods/{id}` | sync | Delete a RefMod file |
 | `POST /render` *(deprecated)* | sync | 1-release compatibility shim forwarding into the same handler (`Deprecation: true` header) |
 
 ```bash

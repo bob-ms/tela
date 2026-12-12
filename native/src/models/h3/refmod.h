@@ -15,6 +15,7 @@
 namespace h3::engine {
 struct RefModBuild;
 struct RefModSummary;
+struct RefModInfo;
 }
 
 namespace h3::refmod {
@@ -89,6 +90,7 @@ struct Spec {
 };
 
 std::string_view kind_name(Kind kind) noexcept;
+int token_count(Kind kind, int t, int h, int w) noexcept;
 std::string_view direction_name(CurveDirection direction) noexcept;
 std::string_view shape_name(CurveShape shape) noexcept;
 
@@ -116,6 +118,7 @@ std::filesystem::path resolve_path(std::string_view spec, const std::filesystem:
 std::filesystem::path resolve_save_path(std::string_view out_spec, const std::filesystem::path& explicit_models_dir = {});
 
 std::vector<Item> load(const std::filesystem::path& path, ComponentFilter filter = ComponentFilter::all);
+engine::RefModInfo describe(const std::filesystem::path& path);
 void save(const std::filesystem::path& path, std::span<const Item> items, std::string_view bundle_name = {},
           Dtype store_dtype = Dtype::f32);
 engine::RefModSummary build_bundle(const engine::RefModBuild& req);

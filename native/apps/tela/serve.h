@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/media.h"
+#include "engine/options.h"
 #include "engine/pipeline.h"
 #include "render_spec.h"
 
@@ -77,6 +78,8 @@ struct RenderBackend {
   std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
   std::function<const engine::Family*(std::string_view)> resolve_family;
   std::function<void(std::string_view)> warn_sink;
+  std::function<engine::RefModSummary(const engine::RefModBuild&)> build_refmod;
+  std::vector<std::string> refmod_options;
   std::string gpu_name = "CUDA GPU";
   std::string default_model = "tela";
   std::filesystem::path models_dir;

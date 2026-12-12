@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -111,6 +112,17 @@ void relay_progress(void* raw, const h3_progress_event* ev) {
     ctx->last_pct = std::max(pct, ctx->last_pct);
     (*ctx->on_progress)(ctx->last_pct, step ? ev : nullptr);
   }
+}
+
+std::vector<std::string> refmod_options(std::span<const std::string> engine_options) {
+  std::vector<std::string> out;
+  for (const std::string& o : engine_options) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    const bool vae = k == "video-vae" || k == "image-vae" || k == "audio-vae";
+    const bool encoder_quant = k == "quant" && ascii_lower(v).starts_with("vae-video-enc");
+    if (k == "models" || k == "device" || vae || encoder_quant) out.push_back(o);
+  }
+  return out;
 }
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
@@ -295,6 +307,7 @@ int serve(const ServeConfig& cfg) {
   backend.max_image_artifacts = cfg.max_image_artifacts, backend.allow_local_paths = cfg.allow_local_paths;
   backend.allow_legacy_render = cfg.allow_legacy_render, backend.initially_ready = false;
   backend.preload_codecs = serves_preloaded_codecs(st.policy.global_options);
+  backend.refmod_options = refmod_options(cfg.engine_options);
   backend.resolve_spec = [&](std::string_view model) -> std::optional<engine::ModelSpec> {
     std::string def_m; engine::ModelSpec def_s{};
     { std::lock_guard<std::mutex> lk(meta_mu); def_m = active_model; def_s = startup_spec; }

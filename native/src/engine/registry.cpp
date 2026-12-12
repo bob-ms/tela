@@ -24,6 +24,10 @@ RefModSummary build_refmod(const RefModBuild& req) {
   return refmod::build_bundle(req);
 }
 
+RefModInfo describe_refmod(const std::filesystem::path& path) {
+  return refmod::describe(path);
+}
+
 namespace detail {
 
 std::span<const Family> builtin_families() {

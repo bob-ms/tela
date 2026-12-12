@@ -129,7 +129,28 @@ struct RefModSummary {
   double elapsed_ms = 0.0;
 };
 
+struct RefModMember {
+  RefModKind kind = RefModKind::image;
+  std::string name;
+  std::string description;
+  std::string concept_type;
+  int t = 1;
+  int h = 0;
+  int w = 0;
+  int tokens = 0;
+};
+
+struct RefModInfo {
+  std::string name;
+  std::string description;
+  std::string concept_type;
+  int format_version = 4;
+  int tokens = 0;
+  std::vector<RefModMember> members;
+};
+
 std::optional<float> parse_refmod_retention(std::string_view text);
 RefModSummary build_refmod(const RefModBuild& req);
+RefModInfo describe_refmod(const std::filesystem::path& path);
 
 }

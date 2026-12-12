@@ -79,6 +79,7 @@ inline double since_ms(Clock::time_point t0) { return std::chrono::duration<doub
 nlohmann::json openai_error(int status, const std::string& message, std::optional<std::string> param = std::nullopt,
                             std::optional<std::string> code = std::nullopt);
 void send_json(httplib::Response& res, int status, const nlohmann::json& body);
+nlohmann::json parse_json_object(std::string_view body);
 inline void add_face_mask_report(nlohmann::json& body, const std::optional<engine::FaceMaskReport>& report) {
   if (!report) return;
   body["faceCount"] = report->face_slots.size();
@@ -147,6 +148,15 @@ struct ServerCore {
   void run_job_worker();
   void stop_worker() noexcept;
 };
+
+void check_serving_ready(const ServerCore& s);
+
+namespace refmods {
+void list(ServerCore& s, httplib::Response& res);
+void show(ServerCore& s, httplib::Response& res, std::string_view id);
+void create(ServerCore& s, const httplib::Request& req, httplib::Response& res);
+void remove(ServerCore& s, httplib::Response& res, std::string_view id);
+}
 
 }
 

@@ -40,6 +40,21 @@ void send_json(httplib::Response& res, int status, const nlohmann::json& body) {
   res.set_content(body.dump(), "application/json");
 }
 
+nlohmann::json parse_json_object(std::string_view body) {
+  nlohmann::json j;
+  try { j = nlohmann::json::parse(body); }
+  catch (const std::exception& e) { throw BadRequest(std::string("invalid JSON: ") + e.what()); }
+  if (!j.is_object()) throw BadRequest("JSON body must be an object");
+  return j;
+}
+
+void check_serving_ready(const ServerCore& s) {
+  if (s.draining.load(std::memory_order_acquire))
+    throw BadRequest("server is shutting down", std::nullopt, 503, "service_unavailable");
+  if (!s.ready.load(std::memory_order_acquire))
+    throw BadRequest("server is still loading weights", std::nullopt, 503, "service_unavailable");
+}
+
 }
 
 namespace {
@@ -49,19 +64,13 @@ using serve_detail::ArtifactFile;
 using serve_detail::Clock;
 using serve_detail::JobKind;
 using serve_detail::JobRecord;
+using serve_detail::check_serving_ready;
 using serve_detail::openai_error;
+using serve_detail::parse_json_object;
 using serve_detail::send_json;
 using serve_detail::since_ms;
 
 constexpr std::size_t k_stream_chunk_bytes = 64u << 10;
-
-nlohmann::json parse_json_object(std::string_view body) {
-  nlohmann::json j;
-  try { j = nlohmann::json::parse(body); }
-  catch (const std::exception& e) { throw BadRequest(std::string("invalid JSON: ") + e.what()); }
-  if (!j.is_object()) throw BadRequest("JSON body must be an object");
-  return j;
-}
 
 void stream_artifact(httplib::Response& res, std::shared_ptr<ArtifactFile> file, const std::string& content_type,
                      const std::string& disposition_name = {}) {
@@ -362,13 +371,6 @@ void wire_edit_canvas_and_mask(serve_detail::ServerCore& s, RenderSpec& spec, st
 MediaResolver make_resolver(serve_detail::ServerCore& s, ScopedTempFiles& temps, bool force_local = false) {
   return {force_local ? SpecPolicy::local_fs : SpecPolicy::http_upload, s.work_dir, &temps, &s.seq,
           force_local || s.backend.allow_local_paths, active_roots(s)};
-}
-
-void check_serving_ready(const serve_detail::ServerCore& s) {
-  if (s.draining.load(std::memory_order_acquire))
-    throw BadRequest("server is shutting down", std::nullopt, 503, "service_unavailable");
-  if (!s.ready.load(std::memory_order_acquire))
-    throw BadRequest("server is still loading weights", std::nullopt, 503, "service_unavailable");
 }
 
 void handle_readyz(const serve_detail::ServerCore& s, httplib::Response& res) {
@@ -741,7 +743,8 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
     return "GET";
   if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" || p == "/v1/images/edits")
     return "POST";
-  if (p == "/v1/videos") return "GET, POST";
+  if (p == "/v1/videos" || p == "/v1/refmods") return "GET, POST";
+  if (p.starts_with("/v1/refmods/")) return "GET, DELETE";
   if (p.starts_with("/v1/videos/") || p.starts_with("/v1/images/")) return "GET, DELETE";
   return std::nullopt;
 }
@@ -829,6 +832,8 @@ void serve_detail::ServerCore::register_routes() {
         return;
       }
       if (p == "/v1/videos") { handle_video_list(*this, req, res); return; }
+      if (p == "/v1/refmods") { refmods::list(*this, res); return; }
+      if (p.starts_with("/v1/refmods/")) { refmods::show(*this, res, std::string_view(p).substr(12)); return; }
       if (p.size() > 19 && p.starts_with("/v1/videos/") && p.ends_with("/content")) {
         if (req.has_param("variant")) {
           const std::string v = ascii_lower(req.get_param_value("variant"));
@@ -871,6 +876,7 @@ void serve_detail::ServerCore::register_routes() {
       if (p == "/v1/images/generations") { handle_image(*this, req, res, false); return; }
       if (p == "/v1/images/edits") { handle_image(*this, req, res, true); return; }
       if (p == "/v1/videos") { handle_video_create(*this, req, res); return; }
+      if (p == "/v1/refmods") { refmods::create(*this, req, res); return; }
       if (p == "/render") { handle_legacy_render(*this, req, res); return; }
       send_not_found_or_405(*this, res, "POST", p);
     });
@@ -879,6 +885,7 @@ void serve_detail::ServerCore::register_routes() {
     dispatch_guarded(*this, req, res, [&] {
       const std::string& p = req.path;
       if (preview_kind(p)) { send_not_found_or_405(*this, res, "DELETE", p); return; }
+      if (p.starts_with("/v1/refmods/")) { refmods::remove(*this, res, std::string_view(p).substr(12)); return; }
       if (p.starts_with("/v1/images/") && p != "/v1/images/generations" && p != "/v1/images/edits" && !p.ends_with("/content")) {
         const std::string id(std::string_view(p).substr(11));
         switch (delete_job(id, JobKind::image)) {
