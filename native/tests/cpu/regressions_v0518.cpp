@@ -514,6 +514,23 @@ void test_p2_1_pdd_branch_preserves_image_vae() {
   require(!plan.reset_cache, "P2-1: PDD :branch swap must preserve conditioning cache");
 }
 
+void test_text_encoder_change_resets_codecs_and_cache() {
+  model::Options cur{};
+  cur.checkpoint = "/models/diffusion_models/base.safetensors";
+  cur.text_encoder = "/models/text_encoders/a.safetensors";
+  cur.has_explicit_text_encoder = true;
+
+  model::Options next = cur;
+  next.text_encoder = "/models/text_encoders/b.safetensors";
+
+  const gpu::Precision prec{.weights = linear::Format::int8, .linear = linear::Path::base};
+  const models::h3::ConfigureSnapshot snap{.configured = true, .is_ready = true, .precision = prec, .options = &cur};
+  const models::h3::ConfigurePlan plan = models::h3::plan_configure(snap, next, prec, cur.loras, next.loras);
+  require(plan.weights == models::h3::WeightAction::keep, "a text-encoder change keeps the DiT weights");
+  require(plan.codecs == models::h3::CodecAction::reset, "a text-encoder change reloads the codecs");
+  require(plan.reset_cache, "a text-encoder change drops the conditioning cache");
+}
+
 void test_size_aware_nvme_spill_decision() {
   RamBudgetGuard ram_guard;
   os::clear_host_ram_budget_bytes();
@@ -550,6 +567,7 @@ int main() {
     test_p1_4_cli_seconds();
     test_p1_5_serve_async_default_model();
     test_p2_1_pdd_branch_preserves_image_vae();
+    test_text_encoder_change_resets_codecs_and_cache();
     test_size_aware_nvme_spill_decision();
   });
 }

@@ -878,7 +878,7 @@ loading the newly requested assets even after a successful park.
 
 `tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
 
-HTTP `model` (a top-level field) and `checkpoint` take asset IDs relative to `diffusion_models/` in the configured model roots. `lora` takes an ID relative to `loras/`, with its usual optional `:strength[:mode]` suffix. Subfolders and spaces are allowed, for example `Krea 2/character/x.safetensors` as a LoRA ID. Absolute IDs, `..` components and missing assets are refused. `model: "default"` or `"tela"` selects the loaded default.
+HTTP `model` (a top-level field) and `checkpoint` take asset IDs relative to `diffusion_models/` in the configured model roots. `lora` takes an ID relative to `loras/`, with its usual optional `:strength[:mode]` suffix. `text-encoder` takes an ID relative to `text_encoders/`. Subfolders and spaces are allowed, for example `Krea 2/character/x.safetensors` as a LoRA ID. Absolute IDs, `..` components and missing assets are refused. `model: "default"` or `"tela"` selects the loaded default.
 
 ### Live previews and cancellation
 
@@ -887,7 +887,7 @@ Each denoising step replaces the job's preview with a color projection of the de
 A video SSE `preview` event contains `{"step":2,"total":6,"url":"/v1/videos/vid_.../preview"}` alongside the existing `progress`, `completed`, and `failed` events. The URL is relative to the server and always returns the latest preview, which can be newer than the event. The stream does not replay older previews.
 
 `DELETE` removes a queued job immediately. For a running job, `200` means cancellation was requested and the job is no longer pollable, not that the GPU is already idle. The renderer stops at a cancellation checkpoint and releases render VRAM before the job leaves the shared `/health` running count. Model weights are parked on the host when possible, as with `POST /free`.
-Media arrives as multipart uploads or base64 data URIs. Use `--allow-local-paths` only on a trusted server: it also accepts server media paths and model-asset paths for options such as `video-vae-decode`, including the existing absolute `lora` syntax. `model`, `checkpoint` and LoRAs inside `regions`/`characters` still take IDs. Host-only options such as `device`, `preset` and `models` stay refused.
+Media arrives as multipart uploads or base64 data URIs. Use `--allow-local-paths` only on a trusted server: it also accepts server media paths and model-asset paths for options such as `video-vae-decode`, including the existing absolute `lora` syntax and an absolute `text-encoder` path. `model`, `checkpoint` and LoRAs inside `regions`/`characters` still take IDs. Host-only options such as `device`, `preset` and `models` stay refused.
 
 ### Async images and indexed inputs
 

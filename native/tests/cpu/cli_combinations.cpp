@@ -357,6 +357,87 @@ void test_serve_allow_local_paths_model_assets() {
   std::printf("serve --allow-local-paths model-asset options ok\n");
 }
 
+void test_serve_videos_text_encoder_asset_id() {
+  const check::ScratchDir tmp("cli_combos_text_encoder");
+  const fs::path models = fs::canonical(tmp.dir) / "models";
+  fs::create_directories(models / "diffusion_models");
+  write_stub_ckpt(models / "diffusion_models" / "h3_stub.safetensors");
+  const fs::path encoder = models / "text_encoders" / "qwen custom" / "te.safetensors";
+  fs::create_directories(encoder.parent_path());
+  write_stub_ckpt(encoder);
+  const fs::path outside = models / "outside.safetensors";
+  write_stub_ckpt(outside);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  int completed = 0;
+  cli::RenderSpec captured;
+  const auto backend = [&](bool allow_local_paths) {
+    cli::RenderBackend b;
+    b.default_model = "h3_stub.safetensors";
+    b.models_dir = models;
+    b.work_dir = tmp.dir / (allow_local_paths ? "trusted" : "work");
+    b.allow_local_paths = allow_local_paths;
+    b.render = [&](const cli::RenderSpec& job, const cli::ProgressFn&) -> cli::RenderResult {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        captured = job;
+        ++completed;
+      }
+      cv.notify_all();
+      std::ofstream(job.out, std::ios::binary) << "mp4";
+      return {.out = job.out, .frames = 22, .width = 512, .height = 512};
+    };
+    return b;
+  };
+  const auto post = [](httplib::Client& http, const std::string& value) {
+    const nlohmann::json body{{"prompt", "p"}, {"options", nlohmann::json::array({"text-encoder=" + value})}};
+    return http.Post("/v1/videos", body.dump(), "application/json");
+  };
+  const auto rendered_encoder = [&](int target) {
+    std::unique_lock<std::mutex> lk(mu);
+    require(cv.wait_for(lk, std::chrono::seconds(5), [&] { return completed >= target; }),
+            "timed out waiting for /v1/videos worker");
+    return parse_model_opts(captured.options);
+  };
+
+  cli::HttpServer server(backend(false), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+
+  const auto accepted = post(http, "qwen custom/te.safetensors");
+  require(accepted && accepted->status == 202,
+          "POST /v1/videos accepts a text-encoder asset id: " + (accepted ? accepted->body : "no response"));
+  const model::Options by_id = rendered_encoder(1);
+  require(by_id.text_encoder == encoder && by_id.has_explicit_text_encoder,
+          "text-encoder asset id resolves under text_encoders/: " + by_id.text_encoder.string());
+
+  const auto absolute = post(http, encoder.string());
+  require(absolute && absolute->status == 400 &&
+              nlohmann::json::parse(absolute->body)["error"]["param"] == "options" &&
+              absolute->body.find("use a root-relative asset id") != std::string::npos,
+          "POST /v1/videos refuses an absolute text-encoder path: " + (absolute ? absolute->body : "no response"));
+  const auto traversal = post(http, "../outside.safetensors");
+  require(traversal && traversal->status == 400 &&
+              traversal->body.find("use a root-relative asset id") != std::string::npos,
+          "POST /v1/videos refuses a text-encoder id that leaves text_encoders/: " +
+              (traversal ? traversal->body : "no response"));
+  const auto missing = post(http, "missing.safetensors");
+  require(missing && missing->status == 400 && missing->body.find("asset not found") != std::string::npos,
+          "POST /v1/videos refuses a missing text-encoder asset: " + (missing ? missing->body : "no response"));
+  server.stop();
+
+  cli::HttpServer trusted(backend(true), "127.0.0.1", 0, 8);
+  trusted.start();
+  httplib::Client local("127.0.0.1", trusted.port());
+  const auto by_path = post(local, outside.string());
+  require(by_path && by_path->status == 202,
+          "--allow-local-paths still takes a text-encoder path: " + (by_path ? by_path->body : "no response"));
+  require(rendered_encoder(2).text_encoder == outside, "--allow-local-paths forwards the text-encoder path unchanged");
+  trusted.stop();
+  std::printf("POST /v1/videos text-encoder asset id ok\n");
+}
+
 void test_seed_zero_is_a_seed() {
   cli::RenderSpec zero;
   cli::parse_spec_json(nlohmann::json::parse(R"({"prompt":"p","seed":0})"), zero, cli::SpecPolicy::local_fs);
@@ -769,6 +850,7 @@ int main() {
     test_serve_default_preset_and_lora_order();
     test_serve_videos_canvas_mask();
     test_serve_allow_local_paths_model_assets();
+    test_serve_videos_text_encoder_asset_id();
     test_seed_zero_is_a_seed();
     test_facefix_remake_and_dwd_cfg_guards();
     test_single_guide_plus_voice_audio_generate();

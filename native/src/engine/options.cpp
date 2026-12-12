@@ -341,7 +341,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"preset", OptionKind::host_path, HttpPolicy::deny},
       {"checkpoint", OptionKind::model_asset, HttpPolicy::asset_id, OptionRole::none, "diffusion_models"},
       {"models", OptionKind::host_path, HttpPolicy::deny},
-      {"text-encoder", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "text_encoders"},
+      {"text-encoder", OptionKind::model_asset, HttpPolicy::asset_id, OptionRole::none, "text_encoders"},
       {"tokenizer", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "text_encoders"},
       {"act-scales", OptionKind::host_path, HttpPolicy::deny},
       {"hessians", OptionKind::host_path, HttpPolicy::deny},

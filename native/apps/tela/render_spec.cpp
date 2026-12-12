@@ -790,8 +790,8 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
       const auto name_start = value.find_last_of("/\\");
       const auto suffix_start = key == "lora" ? value.find(':', name_start == value.npos ? 0 : name_start + 1) : value.npos;
       const auto id = value.substr(0, suffix_start);
-      const bool trusted_lora = key == "lora" && res.allow_local_paths && path_from_utf8(id).has_root_directory();
-      const std::string path = trusted_lora ? std::string(id) : res.resolve_asset_id(param, id, def->model_subdir);
+      const bool trusted_path = key != "checkpoint" && res.allow_local_paths && path_from_utf8(id).has_root_directory();
+      const std::string path = trusted_path ? std::string(id) : res.resolve_asset_id(param, id, def->model_subdir);
       spec.options.push_back(key + "=" + path + (suffix_start == value.npos ? "" : std::string(value.substr(suffix_start))));
       return;
     }
