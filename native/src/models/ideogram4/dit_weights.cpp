@@ -12,6 +12,7 @@
 #include "models/common/quantize.h"
 #include "models/common/vram.h"
 #include "models/ideogram4/lora_policy.h"
+#include "models/ideogram4/vram_plan.h"
 
 #include <algorithm>
 #include <cstring>
@@ -297,13 +298,20 @@ bool block_needs_gpu_build(const Safetensors& st, const ArchConfig& arch, int bl
   return false;
 }
 
-std::size_t estimate_workspace_bytes(const ArchConfig& arch) noexcept {
-  const std::size_t l_est = 4608;
-  const std::size_t d = static_cast<std::size_t>(arch.emb_dim);
-  const std::size_t h_buf = l_est * d * sizeof(__nv_bfloat16);
-  const std::size_t qkv_buf = l_est * 3u * d * sizeof(__nv_bfloat16);
-  const std::size_t mlp_buf = std::size_t(4096) * std::size_t(2 * arch.intermediate_size) * sizeof(__nv_bfloat16);
-  return h_buf * 3u + qkv_buf + mlp_buf + (std::size_t(128) << 20);
+vram::RingPlan choose_residency(std::size_t usable, std::size_t workspace, std::span<const std::size_t> blocks,
+                               std::size_t granularity, bool render) {
+  if (const auto plan = plan_block_residency(usable, workspace, blocks, granularity)) {
+    if (render) {
+      log("ideogram4_vram", std::format("reserve_mib={} headroom_mib={} resident={}/{} ring_slots={}",
+                                       workspace >> 20, usable >> 20, plan->resident_layers, blocks.size(),
+                                       plan->ring_slots));
+    }
+    return *plan;
+  }
+  if (!render) return {0, 1};
+  throw std::runtime_error(std::format(
+      "ideogram4: insufficient VRAM for DiT workspace and streamed weights (workspace {} MiB, available {} MiB)",
+      workspace >> 20, usable >> 20));
 }
 
 }
@@ -325,7 +333,8 @@ void Ideogram4Dit::refresh_weights_hash() noexcept {
 
 void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfig& raw_arch,
                         linear::Format target_format, std::span<const lora::File> lora_files,
-                        std::size_t vram_budget_bytes, const std::filesystem::path& spill_dir, cudaStream_t stream) {
+                        std::size_t vram_budget_bytes, const std::filesystem::path& spill_dir, cudaStream_t stream,
+                        RenderShape shape) {
   TELA_CHECK(st_owner != nullptr, "ideogram4 dit::load: null safetensors owner");
   gpu::DeviceGuard dg(device_);
   release_vram();
@@ -508,21 +517,6 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
     max_blk_bytes = std::max(max_blk_bytes, blk.bytes);
   }
 
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes,
-                                                            fixed_weight_bytes() + estimate_workspace_bytes(arch_));
-  const vram::RingPlan rplan = vram::pick_ring_plan(usable, blk_bytes_list, max_blk_bytes, 24.0, 2.5);
-  resident_blocks_ = std::clamp(rplan.resident_layers, 0, arch_.num_layers);
-  ring_slots_ = (resident_blocks_ < arch_.num_layers) ? std::max(2, rplan.ring_slots) : 0;
-
-  heap_.set_spill_dir(spill_dir);
-  const std::size_t gran = heap_.ensure_granularity();
-  std::size_t total_heap = 0;
-  for (int i = 0; i < arch_.num_layers; ++i) {
-    total_heap += round_up(blocks_[static_cast<std::size_t>(i)].bytes, gran);
-  }
-  heap_.reserve(total_heap);
-  if (resident_blocks_ < arch_.num_layers) heap_.reserve_host(total_heap);
-
   bool any_otf_no_fold = false;
   std::size_t max_raw_bytes = 0;
   std::vector<std::string> stems;
@@ -542,9 +536,26 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
     }
   }
 
-  quant::OnTheFlyInt8Stage otf_stage("ideogram4_otf_int8");
+  heap_.set_spill_dir(spill_dir);
+  const std::size_t gran = heap_.ensure_granularity();
+  const std::size_t fixed_bytes = fixed_weight_bytes();
+  const std::size_t usable = vram::usable_bytes_or_fallback(device_, fixed_bytes, vram_budget_bytes, fixed_bytes);
+  const std::size_t load_workspace = any_otf_no_fold ? 2 * round_up(max_raw_bytes, k_align) + max_blk_bytes : 0;
+  const std::size_t render_workspace = shape.image > 0 ? render_workspace_bytes(shape) : 0;
+  const auto plan = choose_residency(usable, std::max(load_workspace, render_workspace), blk_bytes_list, gran,
+                                     shape.image > 0);
+  resident_blocks_ = plan.resident_layers;
+  ring_slots_ = plan.ring_slots;
+
+  std::size_t total_heap = 0;
+  for (const auto bytes : blk_bytes_list) total_heap += round_up(bytes, gran);
+  heap_.reserve(total_heap);
+  if (resident_blocks_ < arch_.num_layers) heap_.reserve_host(total_heap);
+
+  std::optional<quant::OnTheFlyInt8Stage> otf_stage;
   if (any_otf_no_fold) {
-    otf_stage.init(max_raw_bytes, resident_blocks_ < arch_.num_layers ? max_blk_bytes : 0);
+    otf_stage.emplace("ideogram4_otf_int8");
+    otf_stage->init(max_raw_bytes, resident_blocks_ < arch_.num_layers ? max_blk_bytes : 0);
   }
 
   std::size_t unmapped_total = 0;
@@ -569,7 +580,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
     heap_.align_granularity();
 
     if (gpu_build) {
-      std::byte* const dst_dev = is_resident ? reinterpret_cast<std::byte*>(ptr) : otf_stage.blk_dev();
+      std::byte* const dst_dev = is_resident ? reinterpret_cast<std::byte*>(ptr) : otf_stage->blk_dev();
       quant::StagedSmall small;
       write_block_small_bf16(
           arch_, bp, blk, stack_ptr,
@@ -582,7 +593,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
           });
       std::vector<DevCopy> sc;
       small.append_copies(sc);
-      if (!sc.empty()) otf_stage.upload_batch(sc, stream);
+      if (!sc.empty()) otf_stage->upload_batch(sc, stream);
 
       for (int m = 0; m < 5; ++m) {
         block_matrix_parts(arch_, bp, m, stems, part_rows, lkey);
@@ -604,9 +615,9 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
                                            slot.codes_off + r_off * std::size_t(slot.cols),
                                            slot.scale_off + r_off * sizeof(float), ms, mc, blk.f16_ranges, "ideogram4 dit");
               ms.append_copies(mc);
-              otf_stage.upload_batch(mc, stream);
+              otf_stage->upload_batch(mc, stream);
             } else {
-              otf_stage.quantize_matrix(st, stems[p] + ".weight", pr, slot.cols,
+              otf_stage->quantize_matrix(st, stems[p] + ".weight", pr, slot.cols,
                                         dst_dev + slot.codes_off + r_off * std::size_t(slot.cols),
                                         reinterpret_cast<float*>(dst_dev + slot.scale_off) + r_off, stream);
             }
@@ -623,7 +634,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
             r_off += static_cast<std::size_t>(part_rows[p]);
           }
           ms.append_copies(mc);
-          otf_stage.upload_batch(mc, stream);
+          otf_stage->upload_batch(mc, stream);
           if (!blk.f16_ranges.empty()) {
             quant::cast_f16_ranges(blk.f16_ranges, dst_dev, stream);
             blk.f16_ranges.clear();
@@ -699,8 +710,10 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
 
   {
     gpu::StreamSyncGuard sg(stream);
-    if (any_otf_no_fold) otf_stage.finish(stream);
+    if (otf_stage) otf_stage->finish(stream);
   }
+  otf_stage.reset();
+  fold_scratch.dev.release();
 
   if (resident_blocks_ < arch_.num_layers) {
     heap_.pin_host_tail(blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset);
@@ -716,8 +729,12 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
 void Ideogram4Dit::set_resident(int new_resident, cudaStream_t stream, int ring_slots) {
   if (!loaded_) return;
   gpu::DeviceGuard dg(device_);
-  clear_graph_cache();
   const int target = std::clamp(new_resident, 0, arch_.num_layers);
+  const int slots = target < arch_.num_layers ? std::max(1, ring_slots) : 0;
+  if (!parked_ && target == resident_blocks_ && slots == ring_slots_) return;
+  clear_graph_cache();
+  ring_arena_.release();
+  parked_ = true;
   const std::size_t keep_bytes =
       (target >= arch_.num_layers) ? heap_.used() : blocks_[static_cast<std::size_t>(target)].heap_offset;
   heap_.set_resident(keep_bytes, stream, target < arch_.num_layers ? HostPin::tail : HostPin::unpinned);
@@ -730,7 +747,7 @@ void Ideogram4Dit::set_resident(int new_resident, cudaStream_t stream, int ring_
   }
   resident_blocks_ = target;
   if (resident_blocks_ < arch_.num_layers) {
-    ring_slots_ = std::max(1, ring_slots);
+    ring_slots_ = slots;
     heap_.pin_host_tail(blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset);
     quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
@@ -739,23 +756,25 @@ void Ideogram4Dit::set_resident(int new_resident, cudaStream_t stream, int ring_
     ring_pieces_ = {};
     ring_arena_.release();
   }
+  parked_ = false;
   refresh_weights_hash();
 }
 
-void Ideogram4Dit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
-  if (!loaded_) return;
+bool Ideogram4Dit::fits_resident_render(RenderShape shape, std::size_t vram_budget_bytes) {
+  const std::size_t owned = fixed_weight_bytes() + heap_.mapped() + ring_arena_.capacity();
+  const std::size_t usable = vram::usable_bytes_or_fallback(device_, owned, vram_budget_bytes, fixed_weight_bytes());
+  return heap_.used() + render_workspace_bytes(shape) <= usable;
+}
+
+void Ideogram4Dit::plan_render(RenderShape shape, std::size_t vram_budget_bytes, cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
-  std::vector<std::size_t> blk_bytes_list(static_cast<std::size_t>(arch_.num_layers));
-  std::size_t max_blk = 0;
-  for (int i = 0; i < arch_.num_layers; ++i) {
-    blk_bytes_list[static_cast<std::size_t>(i)] = blocks_[static_cast<std::size_t>(i)].bytes;
-    max_blk = std::max(max_blk, blk_bytes_list[static_cast<std::size_t>(i)]);
-  }
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, heap_.mapped() + ring_arena_.capacity(),
-                                                            vram_budget_bytes,
-                                                            fixed_weight_bytes() + estimate_workspace_bytes(arch_));
-  const vram::RingPlan rplan = vram::pick_ring_plan(usable, blk_bytes_list, max_blk, 24.0, 2.5);
-  set_resident(rplan.resident_layers, stream, rplan.ring_slots);
+  const std::size_t owned = fixed_weight_bytes() + heap_.mapped() + ring_arena_.capacity();
+  const std::size_t usable = vram::usable_bytes_or_fallback(device_, owned, vram_budget_bytes, fixed_weight_bytes());
+  std::vector<std::size_t> blocks;
+  blocks.reserve(blocks_.size());
+  for (const auto& block : blocks_) blocks.push_back(block.bytes);
+  const auto plan = choose_residency(usable, render_workspace_bytes(shape), blocks, heap_.ensure_granularity(), true);
+  set_resident(plan.resident_layers, stream, plan.ring_slots);
 }
 
 }

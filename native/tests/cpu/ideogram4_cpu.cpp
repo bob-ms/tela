@@ -10,8 +10,10 @@
 #include "models/ideogram4/options.h"
 #include "models/ideogram4/pipeline.h"
 #include "models/ideogram4/snapback.h"
+#include "models/ideogram4/vram_plan.h"
 #include "models/qwen3vl/qwen3vl.h"
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -367,6 +369,30 @@ void test_convrot_and_embed_dequant() {
   require(cos_sim > 0.999, "convrot embed_tokens dequant round-trip cosine > 0.999");
 }
 
+void test_request_vram_plan() {
+  constexpr std::size_t mib = std::size_t(1) << 20;
+  constexpr std::size_t vmm_page = 2 * mib;
+  constexpr std::size_t slot = 250 * mib + 1;
+  constexpr std::size_t workspace = 3500 * mib;
+  std::array<std::size_t, 34> blocks{};
+  blocks.fill(slot);
+
+  const std::size_t cold = vram::usable_from_free(15'400 * mib, 0, false, 0, 0);
+  const std::size_t warm = vram::usable_from_free(15'400 * mib - 6628 * mib, 0, false, 0, 0);
+  const auto resident = plan_block_residency(cold, workspace, blocks, vmm_page);
+  const auto streamed = plan_block_residency(warm, workspace, blocks, vmm_page);
+  require(resident && resident->resident_layers == 34 && resident->ring_slots == 0, "cold render fits all blocks");
+  require(streamed && streamed->resident_layers < resident->resident_layers && streamed->ring_slots > 0,
+          "same request must replan when a warm encoder consumes free VRAM");
+  require(workspace + streamed->resident_layers * round_up(slot, vmm_page) + streamed->ring_slots * slot <= warm,
+          "resident VMM pages, streaming ring and workspace fit simultaneously");
+
+  const auto one_slot = plan_block_residency(workspace + slot, workspace, blocks, vmm_page);
+  require(one_slot && one_slot->resident_layers == 0 && one_slot->ring_slots == 1,
+          "the plan must not allocate two slots when only one fits");
+  require(!plan_block_residency(workspace + slot - 1, workspace, blocks, vmm_page),
+          "fail before mapping weights when no streaming slot fits");
+}
 }
 
 int main() {
@@ -375,5 +401,6 @@ int main() {
   test_lora_policy();
   test_snapback_and_bicubic();
   test_convrot_and_embed_dequant();
+  test_request_vram_plan();
   return 0;
 }

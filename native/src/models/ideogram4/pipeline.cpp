@@ -110,6 +110,8 @@ struct ConfigurePlan {
   fs::path tok_path;
   fs::path spill_dir;
   ArchConfig arch{};
+  flux2_vae::Config vae_cfg{};
+  text_encoder::Config te_cfg{};
   linear::Format target_format = linear::Format::bf16;
   text_encoder::WeightPrecision te_precision = text_encoder::WeightPrecision::int8;
   std::vector<lora::File> loras;
@@ -178,6 +180,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
 
   void configure(const engine::Options& base, const gpu::Profile& profile, cudaStream_t stream, tela_progress_fn fn,
                  void* ctx) override {
+    (void)stream;
     (void)fn;
     (void)ctx;
 
@@ -215,14 +218,15 @@ class Ideogram4Pipeline final : public engine::Pipeline {
 
     {
       const Safetensors vae_st(plan.vae_path);
-      (void)flux2_vae::Config::probe(vae_st);
+      plan.vae_cfg = flux2_vae::Config::probe(vae_st);
     }
     {
       const Safetensors te_st(plan.te_path);
       if (!text_encoder::is_qwen3vl_checkpoint(te_st)) {
         throw parse::ValidationError(plan.te_path.string() + ": not a Qwen3-VL checkpoint", "text-encoder");
       }
-      const text_encoder::Config te_cfg = text_encoder::Config::load(te_st);
+      plan.te_cfg = text_encoder::Config::load(te_st);
+      const auto& te_cfg = plan.te_cfg;
       constexpr int k_tap_count = static_cast<int>(k_qwen3vl_tap_layers.size());
       if (te_cfg.hidden * k_tap_count != plan.arch.llm_features_dim) {
         throw parse::ValidationError(
@@ -262,7 +266,6 @@ class Ideogram4Pipeline final : public engine::Pipeline {
         text_encoder::set_vram_cache(*text_enc_, !plan.is_oneshot);
         text_encoder::set_vram_budget(*text_enc_, plan.vram_budget_bytes);
       }
-      if (dit_.is_loaded()) dit_.rebudget(plan.vram_budget_bytes, stream);
       vram_budget_bytes_ = plan.vram_budget_bytes;
       opts_ = plan.opts;
       cuda_graph_ = plan.cuda_graph;
@@ -288,13 +291,6 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     dit_.set_cancel_flag(cancel_flag_);
     vae_.set_cancel_flag(cancel_flag_);
 
-    const std::size_t usable = vram::usable_bytes_or_fallback(device_, 0, plan.vram_budget_bytes);
-    const std::size_t est_dit = (plan.target_format == linear::Format::int8) ? (std::size_t(10) << 30) : (std::size_t(19) << 30);
-    const bool eager_dit = !plan.is_oneshot && usable >= est_dit + (std::size_t(2) << 30);
-    if (eager_dit) {
-      dit_.load(dit_st, plan.arch, plan.target_format, plan.loras, plan.vram_budget_bytes, plan.spill_dir, stream);
-    }
-
     ckpt_path_ = std::move(plan.ckpt_path);
     vae_path_ = std::move(plan.vae_path);
     te_path_ = std::move(plan.te_path);
@@ -303,6 +299,8 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     gpu_name_ = gpu::device_name(device_);
     cc_ = profile.facts.cc;
     arch_ = plan.arch;
+    vae_cfg_ = plan.vae_cfg;
+    te_cfg_ = std::move(plan.te_cfg);
     target_format_ = plan.target_format;
     te_precision_ = plan.te_precision;
     loras_ = std::move(plan.loras);
@@ -395,7 +393,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
         .gpu_name = gpu_name_.empty() ? nullptr : gpu_name_.c_str(),
         .quant = (target_format_ == linear::Format::int8) ? "INT8" : "BF16",
         .cc = cc_,
-        .resident_blocks = dit_.is_loaded() ? dit_.resident_blocks() : arch_.num_layers,
+        .resident_blocks = arch_.num_layers,
         .total_blocks = arch_.num_layers,
         .vram_budget = vram_budget_bytes_,
     };
@@ -405,6 +403,24 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     int l_text = 0;
     std::vector<__nv_bfloat16> llm_features_host;
     Arena ref_tokens_arena;
+    ScopeGuard release_failed_stage([&] {
+      dit_.release_workspace();
+      if (vae_.has_encoder()) vae_.release_encoder();
+      vae_.release_scratch();
+      if (text_enc_) text_encoder::release_scratch(*text_enc_);
+    });
+    const auto usable = [&] { return vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_); };
+    const auto park_dit = [&] {
+      if (dit_.vram_mapped_bytes() <= dit_.fixed_weight_bytes()) return;
+      dit_.free_vram(stream);
+      ++heap_parks_;
+    };
+    const auto evict_text_vram = [&] {
+      if (text_enc_ && text_encoder::vram_bytes(*text_enc_) > 0) {
+        text_encoder::release_vram(*text_enc_);
+        perf::state().note("ideogram4_text_vram_evicted", "released GPU text weights; retained host encoder");
+      }
+    };
     {
       perf::Range nvtx_encode("encode");
       if (!text_enc_) {
@@ -430,11 +446,11 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       }
       l_text = static_cast<int>(token_ids.size());
 
-      if (dit_.is_loaded() &&
-          (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(3) << 30))) {
-        dit_.free_vram(stream);
-        ++heap_parks_;
-      }
+      const auto text_workspace = text_encoder::estimate_vram_bytes(te_precision_, l_text, 0, 0, vram_budget_bytes_,
+                                                                     false, te_cfg_);
+      const std::size_t text_headroom = std::max(text_workspace, std::size_t(3) << 30);
+      if (usable() < text_headroom && vae_.has_decoder()) vae_.release_decoder();
+      if (usable() < text_headroom) park_dit();
 
       text_encoder::TapBatch tap_batch{};
       tap_batch.ids = token_ids;
@@ -473,6 +489,13 @@ class Ideogram4Pipeline final : public engine::Pipeline {
 
       if (!refs.empty()) {
         throw_if_cancelled(cancel_flag_);
+        std::size_t ref_headroom = 0;
+        for (const auto& [rw, rh] : snapped_ref_sizes) {
+          ref_headroom = std::max(ref_headroom, flux2_vae::encode_tile_headroom(vae_cfg_, rh, rw));
+        }
+        if (usable() < ref_headroom) evict_text_vram();
+        if (usable() < ref_headroom && vae_.has_decoder()) vae_.release_decoder();
+        if (usable() < ref_headroom) park_dit();
         const Safetensors vae_st(vae_path_);
         vae_.load_encoder(vae_st, stream);
         Arena norm_stats_arena;
@@ -521,6 +544,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
         gpu::sync_setup(stream);
         sample_peak();
         vae_.release_encoder();
+        vae_.release_scratch();
       }
     }
 
@@ -531,15 +555,16 @@ class Ideogram4Pipeline final : public engine::Pipeline {
 
     throw_if_cancelled(cancel_flag_);
     const auto t_pack0 = Clock::now();
+    const RenderShape shape{l_text, total_ref_tokens, l_img, steps};
     if (!dit_.is_loaded()) {
-      const std::size_t est_dit =
-          (target_format_ == linear::Format::int8) ? (std::size_t(10) << 30) : (std::size_t(19) << 30);
-      if (text_enc_ && text_encoder::vram_bytes(*text_enc_) > 0 &&
-          vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < est_dit + (std::size_t(2) << 30)) {
-        text_encoder::release_vram(*text_enc_);
-      }
+      evict_text_vram();
+      if (vae_.has_decoder()) vae_.release_decoder();
       auto dit_st = std::make_shared<const Safetensors>(ckpt_path_);
-      dit_.load(dit_st, arch_, target_format_, loras_, vram_budget_bytes_, spill_dir_, stream);
+      dit_.load(dit_st, arch_, target_format_, loras_, vram_budget_bytes_, spill_dir_, stream, shape);
+    } else {
+      if (!dit_.fits_resident_render(shape, vram_budget_bytes_)) evict_text_vram();
+      if (vae_.has_decoder() && !dit_.fits_resident_render(shape, vram_budget_bytes_)) vae_.release_decoder();
+      dit_.plan_render(shape, vram_budget_bytes_, stream);
     }
 
     const std::vector<float> schedule = logit_normal_schedule(gen_h, gen_w, steps);
@@ -578,6 +603,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     v_arena.resize(z_elems * sizeof(__nv_bfloat16));
     auto* z_dev = reinterpret_cast<float*>(z_arena.at(0));
     auto* v_dev = reinterpret_cast<__nv_bfloat16*>(v_arena.at(0));
+    ScopeGuard release_graph([&] { dit_.clear_graph_cache(); });
 
     kernels::fill_normal_philox(z_dev, z_elems, in.seed, stream);
 
@@ -601,6 +627,8 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       emit_progress(fn, ctx, TELA_STAGE_STEP_X0, s, steps, arch_.num_layers, arch_.num_layers, final_w, final_h, 1, pm);
     }
     res.sample_ms = elapsed_ms(t_sample0);
+    dit_.release_workspace();
+    release_graph.dismiss();
     v_arena.release();
 
     const auto t_dec0 = Clock::now();
@@ -618,22 +646,12 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     kernels::denorm_unpatchify_2x2(z_dev, dit_.latent_shift_dev(), dit_.latent_scale_dev(), dec_lat_dev, grid_h, grid_w,
                                    ae_ch, stream);
 
-    const std::size_t est_dec_need =
-        std::size_t(gen_h) * std::size_t(gen_w) * std::size_t(128) * 12u + (std::size_t(512) << 20);
-    if (text_enc_ && text_encoder::vram_bytes(*text_enc_) > 0 &&
-        vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < est_dec_need) {
-      text_encoder::release_vram(*text_enc_);
-    }
-    if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < est_dec_need) {
-      gpu::sync_setup(stream);
-      z_arena.release();
-      if (is_oneshot_) {
-        dit_.release_vram();
-      } else {
-        dit_.free_vram(stream);
-        ++heap_parks_;
-      }
-    }
+    gpu::sync_setup(stream);
+    z_arena.release();
+    const std::size_t decode_headroom = flux2_vae::decode_headroom(vae_cfg_, gen_h, gen_w);
+    if (usable() < decode_headroom) evict_text_vram();
+    if (is_oneshot_) dit_.release_vram();
+    else if (usable() < decode_headroom) park_dit();
 
     std::vector<std::uint8_t> gen_rgb;
     {
@@ -644,9 +662,9 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       }
       gen_rgb = vae_.decode_device(dec_lat_dev, dec_lat_h, dec_lat_w, vram_budget_bytes_, stream);
       sample_peak();
-      z_arena.release();
       dec_lat_arena.release();
-      if (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(1) << 30)) {
+      vae_.release_scratch();
+      if (is_oneshot_ || usable() < (std::size_t(1) << 30)) {
         vae_.release_decoder();
       }
     }
@@ -681,6 +699,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     pm.stage_ms = total_ms;
     emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, steps, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
     emit_progress(fn, ctx, TELA_STAGE_DONE, steps, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
+    release_failed_stage.dismiss();
     return res;
   }
 
@@ -720,6 +739,8 @@ class Ideogram4Pipeline final : public engine::Pipeline {
   std::string gpu_name_;
   int cc_ = 0;
   ArchConfig arch_{};
+  flux2_vae::Config vae_cfg_{};
+  text_encoder::Config te_cfg_{};
   linear::Format target_format_ = linear::Format::bf16;
   text_encoder::WeightPrecision te_precision_ = text_encoder::WeightPrecision::int8;
   std::vector<lora::File> loras_;

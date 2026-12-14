@@ -29,6 +29,8 @@ namespace ideogram_ops = tela::models::ideogram4::kernels;
 constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr int k_tile_px = 1024;
 constexpr int k_tile_overlap_px = 128;
+constexpr std::int64_t k_max_untiled_pixels = 2048LL * 2048LL;
+constexpr std::size_t k_vae_load_headroom_bytes = std::size_t(512) << 20;
 
 std::string resolve_key(const Safetensors& st, bool is_diffusers, const std::string& native_key) {
   if (!is_diffusers) return native_key;
@@ -445,7 +447,25 @@ Config Config::probe(const Safetensors& st) {
   return cfg;
 }
 
+std::size_t encode_tile_headroom(const Config& cfg, int height, int width) noexcept {
+  const std::size_t pixels = std::size_t(std::min(height, k_tile_px)) * std::min(width, k_tile_px);
+  return pixels * cfg.ch * 10u + k_vae_load_headroom_bytes;
+}
+
+std::size_t decode_headroom(const Config& cfg, int height, int width) noexcept {
+  if (std::int64_t(height) * width > k_max_untiled_pixels) {
+    height = std::min(height, k_tile_px);
+    width = std::min(width, k_tile_px);
+  }
+  return std::size_t(height) * width * cfg.ch * 12u + k_vae_load_headroom_bytes;
+}
+
 AutoEncoder::~AutoEncoder() noexcept { release_vram(); }
+
+void AutoEncoder::release_scratch() noexcept {
+  gpu::NothrowDeviceGuard dg(device_);
+  scratch_.release();
+}
 
 void AutoEncoder::release_encoder() noexcept {
   gpu::NothrowDeviceGuard dg(device_);
@@ -676,7 +696,7 @@ std::vector<float> AutoEncoder::encode(const std::uint8_t* rgb_u8, int height, i
 
   const std::size_t usable = vram::usable_bytes_or_fallback(device_, scratch_.capacity(), vram_budget_bytes);
   const std::size_t est_bytes = std::size_t(height) * width * cfg_.ch * 10u + (std::size_t(256) << 20);
-  const bool need_tile = (std::int64_t(height) * width > 2048LL * 2048LL) || (est_bytes > usable);
+  const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return encode_tile(rgb_u8, height, width, stream);
 
   perf::state().note("flux2_vae_encode_tiled", "spatial tiling enabled");
@@ -729,7 +749,7 @@ std::vector<std::uint8_t> AutoEncoder::decode(const float* z_chw, int latent_h, 
   const int height = latent_h * 8, width = latent_w * 8;
   const std::size_t usable = vram::usable_bytes_or_fallback(device_, scratch_.capacity(), vram_budget_bytes);
   const std::size_t est_bytes = std::size_t(height) * width * cfg_.ch * 12u + (std::size_t(256) << 20);
-  const bool need_tile = (std::int64_t(height) * width > 2048LL * 2048LL) || (est_bytes > usable);
+  const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return decode_tile(z_chw, false, latent_h, latent_w, stream);
 
   perf::state().note("flux2_vae_decode_tiled", "spatial tiling enabled");
@@ -787,7 +807,7 @@ std::vector<std::uint8_t> AutoEncoder::decode_device(const float* z_chw_dev, int
   const int height = latent_h * 8, width = latent_w * 8;
   const std::size_t usable = vram::usable_bytes_or_fallback(device_, scratch_.capacity(), vram_budget_bytes);
   const std::size_t est_bytes = std::size_t(height) * width * cfg_.ch * 12u + (std::size_t(256) << 20);
-  const bool need_tile = (std::int64_t(height) * width > 2048LL * 2048LL) || (est_bytes > usable);
+  const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return decode_tile(z_chw_dev, true, latent_h, latent_w, stream);
 
   std::vector<float> z_host(std::size_t(cfg_.z_channels) * latent_h * latent_w);

@@ -27,6 +27,9 @@ struct Config {
   bool operator==(const Config&) const = default;
 };
 
+std::size_t encode_tile_headroom(const Config& cfg, int height, int width) noexcept;
+std::size_t decode_headroom(const Config& cfg, int height, int width) noexcept;
+
 struct NormW {
   const float* weight = nullptr;
   const float* bias = nullptr;
@@ -107,6 +110,7 @@ class AutoEncoder {
 
   void load_encoder(const Safetensors& st, cudaStream_t stream);
   void load_decoder(const Safetensors& st, cudaStream_t stream);
+  void release_scratch() noexcept;
   void release_encoder() noexcept;
   void release_decoder() noexcept;
   void release_vram() noexcept;

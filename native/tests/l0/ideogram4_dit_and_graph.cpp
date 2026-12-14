@@ -186,9 +186,10 @@ void test_dit_graph_streaming_and_lora() {
   const std::vector<std::pair<int, int>> ref_grids = {{2, 2}};
   const float ts[3] = {0.1f, 0.5f, 0.9f};
 
+  const RenderShape shape{12, 4, 16, 3};
   for (linear::Format fmt : {linear::Format::bf16, linear::Format::int8}) {
     Ideogram4Dit dit;
-    dit.load(st_owner, arch, fmt, {}, 0, dir, st.get());
+    dit.load(st_owner, arch, fmt, {}, 0, dir, st.get(), shape);
     require(dit.resident_blocks() == 2, "all resident");
 
     CondSpec cond{llm_h.data(), 12, reinterpret_cast<const __nv_bfloat16*>(d_ref.at(0)), 4, ref_grids, 4, 4};
@@ -234,6 +235,13 @@ void test_dit_graph_streaming_and_lora() {
     dit.free_vram(st.get());
     require(perf::state().heap_parks.load() == 1, "free_vram parks DiT heap once");
     require(dit.host_shadow_bytes() > 0, "free_vram retains host shadow for warm restore");
+    const std::size_t parked_bytes = dit.vram_mapped_bytes();
+    require(check::error_of([&] { dit.plan_render(shape, std::size_t(1) << 20, st.get()); })
+                .find("insufficient VRAM") != std::string::npos,
+            "warm plan fails before attempting VMM restore when the request cannot fit");
+    require(dit.vram_mapped_bytes() == parked_bytes, "failed warm plan leaves weights parked");
+    dit.plan_render(shape, 0, st.get());
+    require(dit.resident_blocks() == 2, "warm plan can promote above the previous prefix when it fits");
     dit.prepare_conditioning(cond, st.get());
     dit.prepare_timesteps(ts, st.get());
     dit.evaluate_step(1, reinterpret_cast<const float*>(d_z.at(0)), reinterpret_cast<__nv_bfloat16*>(d_v.at(0)),

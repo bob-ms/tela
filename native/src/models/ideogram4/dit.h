@@ -109,6 +109,15 @@ struct GraphKey {
   bool operator==(const GraphKey&) const = default;
 };
 
+struct RenderShape {
+  int text = 0;
+  int refs = 0;
+  int image = 0;
+  int steps = 0;
+
+  int tokens() const noexcept { return text + refs + image; }
+};
+
 struct CondSpec {
   const __nv_bfloat16* llm_features_host = nullptr;
   int l_text = 0;
@@ -131,9 +140,11 @@ class Ideogram4Dit {
 
   void load(std::shared_ptr<const Safetensors> st_owner, const ArchConfig& arch, linear::Format target_format,
             std::span<const lora::File> lora_files, std::size_t vram_budget_bytes,
-            const std::filesystem::path& spill_dir, cudaStream_t stream);
+            const std::filesystem::path& spill_dir, cudaStream_t stream, RenderShape shape = {});
   void set_resident(int resident_blocks, cudaStream_t stream, int ring_slots = 2);
-  void rebudget(std::size_t vram_budget_bytes, cudaStream_t stream);
+  void plan_render(RenderShape shape, std::size_t vram_budget_bytes, cudaStream_t stream);
+  bool fits_resident_render(RenderShape shape, std::size_t vram_budget_bytes);
+  void release_workspace() noexcept;
   void free_vram(cudaStream_t stream);
   void release_vram() noexcept;
 
@@ -166,7 +177,11 @@ class Ideogram4Dit {
  private:
   void ensure_restored(cudaStream_t stream);
   void refresh_weights_hash() noexcept;
-  void run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident,
+  std::size_t render_workspace_bytes(RenderShape shape);
+  void project_text(nn::Ctx& c, int rows, const __nv_bfloat16* host, __nv_bfloat16* dst);
+  void project_refs(nn::Ctx& c, int rows, const __nv_bfloat16* src, __nv_bfloat16* dst);
+  void embed_timesteps(nn::Ctx& c, int steps, const __nv_bfloat16* sin_host);
+  void run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident,
                      void (*on_block)(void* ctx, int block, int total), void* on_block_ctx);
   void run_body(const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident, cudaStream_t stream,
                 void (*on_block)(void* ctx, int block, int total), void* on_block_ctx);
@@ -196,9 +211,7 @@ class Ideogram4Dit {
   __nv_bfloat16* cond_h_dev_ = nullptr;
   float* rope_cos_dev_ = nullptr;
   float* rope_sin_dev_ = nullptr;
-  int cond_l_text_ = 0;
-  int cond_l_ref_ = 0;
-  int cond_l_img_ = 0;
+  RenderShape shape_{};
 
   Arena step_arena_;
   __nv_bfloat16* adaln_all_dev_ = nullptr;
