@@ -36,13 +36,11 @@ int linear_chunk_rows(linear::Format fmt) noexcept {
 nn::Linear bind_slot(const std::byte* base, const LinearSlot& slot, int chunk_rows) noexcept {
   nn::Linear l{};
   l.format = slot.format;
-  if (base) {
-    l.w.codes = const_cast<std::byte*>(base + slot.codes_off);
-    l.w.scale = (slot.format == linear::Format::int8)
-                    ? const_cast<float*>(reinterpret_cast<const float*>(base + slot.scale_off))
-                    : nullptr;
-    l.w.bias = slot.has_bias ? reinterpret_cast<const __nv_bfloat16*>(base + slot.bias_off) : nullptr;
-  }
+  l.w.codes = const_cast<std::byte*>(base + slot.codes_off);
+  l.w.scale = (slot.format == linear::Format::int8)
+                  ? const_cast<float*>(reinterpret_cast<const float*>(base + slot.scale_off))
+                  : nullptr;
+  l.w.bias = slot.has_bias ? reinterpret_cast<const __nv_bfloat16*>(base + slot.bias_off) : nullptr;
   l.w.rows = slot.rows;
   l.w.cols = slot.cols;
   l.branch = slot.branch;
@@ -130,7 +128,7 @@ void build_mrope_tables(const ArchConfig& arch, int l_text, int l_ref,
 
 Ideogram4Dit::~Ideogram4Dit() noexcept { release_vram(); }
 
-void Ideogram4Dit::release_workspace() noexcept {
+void Ideogram4Dit::release_scratch() noexcept {
   gpu::NothrowDeviceGuard dg(device_);
   clear_graph_cache();
   scratch_.release();
@@ -139,28 +137,27 @@ void Ideogram4Dit::release_workspace() noexcept {
   cond_h_dev_ = nullptr;
   rope_cos_dev_ = nullptr;
   rope_sin_dev_ = nullptr;
-  shape_ = {};
+  cond_l_text_ = cond_l_ref_ = cond_l_img_ = 0;
   adaln_all_dev_ = final_silu_all_dev_ = adaln_slot_dev_ = final_silu_slot_dev_ = nullptr;
   prepared_steps_ = 0;
-  logged_graph_disabled_ = false;
 }
 
-void Ideogram4Dit::free_vram(cudaStream_t stream) {
+bool Ideogram4Dit::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
-  release_workspace();
+  release_scratch();
   ring_arena_.release();
-  if (loaded_) {
-    if (!heap_.is_parked()) {
-      heap_.park(stream, HostPin::unpinned);
-      perf::state().record_heap_park("ideogram4_dit_park");
-    }
+  bool parked = false;
+  if (loaded_ && !parked_) {
+    parked = (heap_.mapped() > 0);
+    if (heap_.used() > 0) heap_.park(stream, HostPin::unpinned);
     parked_ = true;
   }
+  return parked;
 }
 
 void Ideogram4Dit::release_vram() noexcept {
   gpu::NothrowDeviceGuard dg(device_);
-  release_workspace();
+  release_scratch();
   ring_arena_.release();
   fixed_arena_.release();
   branch_arena_.release();
@@ -171,14 +168,21 @@ void Ideogram4Dit::release_vram() noexcept {
   fixed_ = {};
   resident_blocks_ = 0;
   ring_slots_ = 0;
+  vram_budget_bytes_ = 0;
   loaded_ = false;
   parked_ = false;
-  logged_graph_disabled_ = false;
 }
 
 void Ideogram4Dit::ensure_restored(cudaStream_t stream) {
   TELA_CHECK(loaded_, "ideogram4 dit: weights are not loaded");
-  if (parked_) set_resident(resident_blocks_, stream, ring_slots_);
+  if (!parked_) return;
+  rebudget(vram_budget_bytes_, stream, 0, 0);
+}
+
+void Ideogram4Dit::ensure_scratch(std::size_t bytes) {
+  if (bytes <= scratch_.capacity()) return;
+  scratch_.resize(bytes);
+  clear_graph_cache();
 }
 
 void Ideogram4Dit::prepare_conditioning(const CondSpec& spec, cudaStream_t stream) {
@@ -208,24 +212,58 @@ void Ideogram4Dit::prepare_conditioning(const CondSpec& spec, cudaStream_t strea
   cond_h_dev_ = b.alloc<__nv_bfloat16>(std::size_t(l_cond) * std::size_t(arch_.emb_dim));
   rope_cos_dev_ = b.alloc<float>(std::size_t(l_total) * std::size_t(half));
   rope_sin_dev_ = b.alloc<float>(std::size_t(l_total) * std::size_t(half));
-  shape_ = {spec.l_text, spec.l_ref, l_img, 0};
+  cond_l_text_ = spec.l_text;
+  cond_l_ref_ = spec.l_ref;
+  cond_l_img_ = l_img;
 
   const int chunk_max = std::min(spec.l_text, k_llm_chunk_tokens);
+  auto run_llm_chunk = [&](nn::Ctx& c, int n, const __nv_bfloat16* host_src, __nv_bfloat16* dst_dev) {
+    auto sc = c.scope();
+    auto raw = c.alloc<__nv_bfloat16>(n, arch_.llm_features_dim);
+    auto normed = c.alloc<__nv_bfloat16>(n, arch_.llm_features_dim);
+    if (!c.is_measuring()) {
+      gpu::StreamSyncGuard sg(stream);
+      CUDA_CHECK(cudaMemcpyAsync(raw.data, host_src,
+                                 std::size_t(n) * std::size_t(arch_.llm_features_dim) * sizeof(__nv_bfloat16),
+                                 cudaMemcpyHostToDevice, stream));
+      norm::rms_norm(raw.data, fixed_.llm_cond_norm, n, arch_.llm_features_dim, k_cond_final_eps, normed.data, stream);
+    }
+    nn::Tensor<__nv_bfloat16> out{dst_dev, n, arch_.emb_dim};
+    fixed_.llm_cond_proj.forward(c, normed, out);
+    if (!c.is_measuring()) {
+      kernels::add_indicator_pair(dst_dev, fixed_.embed_image_indicator, fixed_.ref_latent_indicator, n, arch_.emb_dim,
+                                  stream);
+    }
+  };
+
+  auto run_ref = [&](nn::Ctx& c) {
+    if (spec.l_ref <= 0) return;
+    auto sc = c.scope();
+    nn::Tensor<const __nv_bfloat16> in{spec.ref_tokens_dev, spec.l_ref, arch_.ref_in_channels};
+    nn::Tensor<__nv_bfloat16> out{cond_h_dev_ + std::size_t(spec.l_text) * std::size_t(arch_.emb_dim), spec.l_ref,
+                                  arch_.emb_dim};
+    fixed_.ref_latent_proj.forward(c, in, out);
+    if (!c.is_measuring()) {
+      kernels::add_indicator_pair(out.data, fixed_.embed_image_indicator,
+                                  fixed_.ref_latent_indicator + arch_.emb_dim, spec.l_ref, arch_.emb_dim, stream);
+    }
+  };
+
   nn::Ctx meas = nn::Ctx::measure();
-  project_text(meas, chunk_max, nullptr, nullptr);
-  project_refs(meas, spec.l_ref, nullptr, nullptr);
-  const std::uintptr_t old_scratch = reinterpret_cast<std::uintptr_t>(scratch_.at(0));
-  if (meas.total_bytes() > scratch_.capacity()) scratch_.resize(meas.total_bytes());
-  if (reinterpret_cast<std::uintptr_t>(scratch_.at(0)) != old_scratch) clear_graph_cache();
+  run_llm_chunk(meas, chunk_max, nullptr, nullptr);
+  run_ref(meas);
+  const bool all_resident = (resident_blocks_ == arch_.num_layers);
+  nn::Ctx body_meas = nn::Ctx::measure();
+  run_body_impl(body_meas, nullptr, nullptr, all_resident, nullptr, nullptr);
+  ensure_scratch(std::max(meas.total_bytes(), body_meas.total_bytes()));
 
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
   for (int row = 0; row < spec.l_text; row += k_llm_chunk_tokens) {
     const int n = std::min(k_llm_chunk_tokens, spec.l_text - row);
-    project_text(ctx, n, spec.llm_features_host + std::size_t(row) * std::size_t(arch_.llm_features_dim),
-                 cond_h_dev_ + std::size_t(row) * std::size_t(arch_.emb_dim));
+    run_llm_chunk(ctx, n, spec.llm_features_host + std::size_t(row) * std::size_t(arch_.llm_features_dim),
+                  cond_h_dev_ + std::size_t(row) * std::size_t(arch_.emb_dim));
   }
-  project_refs(ctx, spec.l_ref, spec.ref_tokens_dev,
-               cond_h_dev_ + std::size_t(spec.l_text) * std::size_t(arch_.emb_dim));
+  run_ref(ctx);
 
   std::vector<float> cos_host;
   std::vector<float> sin_host;
@@ -236,33 +274,6 @@ void Ideogram4Dit::prepare_conditioning(const CondSpec& spec, cudaStream_t strea
                                stream));
     CUDA_CHECK(cudaMemcpyAsync(rope_sin_dev_, sin_host.data(), sin_host.size() * sizeof(float), cudaMemcpyHostToDevice,
                                stream));
-  }
-}
-
-void Ideogram4Dit::project_text(nn::Ctx& c, int rows, const __nv_bfloat16* host, __nv_bfloat16* dst) {
-  auto sc = c.scope();
-  auto raw = c.alloc<__nv_bfloat16>(rows, arch_.llm_features_dim);
-  auto normed = c.alloc<__nv_bfloat16>(rows, arch_.llm_features_dim);
-  if (!c.is_measuring()) {
-    gpu::StreamSyncGuard sg(c.stream);
-    CUDA_CHECK(cudaMemcpyAsync(raw.data, host, std::size_t(rows) * arch_.llm_features_dim * sizeof(__nv_bfloat16),
-                               cudaMemcpyHostToDevice, c.stream));
-    norm::rms_norm(raw.data, fixed_.llm_cond_norm, rows, arch_.llm_features_dim, k_cond_final_eps, normed.data, c.stream);
-  }
-  fixed_.llm_cond_proj.forward(c, normed, {dst, rows, arch_.emb_dim});
-  if (!c.is_measuring()) {
-    kernels::add_indicator_pair(dst, fixed_.embed_image_indicator, fixed_.ref_latent_indicator, rows, arch_.emb_dim,
-                                c.stream);
-  }
-}
-
-void Ideogram4Dit::project_refs(nn::Ctx& c, int rows, const __nv_bfloat16* src, __nv_bfloat16* dst) {
-  if (rows == 0) return;
-  auto sc = c.scope();
-  fixed_.ref_latent_proj.forward(c, {src, rows, arch_.ref_in_channels}, {dst, rows, arch_.emb_dim});
-  if (!c.is_measuring()) {
-    kernels::add_indicator_pair(dst, fixed_.embed_image_indicator, fixed_.ref_latent_indicator + arch_.emb_dim,
-                                rows, arch_.emb_dim, c.stream);
   }
 }
 
@@ -290,64 +301,42 @@ void Ideogram4Dit::prepare_timesteps(std::span<const float> t_values, cudaStream
 
   const std::vector<__nv_bfloat16> sin_host = build_sinusoidal_embeddings(t_values, arch_.emb_dim);
 
+  auto run_ts = [&](nn::Ctx& c) {
+    auto sc = c.scope();
+    auto t_sin = c.alloc<__nv_bfloat16>(steps, arch_.emb_dim);
+    auto t_h1 = c.alloc<__nv_bfloat16>(steps, arch_.emb_dim);
+    auto t_cond = c.alloc<__nv_bfloat16>(steps, arch_.emb_dim);
+    if (!c.is_measuring()) {
+      gpu::StreamSyncGuard sg(stream);
+      CUDA_CHECK(cudaMemcpyAsync(t_sin.data, sin_host.data(), sin_host.size() * sizeof(__nv_bfloat16),
+                                 cudaMemcpyHostToDevice, stream));
+    }
+    fixed_.t_mlp_in.forward(c, t_sin, t_h1);
+    if (!c.is_measuring()) norm::silu(t_h1.data, std::size_t(steps) * std::size_t(arch_.emb_dim), stream);
+    fixed_.t_mlp_out.forward(c, t_h1, t_cond);
+    nn::Tensor<__nv_bfloat16> adaln_out{adaln_all_dev_, steps, arch_.adaln_dim};
+    fixed_.adaln_proj.forward(c, t_cond, adaln_out);
+    if (!c.is_measuring()) {
+      const std::size_t elems = std::size_t(steps) * std::size_t(arch_.adaln_dim);
+      norm::silu(adaln_all_dev_, elems, stream);
+      CUDA_CHECK(cudaMemcpyAsync(final_silu_all_dev_, adaln_all_dev_, elems * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToDevice, stream));
+      norm::silu(final_silu_all_dev_, elems, stream);
+    }
+  };
+
   nn::Ctx meas = nn::Ctx::measure();
-  embed_timesteps(meas, steps, nullptr);
-  const std::uintptr_t old_scratch = reinterpret_cast<std::uintptr_t>(scratch_.at(0));
-  if (meas.total_bytes() > scratch_.capacity()) scratch_.resize(meas.total_bytes());
-  if (reinterpret_cast<std::uintptr_t>(scratch_.at(0)) != old_scratch) clear_graph_cache();
+  run_ts(meas);
+  ensure_scratch(meas.total_bytes());
 
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
-  embed_timesteps(ctx, steps, sin_host.data());
+  run_ts(ctx);
 }
 
-void Ideogram4Dit::embed_timesteps(nn::Ctx& c, int steps, const __nv_bfloat16* sin_host) {
-  auto sc = c.scope();
-  auto t_sin = c.alloc<__nv_bfloat16>(steps, arch_.emb_dim);
-  auto t_h1 = c.alloc<__nv_bfloat16>(steps, arch_.emb_dim);
-  auto t_cond = c.alloc<__nv_bfloat16>(steps, arch_.emb_dim);
-  const std::size_t sin_elems = std::size_t(steps) * arch_.emb_dim;
-  if (!c.is_measuring()) {
-    gpu::StreamSyncGuard sg(c.stream);
-    CUDA_CHECK(cudaMemcpyAsync(t_sin.data, sin_host, sin_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, c.stream));
-  }
-  fixed_.t_mlp_in.forward(c, t_sin, t_h1);
-  if (!c.is_measuring()) norm::silu(t_h1.data, sin_elems, c.stream);
-  fixed_.t_mlp_out.forward(c, t_h1, t_cond);
-  fixed_.adaln_proj.forward(c, t_cond, {adaln_all_dev_, steps, arch_.adaln_dim});
-  if (!c.is_measuring()) {
-    const std::size_t elems = std::size_t(steps) * arch_.adaln_dim;
-    norm::silu(adaln_all_dev_, elems, c.stream);
-    CUDA_CHECK(cudaMemcpyAsync(final_silu_all_dev_, adaln_all_dev_, elems * sizeof(__nv_bfloat16),
-                               cudaMemcpyDeviceToDevice, c.stream));
-    norm::silu(final_silu_all_dev_, elems, c.stream);
-  }
-}
-
-std::size_t Ideogram4Dit::render_workspace_bytes(RenderShape shape) {
-  nn::Ctx meas = nn::Ctx::measure();
-  project_text(meas, std::min(shape.text, k_llm_chunk_tokens), nullptr, nullptr);
-  project_refs(meas, shape.refs, nullptr, nullptr);
-  embed_timesteps(meas, shape.steps, nullptr);
-  run_body_impl(meas, shape, nullptr, nullptr, true, nullptr, nullptr);
-
-  Bump cond{};
-  (void)cond.alloc<__nv_bfloat16>(std::size_t(shape.text + shape.refs) * arch_.emb_dim);
-  (void)cond.alloc<float>(std::size_t(shape.tokens()) * (arch_.head_dim / 2));
-  (void)cond.alloc<float>(std::size_t(shape.tokens()) * (arch_.head_dim / 2));
-  Bump step{};
-  (void)step.alloc<__nv_bfloat16>(std::size_t(shape.steps) * arch_.adaln_dim);
-  (void)step.alloc<__nv_bfloat16>(std::size_t(shape.steps) * arch_.adaln_dim);
-  (void)step.alloc<__nv_bfloat16>(arch_.adaln_dim);
-  (void)step.alloc<__nv_bfloat16>(arch_.adaln_dim);
-  const std::size_t latent_elems = std::size_t(shape.image) * arch_.in_channels;
-  return meas.total_bytes() + cond.bytes() + step.bytes() + latent_elems * (sizeof(float) + sizeof(__nv_bfloat16));
-}
-
-void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f32_dev, __nv_bfloat16* v_bf16_dev,
-                                 bool all_resident, void (*on_block)(void* ctx, int block, int total),
-                                 void* on_block_ctx) {
-  const int l_cond = shape.text + shape.refs;
-  const int l_total = shape.tokens();
+void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident,
+                                 void (*on_block)(void* ctx, int block, int total), void* on_block_ctx) {
+  const int l_cond = cond_l_text_ + cond_l_ref_;
+  const int l_total = l_cond + cond_l_img_;
   const int d = arch_.emb_dim;
   const int chunk_rows = linear_chunk_rows(format_);
   const bool int8_fast_hw =
@@ -365,15 +354,15 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f
 
   {
     auto in_sc = c.scope();
-    auto z_bf16 = c.alloc<__nv_bfloat16>(shape.image, arch_.in_channels);
+    auto z_bf16 = c.alloc<__nv_bfloat16>(cond_l_img_, arch_.in_channels);
     if (!c.is_measuring()) {
-      norm::f32_to_bf16(z_f32_dev, z_bf16.data, std::size_t(shape.image) * arch_.in_channels, c.stream);
+      norm::f32_to_bf16(z_f32_dev, z_bf16.data, std::size_t(cond_l_img_) * std::size_t(arch_.in_channels), c.stream);
     }
-    nn::Tensor<__nv_bfloat16> h_img{h.data ? h.data + std::size_t(l_cond) * d : nullptr, shape.image, d};
+    nn::Tensor<__nv_bfloat16> h_img{h.data + std::size_t(l_cond) * std::size_t(d), cond_l_img_, d};
     fixed_.input_proj.forward(c, z_bf16, h_img);
     if (!c.is_measuring()) {
       kernels::add_indicator_pair(h_img.data, fixed_.embed_image_indicator + d, fixed_.ref_latent_indicator,
-                                  shape.image, d, c.stream);
+                                  cond_l_img_, d, c.stream);
     }
   }
 
@@ -397,51 +386,55 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f
 
   auto mod_a = c.alloc<float>(1, 4 * d);
   auto mod_b = c.alloc<float>(1, 4 * d);
-  const bool any_fused_int8 = int8_fast_hw && [&] {
-    for (int i = 0; i < arch_.num_layers; ++i) {
-      if (block_can_fuse_int8(i)) return true;
-    }
-    return false;
-  }();
-  if (c.record_perf) {
-    const char* i8_off = (format_ == linear::Format::int8) ? "shape" : "bf16";
-    perf::state().qkv_chunk.hit(false, "not_applicable", false);
-    perf::state().quant_norm.hit(any_fused_int8, i8_off, false);
-    perf::state().attn_gate.hit(any_fused_int8 || bf16_fuse_ok, "shape", false);
-    perf::state().swiglu_quant.hit(any_fused_int8, i8_off, false);
-    perf::state().mlp_gate.hit(any_fused_int8 || bf16_fuse_ok, "shape", false);
+  bool need_pre_qkv_ws = false;
+  for (int i = 0; int8_fast_hw && i < arch_.num_layers; ++i) {
+    if (block_can_fuse_int8(i)) { need_pre_qkv_ws = true; break; }
   }
-  auto pre_qkv_ws = any_fused_int8 ? c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, l_total, d))
-                                   : nn::Workspace{};
+  auto pre_qkv_ws = need_pre_qkv_ws ? c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, l_total, d))
+                                    : nn::Workspace{};
   bool has_pre_qkv = false;
   nn::Tensor<float> cur_mod = mod_a;
   nn::Tensor<float> nxt_mod = mod_b;
 
-  auto run_one_block = [&](int blk_idx, const std::byte* blk_base, const std::byte* next_blk_base,
-                           bool next_is_resident) {
+  auto run_one_block = [&](int blk_idx, const std::byte* blk_base, const std::byte* next_blk_base) {
     const BlockLayout& blk = blocks_[static_cast<std::size_t>(blk_idx)];
     const bool fused_i8 = block_can_fuse_int8(blk_idx);
+    if (c.is_measuring()) {
+      if (fused_i8) {
+        perf::state().record_fusion("quant_norm", true);
+        perf::state().record_fusion("attn_gate", true);
+        perf::state().record_fusion("swiglu_quant", true);
+        perf::state().record_fusion("mlp_gate", true);
+      } else {
+        const perf::OffReason i8_off =
+            (format_ != linear::Format::int8)                                                ? nn::k_off_bf16
+            : !int8_fast_hw                                                                  ? nn::k_off_shape_unsupported
+            : (!blk.qkv.branch.empty() || !blk.w13.branch.empty() || !blk.w2.branch.empty()) ? nn::k_off_branch_lora
+                                                                                             : nn::k_off_mixed_format;
+        perf::state().record_fusion("quant_norm", false, i8_off);
+        perf::state().record_fusion("attn_gate", bf16_fuse_ok, nn::k_off_shape_unsupported);
+        perf::state().record_fusion("swiglu_quant", false, i8_off);
+        perf::state().record_fusion("mlp_gate", false, i8_off);
+      }
+    }
     const bool chain_next =
-        fused_i8 && next_is_resident && block_can_fuse_int8(blk_idx + 1);
+        fused_i8 && (next_blk_base != nullptr) && (blk_idx + 1 < arch_.num_layers) && block_can_fuse_int8(blk_idx + 1);
 
     if (!has_pre_qkv) {
       compute_adaln(c, blk_base, blk, cur_mod);
     }
 
     const float* const scale_msa_p1 = cur_mod.data;
-    const float* const tgate_msa = cur_mod.data ? cur_mod.data + d : nullptr;
-    const float* const scale_mlp_p1 = cur_mod.data ? cur_mod.data + 2 * d : nullptr;
-    const float* const tgate_mlp = cur_mod.data ? cur_mod.data + 3 * d : nullptr;
+    const float* const tgate_msa = cur_mod.data + d;
+    const float* const scale_mlp_p1 = cur_mod.data + 2 * d;
+    const float* const tgate_mlp = cur_mod.data + 3 * d;
 
-    const auto at = [blk_base](std::size_t offset) {
-      return blk_base ? reinterpret_cast<const __nv_bfloat16*>(blk_base + offset) : nullptr;
-    };
-    const auto* attn_norm1 = at(blk.attention_norm1);
-    const auto* attn_norm2 = at(blk.attention_norm2);
-    const auto* ffn_norm1 = at(blk.ffn_norm1);
-    const auto* ffn_norm2 = at(blk.ffn_norm2);
-    const auto* norm_q = at(blk.norm_q);
-    const auto* norm_k = at(blk.norm_k);
+    const auto* attn_norm1 = reinterpret_cast<const __nv_bfloat16*>(blk_base + blk.attention_norm1);
+    const auto* attn_norm2 = reinterpret_cast<const __nv_bfloat16*>(blk_base + blk.attention_norm2);
+    const auto* ffn_norm1 = reinterpret_cast<const __nv_bfloat16*>(blk_base + blk.ffn_norm1);
+    const auto* ffn_norm2 = reinterpret_cast<const __nv_bfloat16*>(blk_base + blk.ffn_norm2);
+    const auto* norm_q = reinterpret_cast<const __nv_bfloat16*>(blk_base + blk.norm_q);
+    const auto* norm_k = reinterpret_cast<const __nv_bfloat16*>(blk_base + blk.norm_k);
 
     const nn::Linear qkv_lin = bind_slot(blk_base, blk.qkv, chunk_rows);
     const nn::Linear o_lin = bind_slot(blk_base, blk.o, chunk_rows);
@@ -451,6 +444,11 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f
       auto mlp_in_ws = c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, l_total, d));
       {
         auto attn_sc = c.scope();
+        const linear::int8::CodedBuf qkv_in = linear::int8::coded_at(pre_qkv_ws.data, l_total, d);
+        if (!has_pre_qkv && !c.is_measuring()) {
+          kernels::rms_ada_quantize_int8(h.data, attn_norm1, scale_msa_p1, qkv_in.codes, qkv_in.scale, l_total, d,
+                                         k_block_rms_eps, c.stream);
+        }
         auto attn_out = c.alloc<__nv_bfloat16>(l_total, d);
         {
           auto qkv_sc = c.scope();
@@ -458,11 +456,6 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f
           auto attn_ws = use_fp8_attn ? c.alloc_ws(kernels::fp8_attn_workspace_bytes(l_total, arch_.num_heads))
                                       : nn::Workspace{};
           if (!c.is_measuring()) {
-            const linear::int8::CodedBuf qkv_in = linear::int8::coded_at(pre_qkv_ws.data, l_total, d);
-            if (!has_pre_qkv) {
-              kernels::rms_ada_quantize_int8(h.data, attn_norm1, scale_msa_p1, qkv_in.codes, qkv_in.scale, l_total, d,
-                                             k_block_rms_eps, c.stream);
-            }
             const linear::int8::QkvRopeD256 rope{
                 norm_q, norm_k, rope_cos_dev_, rope_sin_dev_, arch_.num_heads, k_block_rms_eps,
                 kernels::k_attn_d256_scale_log2,
@@ -585,9 +578,11 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f
   };
 
   if (c.is_measuring()) {
-    const int resident = all_resident ? arch_.num_layers : resident_blocks_;
+    const auto* hbase = reinterpret_cast<const std::byte*>(heap_.base());
     for (int i = 0; i < arch_.num_layers; ++i) {
-      run_one_block(i, nullptr, nullptr, i + 1 < resident);
+      const std::byte* nb =
+          (i + 1 < resident_blocks_) ? (hbase + blocks_[static_cast<std::size_t>(i + 1)].heap_offset) : nullptr;
+      run_one_block(i, hbase + blocks_[static_cast<std::size_t>(i)].heap_offset, nb);
     }
   } else if (all_resident) {
     const auto* hbase = reinterpret_cast<const std::byte*>(heap_.base());
@@ -598,7 +593,7 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f
       }
       const std::byte* nb = (i + 1 < arch_.num_layers) ? (hbase + blocks_[static_cast<std::size_t>(i + 1)].heap_offset)
                                                        : nullptr;
-      run_one_block(i, hbase + blocks_[static_cast<std::size_t>(i)].heap_offset, nb, nb != nullptr);
+      run_one_block(i, hbase + blocks_[static_cast<std::size_t>(i)].heap_offset, nb);
     }
   } else {
     const auto* hbase = reinterpret_cast<const std::byte*>(heap_.base());
@@ -607,7 +602,7 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f
       if (on_block) on_block(on_block_ctx, i, arch_.num_layers);
       const std::byte* nb =
           (i + 1 < resident_blocks_) ? (hbase + blocks_[static_cast<std::size_t>(i + 1)].heap_offset) : nullptr;
-      run_one_block(i, hbase + blocks_[static_cast<std::size_t>(i)].heap_offset, nb, nb != nullptr);
+      run_one_block(i, hbase + blocks_[static_cast<std::size_t>(i)].heap_offset, nb);
     }
     Ring ring(ring_pieces_, ring_slots_, reinterpret_cast<std::byte*>(ring_arena_.at(0)), c.stream,
               heap_.stream_uploader());
@@ -620,7 +615,7 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f
       auto* blk_dev = const_cast<std::byte*>(guard.ptr);
       const BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
       if (!blk.f16_ranges.empty()) quant::cast_f16_ranges(blk.f16_ranges, blk_dev, c.stream);
-      run_one_block(i, blk_dev, nullptr, false);
+      run_one_block(i, blk_dev, nullptr);
     }
   }
 
@@ -629,15 +624,15 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f
     nn::Tensor<const __nv_bfloat16> final_silu{final_silu_slot_dev_, 1, arch_.adaln_dim};
     auto final_scale_bf16 = c.alloc<__nv_bfloat16>(1, d);
     auto final_scale_f32 = c.alloc<float>(1, d);
-    auto x_final = c.alloc<__nv_bfloat16>(shape.image, d);
+    auto x_final = c.alloc<__nv_bfloat16>(cond_l_img_, d);
     fixed_.final_adaln.forward(c, final_silu, final_scale_bf16);
     if (!c.is_measuring()) {
       norm::bf16_to_f32(final_scale_bf16.data, final_scale_f32.data, static_cast<std::size_t>(d), c.stream);
       const __nv_bfloat16* h_img_ptr = h.data + std::size_t(l_cond) * std::size_t(d);
-      norm::layer_ada_broadcast(h_img_ptr, nullptr, k_cond_final_eps, nullptr, final_scale_f32.data, shape.image, d,
+      norm::layer_ada_broadcast(h_img_ptr, nullptr, k_cond_final_eps, nullptr, final_scale_f32.data, cond_l_img_, d,
                                 x_final.data, c.stream);
     }
-    nn::Tensor<__nv_bfloat16> v_out{v_bf16_dev, shape.image, arch_.in_channels};
+    nn::Tensor<__nv_bfloat16> v_out{v_bf16_dev, cond_l_img_, arch_.in_channels};
     fixed_.final_linear.forward(c, x_final, v_out);
   }
 }
@@ -645,7 +640,7 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, RenderShape shape, const float* z_f
 void Ideogram4Dit::run_body(const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident, cudaStream_t stream,
                             void (*on_block)(void* ctx, int block, int total), void* on_block_ctx) {
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
-  run_body_impl(ctx, shape_, z_f32_dev, v_bf16_dev, all_resident, on_block, on_block_ctx);
+  run_body_impl(ctx, z_f32_dev, v_bf16_dev, all_resident, on_block, on_block_ctx);
 }
 
 void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bfloat16* v_bf16_dev,
@@ -654,7 +649,7 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
   gpu::DeviceGuard dg(device_);
   ensure_restored(stream);
   TELA_CHECK(step_idx >= 0 && step_idx < prepared_steps_, "ideogram4: step_idx out of range");
-  TELA_CHECK(shape_.text > 0 && shape_.image > 0, "ideogram4: conditioning not prepared");
+  TELA_CHECK(cond_l_text_ > 0 && cond_l_img_ > 0, "ideogram4: conditioning not prepared");
   TELA_CHECK(z_f32_dev != nullptr && v_bf16_dev != nullptr, "ideogram4: null step buffers");
 
   const std::size_t adaln_bytes = static_cast<std::size_t>(arch_.adaln_dim) * sizeof(__nv_bfloat16);
@@ -666,36 +661,29 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
 
   const bool all_resident = (resident_blocks_ == arch_.num_layers);
   nn::Ctx meas = nn::Ctx::measure();
-  meas.record_perf = true;
-  run_body_impl(meas, shape_, z_f32_dev, v_bf16_dev, all_resident, nullptr, nullptr);
-  const std::uintptr_t old_scratch = reinterpret_cast<std::uintptr_t>(scratch_.at(0));
-  if (meas.total_bytes() > scratch_.capacity()) scratch_.resize(meas.total_bytes());
-  if (reinterpret_cast<std::uintptr_t>(scratch_.at(0)) != old_scratch) clear_graph_cache();
+  run_body_impl(meas, z_f32_dev, v_bf16_dev, all_resident, nullptr, nullptr);
+  ensure_scratch(meas.total_bytes());
 
-  const bool allow_graph = all_resident && graph_mode != plan::CudaGraph::off && on_block == nullptr;
+  const bool allow_graph = all_resident && graph_mode != plan::CudaGraph::off && stream != nullptr && on_block == nullptr;
   if (!allow_graph) {
-    if (!logged_graph_disabled_ && on_block == nullptr) {
-      logged_graph_disabled_ = true;
-      if (graph_mode == plan::CudaGraph::off) {
-        perf::state().cuda_graph.record_off("user");
-
-      } else {
-        perf::state().cuda_graph.record_off("streaming_blocks");
-        perf::state().note("ideogram4_cuda_graph_disabled", "streaming blocks (not all resident)");
-      }
-    }
+    if (graph_mode == plan::CudaGraph::off) perf::state().record_graph_off(perf::k_off_user);
+    else if (stream == nullptr) perf::state().record_graph_off(perf::k_off_default_stream);
+    else if (!all_resident) perf::state().record_graph_off(perf::k_off_streamed_blocks);
+    else if (on_block != nullptr) perf::state().record_graph_off(perf::OffReason{"progress_cb", false});
     run_body(z_f32_dev, v_bf16_dev, all_resident, stream, on_block, on_block_ctx);
     return;
   }
 
+  const int l_total = cond_l_text_ + cond_l_ref_ + cond_l_img_;
   const WarmShapeKey warm{
-      device_, shape_.text, shape_.refs, shape_.image, arch_.num_layers, arch_.emb_dim, arch_.num_heads,
+      device_, cond_l_text_, cond_l_ref_, cond_l_img_, arch_.num_layers, arch_.emb_dim, arch_.num_heads,
       arch_.intermediate_size, linear_chunk_rows(format_), format_,
-      kernels::fp8_attn_supported() && (shape_.tokens() >= 256),
+      kernels::fp8_attn_supported() && (l_total >= 256),
   };
   if (!graph_cache_.is_warmed(warm)) {
     run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr);
     graph_cache_.mark_warmed(warm);
+    if (prepared_steps_ < 2) perf::state().record_graph_off(perf::k_off_single_step);
     return;
   }
 
@@ -714,21 +702,10 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
       scratch_.capacity(),
       stream,
   };
-  model::GraphCacheEntry<GraphKey, std::monostate>* entry = nullptr;
   const model::GraphCaptureResult res = model::capture_or_replay(
-      graph_cache_, key, stream, [&] { run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr); },
-      [] { return std::monostate{}; }, &entry);
-  const int nodes = entry ? entry->node_count : 0;
-  if (res.status == model::GraphReplay::captured) {
-    perf::state().cuda_graph.record_capture(nodes);
-  } else if (res.status == model::GraphReplay::hit) {
-    perf::state().cuda_graph.record_replay(nodes);
-  } else if (res.status == model::GraphReplay::fallback) {
-    if (!logged_graph_disabled_) {
-      logged_graph_disabled_ = true;
-      perf::state().cuda_graph.record_off(res.error ? res.error : "capture_failed", true);
-      perf::state().note("ideogram4_cuda_graph_fallback", res.error ? res.error : "capture_failed");
-    }
+      graph_cache_, key, stream, [&] { run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr); });
+  if (res.status == model::GraphReplay::fallback) {
+    if (res.error) perf::state().note("cuda_graph_error", res.error);
     run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr);
   }
 }

@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "core/fetch.h"
 #include "core/log.h"
 #include "core/safetensors.h"
 #include "engine/image_edit_parse.h"
@@ -33,10 +34,11 @@ struct RenderCli {
   std::vector<fs::path> batch_guides;
   fs::path output;
   fs::path regional;
-  std::string request, name, shots;
+  std::string request, name, shots, from;
   bool has_prompt = false;
   bool has_name = false;
   bool dry_run = false;
+  MetadataMode metadata = MetadataMode::embed;
   float preview_scale = 1.0f;
 };
 
@@ -103,7 +105,7 @@ bool is_decode_disabled(std::span<const std::string> opts) {
 }
 
 void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
-                         const fs::path& dst) {
+                         const fs::path& dst, std::string_view metadata_json = {}) {
   if (!out.latent || out.latent_floats == 0 || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 ||
       spec.latent_w <= 0)
     throw std::runtime_error("render produced no latent tensor for " + parse::utf8_from_path(dst));
@@ -124,7 +126,23 @@ void write_latent_output(const tela_engine* eng, const tela_outputs& out, const 
   }
   std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
   if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
+  if (!metadata_json.empty()) meta.emplace_back("tela", std::string(metadata_json));
   write_safetensors(dst, tensors, meta);
+}
+
+RenderSpec make_resolved_spec(const RenderSpec& base, const engine::RenderMeta& meta, const tela_engine* eng,
+                              int w, int h, int frames, const fs::path* batch_guide = nullptr) {
+  RenderSpec s = base;
+  if (!has_option_key(s.options, "preset") && !has_option_key(s.options, "checkpoint") && s.model.empty()) {
+    if (engine::resolved_preset_label(eng).ends_with(" (auto)")) s.options.insert(s.options.begin(), "preset=default");
+  }
+  const fs::path ckpt = engine::resolved_checkpoint(eng);
+  if (!ckpt.empty()) s.model = parse::utf8_from_path(ckpt.filename());
+  else if (!meta.model.empty()) s.model = meta.model;
+  if (w > 0 && h > 0) { s.width = w; s.height = h; s.size = std::to_string(w) + "x" + std::to_string(h); }
+  if (frames > 0) { s.frames = frames; s.seconds.reset(); }
+  if (batch_guide) s.refs.push_back(parse::utf8_from_path(*batch_guide));
+  return s;
 }
 
 struct ShotFrames {
@@ -182,6 +200,30 @@ std::vector<std::string> collect_asset_values(std::span<const std::string> opts,
 
 RenderCli parse_args(const std::vector<std::string>& args) {
   RenderCli cli;
+  for (FlagCursor pre{args, 0, true}; !pre.done();) {
+    auto [key, eq] = pre.next();
+    std::string norm = ascii_lower(key);
+    std::replace(norm.begin(), norm.end(), '_', '-');
+    if (norm == "from") {
+      if (!cli.from.empty()) usage("--from may only be specified once");
+      cli.from = pre.need(key, eq);
+    } else if (!eq && pre.peek()) {
+      (void)pre.need(key, eq);
+    }
+  }
+  if (!cli.from.empty()) {
+    cli.spec = load_spec_file(path_from_utf8(cli.from));
+    cli.has_prompt = !cli.spec.prompt.empty();
+    cli.refs = parse_refs(cli.spec.refs);
+  }
+  bool cli_has_refs = false, cli_has_frames = false, cli_has_seconds = false, cli_has_model = false;
+  auto begin_ref_override = [&] {
+    if (!cli.from.empty() && !cli_has_refs) {
+      cli.spec.refs.clear();
+      cli.refs = {};
+    }
+    cli_has_refs = true;
+  };
   std::vector<fs::path> guide_lists;
   std::optional<bool> routing;
   for (FlagCursor cur{args, 0, true}; !cur.done();) {
@@ -189,7 +231,10 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     std::string norm = ascii_lower(key);
     std::replace(norm.begin(), norm.end(), '_', '-');
 
-    if (norm == "ref" || norm == "input") {
+    if (norm == "from") {
+      (void)cur.need(key, eq);
+    } else if (norm == "ref" || norm == "input") {
+      begin_ref_override();
       const std::string val = cur.need(key, eq);
       cli.spec.refs.push_back(val);
       cli.refs.add(val);
@@ -201,12 +246,14 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "prompt-neg") {
       apply_spec_field(cli.spec, "prompt-neg", cur.need(key, eq), SpecPolicy::local_fs);
     } else if (norm == "guide") {
+      begin_ref_override();
       const std::string val = cur.need(key, eq);
       cli.spec.refs.push_back(val);
       cli.refs.guides.push_back({val, 0.0, 0});
     } else if (norm == "guides") {
       guide_lists.push_back(cur.need(key, eq));
     } else if (norm == "sheet") {
+      begin_ref_override();
       const std::string val = cur.need(key, eq);
       cli.spec.refs.push_back(val);
       cli.refs.sheets.push_back({val, 0.0, 0});
@@ -238,11 +285,21 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "preview-scale") {
       cli.preview_scale = parse_flag_float(key, cur.need(key, eq));
       if (cli.preview_scale < 0.5f || cli.preview_scale > 4.0f) usage("--preview-scale must be in [0.5, 4]");
+    } else if (norm == "metadata") {
+      try { cli.metadata = parse_metadata_mode(cur.need(key, eq)); }
+      catch (const std::exception& e) { usage(e.what()); }
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
+    } else if (norm == "offline") {
+      fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
-               norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model") {
+               norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" ||
+               norm == "video-codec" || norm == "video-preset" || norm == "model") {
       try {
+        if (norm == "frames") { if (!cli_has_seconds) cli.spec.seconds.reset(); cli_has_frames = true; }
+        else if (norm == "seconds") { if (!cli_has_frames) cli.spec.frames = 0; cli_has_seconds = true; }
+        else if (norm == "width" || norm == "height") { cli.spec.size.clear(); }
+        else if (norm == "model") { cli_has_model = true; }
         apply_spec_field(cli.spec, norm, cur.need(key, eq), SpecPolicy::local_fs);
       } catch (const std::exception& e) {
         usage(e.what());
@@ -258,8 +315,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       }
     }
   }
-  resolve_video_encode(cli.spec.video_encode, cli.spec.has_crf);
-  if (!cli.spec.model.empty() && !has_option_key(cli.spec.options, "checkpoint"))
+  resolve_video_encode(cli.spec.video_encode, cli.spec.video_flags);
+  if (!cli.spec.model.empty() && (cli_has_model || !has_option_key(cli.spec.options, "checkpoint")))
     cli.spec.options.push_back("checkpoint=" + cli.spec.model);
 
   for (const fs::path& list : guide_lists) {
@@ -287,6 +344,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     cli.spec.frames = 1;
     cli.spec.edits = read_regional_spec(cli.regional, cli.spec.width, routing);
   } else if (routing.has_value()) usage("--routing requires --regional");
+  if (!cli.from.empty() && !cli.request.empty()) usage("--from cannot be combined with --request");
+  if (!cli.from.empty() && !cli.shots.empty()) usage("--from cannot be combined with --shots");
   if (cli.spec.frames > 0 && cli.spec.seconds) usage("--frames and --seconds cannot both be set");
   if (!cli.spec.has_seed) cli.spec.seed = random_seed(), cli.spec.has_seed = true;
   return cli;
@@ -361,6 +420,7 @@ struct ProbedCliTarget {
 };
 
 ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
+  const fetch::ScopedOffline no_fetch;
   ProbedCliTarget out;
   std::vector<std::string_view> views;
   views.reserve(options.size());
@@ -396,6 +456,7 @@ ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
 }
 
 void run_dry_run(const RenderCli& cli) {
+  const fetch::ScopedOffline no_fetch;
   const ProbedCliTarget target = probe_cli_target(cli.spec.options);
   const bool need_prompt = target.probed ? target.probed->spec.requires_prompt : !target.standalone_upscaler;
 
@@ -459,6 +520,7 @@ void run_dry_run(const RenderCli& cli) {
       {"refs", cli.spec.refs},
       {"options", cli.spec.options},
       {"output", cli.output.string()},
+      {"metadata", metadata_mode_name(cli.metadata)},
       {"shots_count", shots.size()},
   };
   if (!cli.regional.empty()) {
@@ -558,6 +620,7 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
                            const engine::Edits& edits = {}) {
   if (open_guard.hud) {
     had_preview = true;
+    open_guard.hud->set_engine(engine.handle);
     open_guard.hud->set_output_name(name);
     HudRelay relay{open_guard.hud.get(), out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
     if (out_spec && preview_fields) tela_set_progress(engine.handle, HudRelay::callback, &relay);
@@ -570,6 +633,7 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
   HudRelay relay{nullptr, out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
   if (is_preview_enabled(tela_preview_mode(engine.handle), 2)) {
     clip_hud = std::make_unique<PreviewHud>(name, preview_scale);
+    clip_hud->set_engine(engine.handle);
     relay.hud = clip_hud.get();
     if (out_spec && preview_fields) tela_set_progress(engine.handle, HudRelay::callback, &relay);
     else tela_set_progress(engine.handle, PreviewHud::callback, clip_hud.get());
@@ -577,18 +641,6 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
   HudDetachGuard clip_guard{engine.handle, clip_hud};
   had_preview = clip_hud != nullptr;
   return engine.render(inputs, edits);
-}
-
-OwnedOutput copy_output(const tela_outputs& out) {
-  OwnedOutput owned;
-  owned.meta = out;
-  if (out.frames && out.frame_count > 0 && out.width > 0 && out.height > 0) {
-    const std::size_t n = std::size_t(out.frame_count) * out.width * out.height * 3;
-    owned.frames.assign(out.frames, out.frames + n);
-  }
-  if (out.audio && out.audio_samples > 0)
-    owned.audio.assign(out.audio, out.audio + std::size_t(out.audio_samples) * 2);
-  return owned;
 }
 
 std::string asset_stem(std::string_view spec) {
@@ -620,7 +672,10 @@ void run_request(const RenderCli& cli) {
   };
   const TensorView latent{Dtype::f32, shape, reinterpret_cast<const std::byte*>(out.latent),
                           out.latent_floats * sizeof(float)};
-  write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}});
+  std::vector<std::pair<std::string, std::string>> meta;
+  if (cli.metadata == MetadataMode::embed) meta.emplace_back("tela", spec_to_json(cli.spec).dump());
+  write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}}, meta);
+  if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(cli.output, cli.spec);
 }
 
 void run_clips(const RenderCli& cli) {
@@ -650,6 +705,8 @@ void run_clips(const RenderCli& cli) {
   const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
   const bool image_only_model = pre_probed && !pre_probed->spec.supports_video;
   const bool upscaler_image_in = is_upscaler && cli.refs.guides.empty() && !is_batch && !cli.refs.sheets.empty();
+  if (is_image_out && !dub_source_video(cli.spec.options).empty())
+    throw std::runtime_error("dub: --dub cannot write to image output " + parse::utf8_from_path(cli.output));
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
     throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " + cli.output.string() +
                              " is not allowed; use an .mp4 output)");
@@ -664,6 +721,11 @@ void run_clips(const RenderCli& cli) {
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
+  const fs::path planned_out = output_name::preview(out_spec, output_name::Fields{.frames = est_frames});
+  if (output_needs_ffmpeg(planned_out))
+    engine::require_media_tool("ffmpeg", cli.output.empty()
+                                             ? "output " + parse::utf8_from_path(planned_out.filename())
+                                             : "-o " + parse::utf8_from_path(cli.output));
   const std::vector<std::string> refmods = collect_asset_values(cli.spec.options, "refmods");
 
   auto make_fields = [&](std::size_t idx, const engine::RenderMeta& meta, int w, int h, int frames) {
@@ -745,23 +807,33 @@ void run_clips(const RenderCli& cli) {
           is_latent_out ? pre_fields : make_fields(i, meta, out.width, out.height, out.frame_count);
       auto reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, post_fields));
       const fs::path dst = reserved->path();
+      const RenderSpec resolved = make_resolved_spec(
+          cli.spec, meta, engine.handle, is_latent_out ? cli.spec.width : out.width,
+          is_latent_out ? cli.spec.height : out.height, is_latent_out ? eff_frames : out.frame_count,
+          is_batch ? &cli.batch_guides[i] : nullptr);
+      const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
       if (is_latent_out) {
-        write_latent_output(engine.handle, out, out_meta, dst);
+        write_latent_output(engine.handle, out, out_meta, dst, embed_json);
         reserved->commit();
+        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
       } else {
-        if (!out.frames && out.latent)
+        if (!out.frames && !(out.audio && out.audio_samples > 0) && out.latent)
           throw std::runtime_error(
               "render produced latents without decoded frames; pass -o <path.safetensors> or remove --decode=off");
+        const fs::path remux_src = dub_source_video(cli.spec.options);
         if (i + 1 < run_count) {
           auto owned = std::make_shared<OwnedOutput>(copy_output(out));
           const engine::VideoEncodeOptions encode = cli.spec.video_encode;
-          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps] {
-            write_output_media(owned->view(), reserved->path(), encode, fps);
+          const MetadataMode meta_mode = cli.metadata;
+          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps, embed_json, remux_src, meta_mode, resolved] {
+            write_output_media(owned->view(), reserved->path(), encode, fps, embed_json, remux_src);
             reserved->commit();
+            if (meta_mode == MetadataMode::sidecar) write_metadata_sidecar(reserved->path(), resolved);
           });
         } else {
-          write_output_media(out, dst, cli.spec.video_encode, fps);
+          write_output_media(out, dst, cli.spec.video_encode, fps, embed_json, remux_src);
           reserved->commit();
+          if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
         }
       }
       if (!had_preview) {
@@ -793,6 +865,9 @@ void run_shots(const RenderCli& cli) {
     throw std::runtime_error("--shots cannot be combined with --" + lkey);
   if (is_decode_disabled(cli.spec.options))
     throw std::runtime_error("--shots cannot be combined with --decode=off");
+  if (!dub_source_video(cli.spec.options).empty())
+    throw std::runtime_error("--shots cannot be combined with --dub");
+  engine::require_media_tool("ffmpeg", "--shots");
   check_refs_exist(cli.refs);
   validate_local_media_inputs(cli.spec);
 
@@ -811,7 +886,6 @@ void run_shots(const RenderCli& cli) {
       throw std::runtime_error(tag + "cannot use --decode=off in --shots");
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
     check_refs_exist(eff_refs, tag);
-    check_audio_ref_mode(eff_refs.audios.size(), cli.spec.options);
     const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, i, shots.size());
     if (sf.first != "off" && !fs::exists(sf.first))
       throw std::runtime_error(tag + "no such first frame " + sf.first);
@@ -822,10 +896,13 @@ void run_shots(const RenderCli& cli) {
       for (const std::string& o : list)
         if (const std::string k = parse::split_pair(o, true).key; k != "checkpoint" && k != "preset")
           check_opts.push_back(o);
+    check_audio_ref_mode(eff_refs.audios.size(), check_opts);
     if (!ff_key.empty() && (sf.chains_prev || sf.first != "off"))
       check_opts.push_back(ff_key + "=" + (sf.chains_prev ? "chain" : sf.first));
     if (!lf_key.empty() && sf.last != "off") check_opts.push_back(lf_key + "=" + sf.last);
     if (eff_refs.has_prompt_refs()) check_opts.push_back("prompt-refs=" + prompt_refs_value(eff_refs));
+    if (!dub_source_video(check_opts).empty())
+      throw std::runtime_error(tag + "cannot use --dub in --shots");
     preflight_validate_options(check_opts);
   }
   validate_shot_media_upfront(shots);
@@ -860,16 +937,12 @@ void run_shots(const RenderCli& cli) {
 
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotEntry& sh = shots[i];
-    std::vector<std::string> delta = sh.spec.options;
     const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, i, shots.size());
-    if (!ff_key.empty()) {
-      const std::string ff = sf.chains_prev ? (prev_last_frame.empty() ? "off" : prev_last_frame.string()) : sf.first;
-      delta.push_back(ff_key + "=" + ff);
-    }
-    if (!lf_key.empty()) delta.push_back(lf_key + "=" + sf.last);
+    const std::string ff =
+        sf.chains_prev ? (prev_last_frame.empty() ? "off" : parse::utf8_from_path(prev_last_frame)) : sf.first;
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
-    delta.push_back("prompt-refs=" + prompt_refs_value(eff_refs));
-    engine.set(delta);
+    engine.set(build_shot_options(cli.spec.options, sh.spec.options, ff_key, ff, lf_key, sf.last,
+                                  prompt_refs_value(eff_refs)));
 
     const int eff_frames =
         (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, shot_fps) : cli_default_frames;
@@ -913,8 +986,12 @@ void run_shots(const RenderCli& cli) {
   fields.height = final_h;
   fields.frames = total_frames;
   auto reserved = output_name::reserve(out_spec, fields);
-  engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode);
+  RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, final_w, final_h, total_frames);
+  if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
+  const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
+  engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode, embed_json);
   reserved.commit();
+  if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
   log("saved", reserved.path().string());
 }
 

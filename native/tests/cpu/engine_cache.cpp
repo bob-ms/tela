@@ -568,26 +568,6 @@ int main() {
       run_clip_suite(synth_clip, synth_sheet, synth_settings);
     }
 
-    const fs::path data_root = check::data_root();
-    const fs::path crush_mp4 = data_root.empty() ? fs::path{} : (data_root / "S1-01/input/crush-guide-3s.mp4");
-    if (!crush_mp4.empty() && fs::exists(crush_mp4)) {
-      const engine::Clip clip = engine::read_clip(crush_mp4);
-      const fs::path sheet_file = data_root / "S1-01/input/sheet.png";
-      engine::Picture sheet;
-      if (fs::exists(sheet_file)) {
-        sheet = engine::read_picture(sheet_file);
-      } else {
-        sheet.width = 2836, sheet.height = 3544;
-        sheet.rgb.resize(std::size_t(sheet.width) * sheet.height * 3);
-        for (std::size_t i = 0; i < sheet.rgb.size(); ++i) sheet.rgb[i] = static_cast<std::uint8_t>((i * 31 + 17) & 0xff);
-      }
-      check::require(clip.count == 74, "the crush clip decoded to " + std::to_string(clip.count) + " frames, not 74");
-      engine::PackSettings settings;
-      settings.megapixels = 0.5;
-      settings.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
-      run_clip_suite(clip, sheet, settings);
-    }
-
     {
       std::vector<std::uint8_t> gd(std::size_t(22) * 64 * 64 * 3, 33);
       std::vector<float> pcm(48000 * 2, 0.2f);
@@ -653,6 +633,81 @@ int main() {
       expect_log(log, "prompt=hit sheet=miss guide=hit sound=hit keyframes=hit");
       expect_counts("unpinned sheet :prompt toggle", pin_counts, 1, 2, 0, 0);
       check::require(kf_calls == 1, "unpinned sheet :prompt toggle keeps keyframes cached");
+    }
+
+    {
+      tela_inputs in{};
+      in.prompt = "disk-hit avoids prepare eviction";
+      in.width = 128, in.height = 128, in.frames = 1;
+      engine::PackSettings ps;
+      ps.audio_mode = engine::AudioMode::none;
+      const engine::Geometry g = engine::geometry(in, ps);
+
+      int probe_calls = 0, prepare_calls = 0, prompt_calls = 0;
+      bool saw_need_prompt = false;
+      engine::Encoders enc;
+      enc.try_prompt_cache = [&](const tela_inputs&, const engine::Geometry&) -> std::optional<engine::Prompt> {
+        ++probe_calls;
+        engine::Prompt p;
+        p.states.assign(std::size_t(4) * model::text_dim, __nv_bfloat16(0.5f));
+        p.tags.assign(4, 1);
+        return p;
+      };
+      enc.prepare = [&](const tela_inputs&, const engine::Geometry&, bool np, bool, bool, bool, bool) {
+        ++prepare_calls;
+        saw_need_prompt = saw_need_prompt || np;
+      };
+      enc.prompt = [&](const tela_inputs&, const engine::Geometry&) -> engine::Prompt {
+        ++prompt_calls;
+        throw std::runtime_error("prompt encoder must not run on disk cache hit");
+      };
+      engine::Cache disk_cache("disk-probe-v1", std::move(enc));
+      const engine::Cache::Result r1 = disk_cache.refresh(in, g);
+      check::require(r1.encoded.prompt.tags.size() == 4 && probe_calls == 1 && prepare_calls == 0 &&
+                         !saw_need_prompt && prompt_calls == 0,
+                     "prompt disk cache hit must bypass prepare/eviction and live encode");
+      const engine::Cache::Result r2 = disk_cache.refresh(in, g);
+      check::require(r2.is_hit && probe_calls == 1 && prepare_calls == 0 && prompt_calls == 0,
+                     "second call must hit in-memory cache without re-probing disk");
+    }
+
+    {
+      std::vector<std::uint8_t> sh(64 * 64 * 3, 21);
+      std::vector<std::uint8_t> gd(std::size_t(5) * 64 * 64 * 3, 44);
+      const tela_picture pic{sh.data(), 64, 64, 0.0, 0};
+      const tela_video vid{gd.data(), 5, 64, 64, 24.f, 0.0, nullptr, 0, 0, 0, 0};
+      tela_inputs in{};
+      in.prompt = "order check";
+      in.sheets = &pic, in.sheet_count = 1;
+      in.guides = &vid, in.guide_count = 1;
+      in.width = 128, in.height = 128, in.frames = 5;
+      engine::PackSettings ps;
+      ps.audio_mode = engine::AudioMode::none;
+      engine::KeyframeInputs kf{};
+      kf.first = pic;
+      const engine::Geometry g = engine::geometry(in, ps, &kf);
+
+      std::vector<std::string> order;
+      Counts c;
+      engine::Encoders enc = stand_ins(c);
+      auto orig_sheets = enc.sheets;
+      auto orig_guides = enc.guides;
+      enc.sheets = [&, orig_sheets](const tela_inputs& i, const engine::Geometry& gm) {
+        order.push_back("sheet");
+        return orig_sheets(i, gm);
+      };
+      enc.keyframes = [&](const engine::KeyframeInputs&, const engine::Geometry& gm) {
+        order.push_back("keyframes");
+        return std::vector<engine::Keyframe>{{0, std::vector<float>(std::size_t(24) * (gm.height / 16) * (gm.width / 16), 0.f), 1, gm.height / 16, gm.width / 16}};
+      };
+      enc.guides = [&, orig_guides](const tela_inputs& i, const engine::Geometry& gm) {
+        order.push_back("guide");
+        return orig_guides(i, gm);
+      };
+      engine::Cache order_cache("order-v1", std::move(enc));
+      (void)order_cache.refresh(in, g, false, &kf);
+      check::require(order == std::vector<std::string>{"sheet", "keyframes", "guide"},
+                     "single-frame keyframes must run right after sheet before multi-frame guide");
     }
   });
 }

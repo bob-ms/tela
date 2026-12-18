@@ -136,7 +136,8 @@ void test_list_and_show(httplib::Client& c, const fs::path& dir) {
 
   require(body_of(c.Get("/v1/refmods/beta"), 200, "show")["id"] == "beta", "show one refmod");
   require_error(c.Get("/v1/refmods/missing"), 404, "id", "show missing");
-  require_error(c.Get("/v1/refmods/..%2Falpha"), 400, "id", "show traversal");
+  require(body_of(c.Get("/v1/refmods/..%2Falpha"), 404, "show traversal")["error"]["code"] == "not_found",
+          "an id that decodes to more than one path segment matches no route");
 }
 
 Json source(const fs::path& p) { return {{"path", p.string()}}; }

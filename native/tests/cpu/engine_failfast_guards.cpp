@@ -92,6 +92,11 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
                              .string();
   const std::string cn_media = "control=" + touch(tmp.dir / "depth.mp4");
   const std::string bad_cn = "controlnet=" + write_st(tmp.dir / "not_cn.safetensors", {"blocks.0.attn.out_proj.weight"});
+  const std::string lu_path = write_st(tmp.dir / "lu.safetensors", {"conv_in.weight", "conv_out.weight"});
+  const std::string lu_up = "latent-upscaler=" + lu_path + ":x2";
+  const std::string lu_split = "latent-upscaler=" + lu_path + ":2+1";
+  const std::string lu_refine = "latent-upscaler=" + lu_path + ":x2:denoise=0.5";
+  const std::string lat_canvas = "canvas=" + touch(tmp.dir / "latent_canvas.safetensors");
 
   struct Case {
     const char* name;
@@ -108,6 +113,7 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"mask without canvas", {mask}, "--canvas"},
       {"facefix without canvas", {"facefix=on"}, "--canvas"},
       {"denoise<1 without canvas", {"denoise=0.5"}, "--canvas"},
+      {"denoise<1 without canvas hint", {"denoise=0.5"}, "latent-upscaler"},
       {"canvas+facefix without mask", {canvas, "facefix=on"}, "--mask"},
       {"facefix + first-frame", {canvas, mask, "facefix=on", ff}, "--facefix"},
       {"facefix + last-frame", {canvas, mask, "facefix=on", lf}, "--facefix"},
@@ -125,6 +131,13 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"controlnet + ref-cache", {cn, cn_media, "ref-cache=on"}, "--ref-cache"},
       {"controlnet + reuse", {cn, cn_media, "reuse-blocks=10"}, "--reuse"},
       {"controlnet + canvas", {cn, cn_media, canvas}, "--canvas"},
+      {"latent-upscaler upscale_only + canvas+mask", {lu_up, canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler upscale_only + facefix", {lu_up, canvas, mask, "facefix=on"}, "latent-upscaler"},
+      {"latent-upscaler split + canvas", {lu_split, canvas}, "latent-upscaler"},
+      {"latent-upscaler split + latent canvas + mask", {lu_split, lat_canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler refine + facefix", {lu_refine, canvas, mask, "facefix=on"}, "latent-upscaler"},
+      {"latent-upscaler split + controlnet", {lu_split, cn, cn_media}, "controlnet"},
+      {"latent-upscaler refine + controlnet", {lu_refine, cn, cn_media}, "controlnet"},
       {"valid controlnet", {cn + ":1.5:0:0.75", cn_media}, ""},
       {"valid full inpaint+dwd", {canvas, mask, "denoise=0.6", ref_mask, refmod, good_dwd}, ""},
       {"valid facefix", {canvas, mask, "facefix=on", "denoise=0.5"}, ""},
@@ -152,7 +165,8 @@ void test_windowed_attention_and_vram_invariants() {
           "unsanitized RefCache::on leaks ReuseCache bytes");
   const std::size_t spark_bytes = plan::state_bytes(ref_spark, lay.plan, dims);
 
-  for (plan::StepCache sc : {plan::StepCache::off, plan::StepCache::reuse, plan::StepCache::tea, plan::StepCache::taylor}) {
+  for (plan::StepCache sc : {plan::StepCache::off, plan::StepCache::reuse, plan::StepCache::tea, plan::StepCache::taylor,
+                             plan::StepCache::liteca}) {
     for (plan::RefCache rc : {plan::RefCache::off, plan::RefCache::on, plan::RefCache::auto_, plan::RefCache::steps}) {
       plan::Settings s;
       s.variant = plan::Variant::spark;
@@ -266,6 +280,8 @@ void test_render_compat_matrix() {
   const Case cases[] = {
       {"windowed + dwd", &g_t2v, &win, {.has_dwd_adapter = true, .audio_mode = AM::generate}, "--dwd-adapter"},
       {"windowed + cfg>1", &g_t2v, &win, {.cfg_scale = 2.f, .audio_mode = AM::generate}, "--cfg"},
+      {"windowed + stop-after-step", &g_t2v, &win, {.audio_mode = AM::generate, .stop_after_step = 6}, "pass --window-frames 0"},
+      {"stop-after-step single-pass ok", &g_t2v, &single, {.audio_mode = AM::generate, .stop_after_step = 6}, ""},
       {"windowed + kf-until + kf", &g_kf, &win, {.keyframe_until = 0.8f, .audio_mode = AM::generate}, "--keyframe-until"},
       {"windowed + kf-until no kf", &g_t2v, &win, {.keyframe_until = 0.8f, .audio_mode = AM::generate}, ""},
       {"windowed + guide + codec", &g_guide_aud, &win, {.ref_tokens_mode = RT::codec, .audio_mode = AM::forced}, "--ref-tokens"},
@@ -400,6 +416,80 @@ void test_resident_codec_vram_guard() {
           "24 GiB host RAM cap degrades 32B INT8 to disk");
 }
 
+void test_ffmpeg_cli_preflight(const TempDir& tmp) {
+  const fs::path dir = os::executable_dir();
+  const fs::path bin = fs::exists(dir / "tela.exe") ? (dir / "tela.exe") : (dir / "tela");
+  require(fs::exists(bin), "missing tela binary at " + bin.string());
+  const fs::path empty_models = tmp.dir / "empty_models";
+  fs::create_directories(empty_models);
+  const fs::path shots_json = tmp.dir / "shots.json";
+  check::write_text(shots_json, R"([{"prompt":"shot one"}])");
+
+  std::string stripped_path;
+  if constexpr (os::k_is_windows) {
+    const std::string cur = os::env_var("PATH");
+    for (std::size_t pos = 0; pos <= cur.size();) {
+      const std::size_t cut = cur.find(';', pos);
+      const std::string_view ent = std::string_view(cur).substr(pos, cut == std::string::npos ? std::string::npos : cut - pos);
+      std::string_view clean = ent;
+      if (clean.size() >= 2 && clean.front() == '"' && clean.back() == '"') clean = clean.substr(1, clean.size() - 2);
+      const fs::path d = parse::path_from_utf8(clean);
+      if (!clean.empty() && !os::is_executable(d / "ffmpeg.exe") && !os::is_executable(d / "ffmpeg")) {
+        if (!stripped_path.empty()) stripped_path.push_back(';');
+        stripped_path.append(ent);
+      }
+      if (cut == std::string::npos) break;
+      pos = cut + 1;
+    }
+  }
+
+  check::EnvGuard g_ff("TELA_FFMPEG");
+  check::EnvGuard g_fp("TELA_FFPROBE");
+  check::EnvGuard g_path("PATH", stripped_path);
+  check::EnvGuard g_home("HOME");
+  check::EnvGuard g_up("USERPROFILE");
+
+  const std::string out_mp4 = (tmp.dir / "out.mp4").string();
+  const std::string out_png = (tmp.dir / "out.png").string();
+  const std::string out_jpg = (tmp.dir / "out.jpg").string();
+  const std::string out_st = (tmp.dir / "out.safetensors").string();
+
+  const auto [c_mp4, o_mp4] = run_cli(bin, {"render", "--frames", "22", "--prompt", "hi", "-o", out_mp4});
+  require(c_mp4 == 1 && o_mp4.find("ffmpeg") != std::string::npos && o_mp4.find("TELA_FFMPEG") != std::string::npos,
+          "CLI fails fast on .mp4 without ffmpeg: " + o_mp4);
+
+  const auto [c_def, o_def] = run_cli(bin, {"render", "--frames", "22", "--prompt", "hi"});
+  require(c_def == 1 && o_def.find("ffmpeg") != std::string::npos, "CLI fails fast on default video output without ffmpeg: " + o_def);
+
+  const auto [c_jpg, o_jpg] = run_cli(bin, {"render", "--frames", "1", "--prompt", "hi", "-o", out_jpg});
+  require(c_jpg == 1 && o_jpg.find("ffmpeg") != std::string::npos, "CLI fails fast on .jpg without ffmpeg: " + o_jpg);
+
+  const auto [c_shots, o_shots] = run_cli(bin, {"render", "--shots", "@" + shots_json.string(), "-o", out_mp4});
+  require(c_shots == 1 && o_shots.find("ffmpeg") != std::string::npos, "CLI fails fast on --shots without ffmpeg: " + o_shots);
+
+  const auto [c_dec, o_dec] = run_cli(bin, {"render", "--decode=off", "--prompt", "hi", "-o", out_mp4});
+  require(c_dec == 1 && o_dec.find("--decode=off") != std::string::npos && o_dec.find("ffmpeg") == std::string::npos,
+          "--decode=off error must precede ffmpeg preflight: " + o_dec);
+
+  const auto [c_f22_png, o_f22_png] = run_cli(bin, {"render", "--frames", "22", "--prompt", "hi", "-o", out_png});
+  require(c_f22_png == 1 && o_f22_png.find("--frames 1") != std::string::npos && o_f22_png.find("ffmpeg") == std::string::npos,
+          "--frames 1 image guard must precede ffmpeg preflight: " + o_f22_png);
+
+  const auto [c_png, o_png] = run_cli(bin, {"render", "--frames", "1", "--prompt", "hi", "-o", out_png, "--models", empty_models.string()});
+  require(c_png == 1 && o_png.find("ffmpeg") == std::string::npos, ".png output must not require ffmpeg: " + o_png);
+
+  const auto [c_def1, o_def1] = run_cli(bin, {"render", "--frames", "1", "--prompt", "hi", "--models", empty_models.string()});
+  require(c_def1 == 1 && o_def1.find("ffmpeg") == std::string::npos, "default --frames 1 (.png) must not require ffmpeg: " + o_def1);
+
+  const auto [c_st, o_st] = run_cli(bin, {"render", "--decode=off", "--prompt", "hi", "-o", out_st, "--models", empty_models.string()});
+  require(c_st == 1 && o_st.find("ffmpeg") == std::string::npos, ".safetensors output must not require ffmpeg: " + o_st);
+
+  os::set_env("TELA_FFMPEG", (tmp.dir / "missing_override").string().c_str());
+  const auto [c_doc, o_doc] = run_cli(bin, {"doctor", "--json", "--models", empty_models.string()});
+  require(o_doc.find("\"ffmpeg\": false") != std::string::npos && o_doc.find("TELA_FFMPEG") != std::string::npos,
+          "doctor --json must not crash on invalid TELA_FFMPEG (rc=" + std::to_string(c_doc) + "): " + o_doc);
+}
+
 }
 
 int main() {
@@ -415,5 +505,6 @@ int main() {
     test_render_compat_matrix();
     test_canvas_audio_matrix();
     test_resident_codec_vram_guard();
+    test_ffmpeg_cli_preflight(tmp);
   });
 }

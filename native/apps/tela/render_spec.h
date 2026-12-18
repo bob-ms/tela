@@ -28,6 +28,11 @@ namespace tela::cli {
 using parse::ascii_lower;
 
 enum class SpecPolicy : std::uint8_t { local_fs, http_upload };
+enum class MetadataMode : std::uint8_t { none, sidecar, embed };
+
+inline const char* metadata_mode_name(MetadataMode mode) noexcept {
+  return mode == MetadataMode::sidecar ? "sidecar" : (mode == MetadataMode::embed ? "embed" : "none");
+}
 
 struct BadRequest : std::runtime_error {
   BadRequest(const std::string& message, std::optional<std::string> param_in = std::nullopt, int status_in = 400,
@@ -37,6 +42,12 @@ struct BadRequest : std::runtime_error {
   std::optional<std::string> param;
   int status = 400;
   std::optional<std::string> code;
+};
+
+struct VideoEncodeFlags {
+  bool has_crf = false;
+  bool has_codec = false;
+  bool has_preset = false;
 };
 
 struct RenderSpec {
@@ -50,7 +61,8 @@ struct RenderSpec {
   std::uint64_t seed = 0;
   bool has_seed = false;
   engine::VideoEncodeOptions video_encode{};
-  bool has_crf = false;
+  VideoEncodeFlags video_flags{};
+  int output_compression = -1;
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
@@ -98,6 +110,7 @@ struct OwnedOutput {
     return v;
   }
 };
+OwnedOutput copy_output(const tela_outputs& out);
 
 struct ScopedTempFiles {
   std::vector<std::filesystem::path> paths;
@@ -140,6 +153,10 @@ std::string encode(std::string_view input);
 std::string decode(std::string_view input);
 }
 
+std::pair<std::string_view, std::string_view> split_media_option_modifiers(std::string_view value,
+                                                                            std::string_view key = {});
+std::filesystem::path extract_media_option_path(std::string_view value, std::string_view key = {});
+
 template <class T>
 inline bool read_integer(std::string_view text, T& out) {
   if (text.empty()) return false;
@@ -171,9 +188,21 @@ void apply_size_spec(const std::string& value, int& width, int& height, std::vec
                      const char* label = "--size");
 std::string resolve_prompt_text(const std::string& value, std::string_view param = "prompt");
 bool is_image_output_ext(const std::filesystem::path& path);
+inline bool output_needs_ffmpeg(const std::filesystem::path& path) {
+  if (path.empty()) return true;
+  const std::string ext = ascii_lower(parse::utf8_from_path(path.extension()));
+  return ext != ".safetensors" && ext != ".png";
+}
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
+bool serves_strict_fastpath(const std::vector<std::string>& engine_options);
+std::filesystem::path dub_source_video(const std::vector<std::string>& options);
 void write_output_media(const tela_outputs& outputs, const std::filesystem::path& path,
-                        const engine::VideoEncodeOptions& encode = {}, double fps = 24.0);
+                        const engine::VideoEncodeOptions& encode = {}, double fps = 24.0,
+                        std::string_view metadata_json = {}, const std::filesystem::path& remux_video = {},
+                        int image_compression = -1);
+MetadataMode parse_metadata_mode(std::string_view raw);
+std::filesystem::path metadata_sidecar_path(const std::filesystem::path& output_path);
+void write_metadata_sidecar(const std::filesystem::path& output_path, const RenderSpec& spec);
 
 std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs);
 std::vector<tela_video> make_guide_views(const std::vector<engine::Clip>& clips, const std::vector<GuideRef>& refs);
@@ -200,6 +229,8 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
 bool parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy policy,
                      const engine::Family* family = nullptr, const MediaResolver* resolver = nullptr,
                      bool require_prompt = true);
+nlohmann::json spec_to_json(const RenderSpec& spec);
+RenderSpec load_spec_file(const std::filesystem::path& path);
 void validate_spec_geometry(const RenderSpec& spec);
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family = nullptr);
 void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family = nullptr,
@@ -210,6 +241,11 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
 std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy, const std::string& resolved_ckpt,
                                                  const std::string& target_family,
                                                  std::span<const std::string> job_opts);
+std::vector<std::string> build_shot_options(std::span<const std::string> base_opts,
+                                            std::span<const std::string> shot_opts,
+                                            std::string_view ff_key, std::string_view ff_val,
+                                            std::string_view lf_key, std::string_view lf_val,
+                                            std::string_view prompt_refs_val);
 
 std::string checkpoint_format_label(std::string_view name);
 bool is_probeable_model_entry(const std::filesystem::path& p);

@@ -52,11 +52,23 @@ struct ImageArtifact {
 enum class JobKind : std::uint8_t { video, image };
 enum class JobStatus : std::uint8_t { queued, in_progress, completed, failed };
 enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
-struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; std::string content_type; };
+struct ArtifactLookup {
+  enum class Status : std::uint8_t { ok, not_found, not_ready, failed } status = Status::not_found;
+  std::shared_ptr<ArtifactFile> file;
+  std::string content_type;
+};
+struct RemixSource {
+  ArtifactLookup::Status status = ArtifactLookup::Status::not_found;
+  std::shared_ptr<ArtifactFile> file;
+  std::string model, size;
+  int width = 0, height = 0, frames = 0;
+  std::optional<double> seconds;
+};
 
 struct JobRecord {
   std::string id, model, size_label, content_type;
   JobKind kind = JobKind::video;
+  double fps = double(k_default_video_fps);
   JobStatus status = JobStatus::queued;
   int progress = 0;
   std::uint64_t version = 0;
@@ -140,6 +152,7 @@ struct ServerCore {
   std::optional<nlohmann::json> get_job(const std::string& id, JobKind kind = JobKind::video);
   ArtifactLookup get_job_artifact(const std::string& id, JobKind kind = JobKind::video);
   std::shared_ptr<const JobPreview> get_job_preview(const std::string& id, JobKind kind);
+  RemixSource get_video_remix_source(const std::string& id);
   DeleteResult delete_job(const std::string& id, JobKind kind = JobKind::video);
   void handle_video_events(httplib::Response& res, std::string_view id);
   void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);

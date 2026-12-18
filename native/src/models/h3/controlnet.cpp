@@ -263,6 +263,10 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
     throw std::runtime_error(std::format("controlnet: the control blocks take a {}-wide timestep curve, but this "
                                          "checkpoint's adaln_t_table is {} wide; omit --controlnet",
                                          k_curve_dim, model.weights.curve_dim));
+  if (model.weights.adaln_unpruned)
+    throw std::runtime_error(
+        "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
+        "adaln_basis; use a pruned checkpoint or convert via `tela quantize`");
   if (request.control_latent.size() != request.video.size())
     throw std::runtime_error(std::format("controlnet: control latent has {} values, the video latent {}",
                                          request.control_latent.size(), request.video.size()));

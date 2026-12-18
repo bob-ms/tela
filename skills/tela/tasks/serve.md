@@ -70,7 +70,7 @@ curl -fsS -X POST http://127.0.0.1:8765/v1/images/generations \
 Accepts `multipart/form-data` (`image`, `image[]`, `ref`, `ref[]`, `mask`) or JSON (`image`/`ref`/`images`/`refs` as file paths, base64, or `data:` URIs).
 - **Without `mask`:** reference-conditioned edit.
 - **With plain `mask`:** auto-promotes `image` to `canvas=` and sets `mask=` for localized inpainting.
-- **With mask modifiers (`:invert`, `:grow=N`, `:feather=N`), `denoise`, or `refmod`:** Top-level `"mask"` does not parse modifiers — pass `"canvas=..."`, `"mask=...:feather=12"`, `"denoise=0.8"`, or `"refmod=..."` inside `"options"` (works on both `/v1/images/edits` and `/v1/images/generations`).
+- **With mask modifiers (`:invert`, `:grow=N`, `:feather=N`), `denoise`, or `refmod`:** In JSON requests, pass `"mask"` (or `"inpaint_mask"`) together with `"mask_invert": true`, `"mask_grow": N`, and `"mask_feather": N` (0–256), or pass `"canvas=..."`, `"mask=...:feather=12"`, `"denoise=0.8"`, or `"refmod=..."` inside `"options"` (works on `/v1/images/edits`, `/v1/images/generations`, and `/v1/videos`). Also supports `GET /v1/refmods` and structured ref objects `{"data": "...", "size": "736x1312", "window": "0..1", "prompt_only": true}` in `"refs"` / `"images"` / `"videos"` / `"audios"`.
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8765/v1/images/edits \
@@ -165,6 +165,6 @@ Provides `TelaImageRender` (`/v1/images/*`) and `TelaVideoRender` (`/v1/videos/*
 - **`Content-Length` is required on every `POST` except `/free`.** Chunked transfer encoding is rejected (max body `64 MiB`). Never pipe `jq ... | curl --data-binary @-`; capture `BODY=$(jq ...)` and pass `-d "$BODY"` (or `--data-binary @/tmp/req.json`).
 - **Per-request state resets to startup defaults.** Each call starts fresh from startup flags plus that call's overrides. Startup `--sampler`/`--knots` carry over across same-family `"model"` switches unless overridden (or omitted at startup).
 - **Switching LoRAs per request:** Startup `--lora` persists on same-family calls unless `"lora=none"` appears before `"lora=new_lora.safetensors:1.0:branch"` in `"options"`.
-- **Top-level `mask` semantics:** On `/v1/images/edits`, `image` + `mask` auto-promotes `image` to `canvas=` and sets inpaint `mask=`. On `/v1/videos`, top-level `mask` sets inpaint `mask=` only when `canvas=` is in `"options"`, otherwise it sets `ref_mask=`.
+- **Top-level `mask` semantics:** On `/v1/images/edits`, `image` + `mask` auto-promotes `image` to `canvas=` and sets inpaint `mask=`. On `/v1/videos`, top-level `mask` (and `inpaint_mask`) now routes through `OptionRole::edit_mask` to inpaint `mask=` on every endpoint, not `ref_mask=`; passing both `mask` and `inpaint_mask` is rejected.
 - **Blocked per-request `"options"` keys:** `reset`, `device`, `models`, `spill_dir`, and `ram_budget` can only be set on `tela serve` startup.
 - **Artifact retention:** Keeps up to `64` video jobs (`DELETE /v1/videos/{id}` frees temp `.mp4` files) and `32` URL-format image artifacts (oldest auto-evict FIFO; all temp files delete on exit).

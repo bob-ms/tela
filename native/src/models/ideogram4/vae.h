@@ -27,9 +27,6 @@ struct Config {
   bool operator==(const Config&) const = default;
 };
 
-std::size_t encode_tile_headroom(const Config& cfg, int height, int width) noexcept;
-std::size_t decode_headroom(const Config& cfg, int height, int width) noexcept;
-
 struct NormW {
   const float* weight = nullptr;
   const float* bias = nullptr;
@@ -110,7 +107,6 @@ class AutoEncoder {
 
   void load_encoder(const Safetensors& st, cudaStream_t stream);
   void load_decoder(const Safetensors& st, cudaStream_t stream);
-  void release_scratch() noexcept;
   void release_encoder() noexcept;
   void release_decoder() noexcept;
   void release_vram() noexcept;
@@ -118,9 +114,13 @@ class AutoEncoder {
   bool has_encoder() const noexcept { return has_enc_; }
   bool has_decoder() const noexcept { return has_dec_; }
   const Config& config() const noexcept { return cfg_; }
+  std::size_t scratch_bytes() const noexcept { return scratch_.capacity(); }
   std::size_t vram_bytes() const noexcept {
     return enc_arena_.capacity() + dec_arena_.capacity() + scratch_.capacity();
   }
+
+  static std::size_t encode_working_bytes(int height, int width, int ch = 128) noexcept;
+  static std::size_t decode_working_bytes(int height, int width, int ch = 128) noexcept;
 
   std::vector<float> encode(const std::uint8_t* rgb_u8, int height, int width, std::size_t vram_budget_bytes,
                             cudaStream_t stream);
@@ -132,6 +132,7 @@ class AutoEncoder {
                                           std::size_t vram_budget_bytes, cudaStream_t stream);
 
  private:
+  void ensure_scratch(std::size_t bytes);
   std::vector<float> encode_tile(const std::uint8_t* rgb_u8, int height, int width, cudaStream_t stream);
   std::vector<std::uint8_t> decode_tile(const float* z_chw, bool is_device_ptr, int latent_h, int latent_w,
                                         cudaStream_t stream);

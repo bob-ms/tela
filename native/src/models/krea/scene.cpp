@@ -130,16 +130,16 @@ Residency sample(Dit& dit, const Sampling& req, Canvas size, std::vector<float>&
   (void)plan.alloc<Bf16>(1, elems);
 
   Arena io;
-  io.resize(plan.total_bytes());
+  io.resize(plan.total_bytes());  // perf-lint-ok: once per render, before the denoise loop
   gpu::StreamSyncGuard drain(stream);
   auto c = nn::Ctx::over(io.at(0), io.capacity(), stream);
   const auto x = c.alloc<Bf16>(1, elems), v = c.alloc<Bf16>(1, elems);
   const auto residency = [&] {
     Arena taps;
-    taps.resize(context.size_bytes());
+    taps.resize(context.size_bytes());  // perf-lint-ok: once per render, before the denoise loop
     gpu::StreamSyncGuard drain_taps(stream);
     auto* device_text = reinterpret_cast<Bf16*>(taps.at(0));
-    CUDA_CHECK(cudaMemcpyAsync(device_text, context.data(), context.size_bytes(), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_text, context.data(), context.size_bytes(), cudaMemcpyHostToDevice, stream));  // perf-lint-ok: once per render
     return dit.prepare({size.lat_h(), size.lat_w(), rows},
                        {device_text, std::span(sigmas).first(size.steps), req.references, req.routing,
                         req.positions, req.last_ref_weight},
@@ -251,7 +251,7 @@ std::vector<float> encode_image(const ImageVae& vae, Canvas size, std::span<cons
   (void)measure.alloc<float>(1, size.latent_elems());
   (void)measure.alloc_ws(scratch_bytes);
   Arena buffer;
-  buffer.resize(measure.total_bytes());
+  buffer.resize(measure.total_bytes());  // perf-lint-ok: once per reference image, before sampling
   auto c = nn::Ctx::over(buffer.at(0), buffer.capacity(), stream);
   const auto image = c.alloc<float>(k_rgb_channels, size.pixels());
   const auto latent = c.alloc<float>(1, size.latent_elems());
@@ -262,7 +262,7 @@ std::vector<float> encode_image(const ImageVae& vae, Canvas size, std::span<cons
     for (int i = 0; i < size.pixels(); ++i)
       chw[std::size_t(channel) * size.pixels() + i] = rgb[std::size_t(i) * k_rgb_channels + channel];
   gpu::StreamSyncGuard drain(stream);
-  CUDA_CHECK(cudaMemcpyAsync(image.data, chw.data(), image.bytes(), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(image.data, chw.data(), image.bytes(), cudaMemcpyHostToDevice, stream));  // perf-lint-ok: once per reference image
   vae.encode(encoder, image.data, size.height, size.width, latent.data);
   CUDA_CHECK(cudaMemcpyAsync(raw.data(), latent.data, latent.bytes(), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
@@ -380,8 +380,14 @@ engine::RenderResult Scene::State::finish(Canvas size, const Sampling& req, cons
   report(progress, size, TELA_STAGE_DECODE_DONE, 0, result.decode_ms);
   cancelled(progress);
   report(progress, size, TELA_STAGE_DONE, 0, elapsed_ms(start));
-  perf::state().emit(Config::blocks - placement.resident_blocks, Config::blocks, result.encode_ms, result.sample_ms,
-                     result.decode_ms, elapsed_ms(start));
+  perf::state().emit({
+      .streamed_blocks = Config::blocks - placement.resident_blocks,
+      .total_blocks = Config::blocks,
+      .enc_ms = result.encode_ms,
+      .dit_ms = result.sample_ms,
+      .vae_ms = result.decode_ms,
+      .total_ms = elapsed_ms(start),
+  });
   return result;
 }
 

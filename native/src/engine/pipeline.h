@@ -5,6 +5,7 @@
 #include "core/safetensors.h"
 #include "engine/image_edit.h"
 #include "gpu/profile.h"
+#include "models/common/vram.h"
 #include "tela/engine.h"
 
 #include <cuda_runtime.h>
@@ -70,6 +71,7 @@ struct ModelSpec {
   bool supports_controlnet = false;
   bool supports_dials = false;
   bool supports_prompt_refs = false;
+  bool supports_spectral_trace = false;
   std::size_t min_vram_bytes = 0;
 };
 
@@ -117,6 +119,13 @@ enum class HostWeights { parked, dropped };
 int render(tela_engine* engine, const tela_inputs* in, tela_outputs* out, const Edits* edits,
            std::optional<FaceMaskReport>* face_masks = nullptr);
 HostWeights free_vram(tela_engine& engine, bool drop = false);
+struct PreviewFramesView {
+  const std::uint8_t* rgb = nullptr;
+  int frame_count = 0;
+  int width = 0;
+  int height = 0;
+  float fps = 0.f;
+};
 
 struct Pipeline {
   virtual ~Pipeline() = default;
@@ -133,6 +142,7 @@ struct Pipeline {
   virtual void set_cancel_flag(const std::atomic<bool>* flag) noexcept { (void)flag; }
   virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }
   virtual ResidencyStatus residency_status() const noexcept { return {}; }
+  virtual PreviewFramesView preview_frames() const noexcept { return {}; }
 };
 
 struct Family {
@@ -149,7 +159,6 @@ struct Family {
 };
 
 std::span<const Family> families();
-const Family* probe_family(const Safetensors& ckpt);
 const Family* probe_family_path(const std::filesystem::path& path);
 std::optional<ProbedModel> probe_model(const std::filesystem::path& path);
 std::filesystem::path resolve_upscaler_path(const std::filesystem::path& spec,
@@ -175,7 +184,7 @@ struct ProgressMeta {
 
 inline void emit_progress(tela_progress_fn fn, void* ctx, tela_stage stage, int step = 0, int steps = 0, int block = 0,
                           int blocks = 0, int width = 0, int height = 0, int frames = 0,
-                          const ProgressMeta& meta = {}) noexcept {
+                          const ProgressMeta& meta = {}, void* cuda_stream = nullptr) noexcept {
   if (!fn) return;
   tela_progress_event ev{};
   ev.stage = stage;
@@ -196,6 +205,7 @@ inline void emit_progress(tela_progress_fn fn, void* ctx, tela_stage stage, int 
   ev.encode_ms = meta.encode_ms;
   ev.dit_ms = meta.dit_ms;
   ev.decode_ms = meta.decode_ms;
+  ev.cuda_stream = cuda_stream;
   fn(ctx, &ev);
 }
 
@@ -217,10 +227,8 @@ inline MediaInputView require_media_input(const tela_inputs& in, std::string_vie
   throw parse::ValidationError(std::string(tag) + ": requires -i / --ref <image|video> input");
 }
 
-inline std::size_t current_vram_used_bytes() noexcept {
-  std::size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= free_b) return total_b - free_b;
-  return 0;
+inline std::size_t current_vram_used_bytes(int device = -1) noexcept {
+  return vram::self_used_bytes(device);
 }
 
 }

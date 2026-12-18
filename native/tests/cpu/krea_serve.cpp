@@ -598,7 +598,7 @@ void test_image_cancellation_and_failure() {
   const auto j = poll(http, failed, "failed");
   require(j["error"]["message"] == "krea rendering is not implemented yet", "async edit failure preserves backend error");
   const auto content = http.Get(failed + "/content");
-  require(content && content->status == 409, "failed image job has no content");
+  require(content && content->status == 400, "failed image job has no content");
   const auto metrics = http.Get("/health");
   require(metrics && Json::parse(metrics->body)["jobs_in_progress"] == 0, "failed image no longer counts for lease drain");
   require(fs::is_empty(tmp.dir), "failed and cancelled image jobs leave no files");

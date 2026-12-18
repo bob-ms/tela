@@ -12,7 +12,6 @@
 #include "models/common/quantize.h"
 #include "models/common/vram.h"
 #include "models/ideogram4/lora_policy.h"
-#include "models/ideogram4/vram_plan.h"
 
 #include <algorithm>
 #include <cstring>
@@ -298,22 +297,65 @@ bool block_needs_gpu_build(const Safetensors& st, const ArchConfig& arch, int bl
   return false;
 }
 
-vram::RingPlan choose_residency(std::size_t usable, std::size_t workspace, std::span<const std::size_t> blocks,
-                               std::size_t granularity, bool render) {
-  if (const auto plan = plan_block_residency(usable, workspace, blocks, granularity)) {
-    if (render) {
-      log("ideogram4_vram", std::format("reserve_mib={} headroom_mib={} resident={}/{} ring_slots={}",
-                                       workspace >> 20, usable >> 20, plan->resident_layers, blocks.size(),
-                                       plan->ring_slots));
-    }
-    return *plan;
-  }
-  if (!render) return {0, 1};
-  throw std::runtime_error(std::format(
-      "ideogram4: insufficient VRAM for DiT workspace and streamed weights (workspace {} MiB, available {} MiB)",
-      workspace >> 20, usable >> 20));
+std::size_t estimate_workspace_bytes(const ArchConfig& arch, int l_total = 0) noexcept {
+  const std::size_t l_est = (l_total > 0) ? std::max<std::size_t>(static_cast<std::size_t>(l_total), 4608) : 4608;
+  const std::size_t d = static_cast<std::size_t>(std::max(arch.emb_dim, 0));
+  const std::size_t mlp = static_cast<std::size_t>(std::max(arch.intermediate_size, 0));
+  const std::size_t h_buf = l_est * d * sizeof(__nv_bfloat16);
+  const std::size_t qkv_buf = l_est * 3u * d * sizeof(__nv_bfloat16);
+  const std::size_t mlp_rows = std::min<std::size_t>(l_est, 4096);
+  const std::size_t mlp_buf = mlp_rows * 2u * mlp * sizeof(__nv_bfloat16);
+  return vram::sat_add(vram::sat_add(h_buf * 3u, qkv_buf), vram::sat_add(mlp_buf, std::size_t(128) << 20));
 }
 
+std::size_t estimate_fixed_weight_bytes(const ArchConfig& arch) noexcept {
+  const std::size_t d = static_cast<std::size_t>(std::max(arch.emb_dim, 0));
+  const std::size_t adaln = static_cast<std::size_t>(std::max(arch.adaln_dim, 0));
+  const std::size_t in_ch = static_cast<std::size_t>(std::max(arch.in_channels, 0));
+  const std::size_t ref_ch = arch.has_ref_cond ? static_cast<std::size_t>(std::max(arch.ref_in_channels, 0)) : 0;
+  const std::size_t llm = static_cast<std::size_t>(std::max(arch.llm_features_dim, 0));
+  const std::size_t elems = d * in_ch + d * ref_ch + d * llm + 2u * d * d + 2u * adaln * d + in_ch * d;
+  return vram::sat_add(elems * sizeof(__nv_bfloat16), std::size_t(4) << 20);
+}
+
+std::size_t estimate_block_weight_bytes(const ArchConfig& arch, linear::Format format) noexcept {
+  const std::size_t d = static_cast<std::size_t>(std::max(arch.emb_dim, 0));
+  const std::size_t adaln = static_cast<std::size_t>(std::max(arch.adaln_dim, 0));
+  const std::size_t mlp = static_cast<std::size_t>(std::max(arch.intermediate_size, 0));
+  const std::size_t w_elem = (format == linear::Format::int8) ? sizeof(std::int8_t) : sizeof(__nv_bfloat16);
+  const std::size_t mat_elems = 4u * d * adaln + 4u * d * d + 3u * mlp * d;
+  const std::size_t scale_overhead =
+      (format == linear::Format::int8) ? (8u * d + 2u * mlp) * sizeof(float) : std::size_t(0);
+  const std::size_t norm_overhead = (8u * d + 2u * static_cast<std::size_t>(std::max(arch.head_dim, 0))) * sizeof(__nv_bfloat16);
+  return round_up(vram::sat_add(mat_elems * w_elem, vram::sat_add(scale_overhead, norm_overhead)), k_align);
+}
+
+}
+
+std::size_t Ideogram4Dit::full_vram_bytes(int l_total) const noexcept {
+  if (!loaded_) return estimate_vram_bytes(arch_, format_, l_total);
+  return vram::sat_add(vram::sat_add(fixed_weight_bytes(), heap_.used()), estimate_workspace_bytes(arch_, l_total));
+}
+
+std::size_t Ideogram4Dit::estimate_vram_bytes(const ArchConfig& arch, linear::Format format, int l_total) noexcept {
+  const std::size_t layers = static_cast<std::size_t>(std::max(arch.num_layers, 0));
+  const std::size_t blocks_bytes = layers * estimate_block_weight_bytes(arch, format);
+  return vram::sat_add(vram::sat_add(estimate_fixed_weight_bytes(arch), blocks_bytes),
+                       estimate_workspace_bytes(arch, l_total));
+}
+
+vram::RingPlan Ideogram4Dit::plan_ring(std::size_t vram_budget_bytes, std::size_t peer_vram_bytes, int l_total) const {
+  std::vector<std::size_t> blk_bytes_list(static_cast<std::size_t>(arch_.num_layers));
+  std::size_t max_blk = 0;
+  for (int i = 0; i < arch_.num_layers; ++i) {
+    blk_bytes_list[static_cast<std::size_t>(i)] = blocks_[static_cast<std::size_t>(i)].bytes;
+    max_blk = std::max(max_blk, blk_bytes_list[static_cast<std::size_t>(i)]);
+  }
+  const std::size_t owned = vram::sat_add(vram_mapped_bytes(), peer_vram_bytes);
+  const std::size_t fixed =
+      vram::sat_add(peer_vram_bytes, vram::sat_add(fixed_weight_bytes(), estimate_workspace_bytes(arch_, l_total)));
+  const std::size_t usable = vram::usable_bytes_or_fallback(device_, owned, vram_budget_bytes, fixed);
+  return vram::pick_ring_plan(usable, blk_bytes_list, max_blk, 24.0, 2.5);
 }
 
 void Ideogram4Dit::refresh_weights_hash() noexcept {
@@ -334,7 +376,7 @@ void Ideogram4Dit::refresh_weights_hash() noexcept {
 void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfig& raw_arch,
                         linear::Format target_format, std::span<const lora::File> lora_files,
                         std::size_t vram_budget_bytes, const std::filesystem::path& spill_dir, cudaStream_t stream,
-                        RenderShape shape) {
+                        std::size_t peer_vram_bytes) {
   TELA_CHECK(st_owner != nullptr, "ideogram4 dit::load: null safetensors owner");
   gpu::DeviceGuard dg(device_);
   release_vram();
@@ -346,6 +388,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
   const Safetensors& st = *st_owner;
   arch_ = raw_arch;
   format_ = target_format;
+  vram_budget_bytes_ = vram_budget_bytes;
   const std::string& pfx = arch_.prefix;
 
   std::optional<lora::Stack> lora_stack;
@@ -517,6 +560,19 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
     max_blk_bytes = std::max(max_blk_bytes, blk.bytes);
   }
 
+  const vram::RingPlan rplan = plan_ring(vram_budget_bytes, peer_vram_bytes, 0);
+  resident_blocks_ = std::clamp(rplan.resident_layers, 0, arch_.num_layers);
+  ring_slots_ = (resident_blocks_ < arch_.num_layers) ? std::max(1, rplan.ring_slots) : 0;
+
+  heap_.set_spill_dir(spill_dir);
+  const std::size_t gran = heap_.ensure_granularity();
+  std::size_t total_heap = 0;
+  for (int i = 0; i < arch_.num_layers; ++i) {
+    total_heap += round_up(blocks_[static_cast<std::size_t>(i)].bytes, gran);
+  }
+  heap_.reserve(total_heap);
+  if (resident_blocks_ < arch_.num_layers) heap_.reserve_host(total_heap);
+
   bool any_otf_no_fold = false;
   std::size_t max_raw_bytes = 0;
   std::vector<std::string> stems;
@@ -536,26 +592,9 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
     }
   }
 
-  heap_.set_spill_dir(spill_dir);
-  const std::size_t gran = heap_.ensure_granularity();
-  const std::size_t fixed_bytes = fixed_weight_bytes();
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, fixed_bytes, vram_budget_bytes, fixed_bytes);
-  const std::size_t load_workspace = any_otf_no_fold ? 2 * round_up(max_raw_bytes, k_align) + max_blk_bytes : 0;
-  const std::size_t render_workspace = shape.image > 0 ? render_workspace_bytes(shape) : 0;
-  const auto plan = choose_residency(usable, std::max(load_workspace, render_workspace), blk_bytes_list, gran,
-                                     shape.image > 0);
-  resident_blocks_ = plan.resident_layers;
-  ring_slots_ = plan.ring_slots;
-
-  std::size_t total_heap = 0;
-  for (const auto bytes : blk_bytes_list) total_heap += round_up(bytes, gran);
-  heap_.reserve(total_heap);
-  if (resident_blocks_ < arch_.num_layers) heap_.reserve_host(total_heap);
-
-  std::optional<quant::OnTheFlyInt8Stage> otf_stage;
+  quant::OnTheFlyInt8Stage otf_stage("ideogram4_otf_int8");
   if (any_otf_no_fold) {
-    otf_stage.emplace("ideogram4_otf_int8");
-    otf_stage->init(max_raw_bytes, resident_blocks_ < arch_.num_layers ? max_blk_bytes : 0);
+    otf_stage.init(max_raw_bytes, resident_blocks_ < arch_.num_layers ? max_blk_bytes : 0);
   }
 
   std::size_t unmapped_total = 0;
@@ -580,7 +619,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
     heap_.align_granularity();
 
     if (gpu_build) {
-      std::byte* const dst_dev = is_resident ? reinterpret_cast<std::byte*>(ptr) : otf_stage->blk_dev();
+      std::byte* const dst_dev = is_resident ? reinterpret_cast<std::byte*>(ptr) : otf_stage.blk_dev();
       quant::StagedSmall small;
       write_block_small_bf16(
           arch_, bp, blk, stack_ptr,
@@ -593,7 +632,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
           });
       std::vector<DevCopy> sc;
       small.append_copies(sc);
-      if (!sc.empty()) otf_stage->upload_batch(sc, stream);
+      if (!sc.empty()) otf_stage.upload_batch(sc, stream);
 
       for (int m = 0; m < 5; ++m) {
         block_matrix_parts(arch_, bp, m, stems, part_rows, lkey);
@@ -615,9 +654,9 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
                                            slot.codes_off + r_off * std::size_t(slot.cols),
                                            slot.scale_off + r_off * sizeof(float), ms, mc, blk.f16_ranges, "ideogram4 dit");
               ms.append_copies(mc);
-              otf_stage->upload_batch(mc, stream);
+              otf_stage.upload_batch(mc, stream);
             } else {
-              otf_stage->quantize_matrix(st, stems[p] + ".weight", pr, slot.cols,
+              otf_stage.quantize_matrix(st, stems[p] + ".weight", pr, slot.cols,
                                         dst_dev + slot.codes_off + r_off * std::size_t(slot.cols),
                                         reinterpret_cast<float*>(dst_dev + slot.scale_off) + r_off, stream);
             }
@@ -634,7 +673,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
             r_off += static_cast<std::size_t>(part_rows[p]);
           }
           ms.append_copies(mc);
-          otf_stage->upload_batch(mc, stream);
+          otf_stage.upload_batch(mc, stream);
           if (!blk.f16_ranges.empty()) {
             quant::cast_f16_ranges(blk.f16_ranges, dst_dev, stream);
             blk.f16_ranges.clear();
@@ -710,10 +749,8 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
 
   {
     gpu::StreamSyncGuard sg(stream);
-    if (otf_stage) otf_stage->finish(stream);
+    if (any_otf_no_fold) otf_stage.finish(stream);
   }
-  otf_stage.reset();
-  fold_scratch.dev.release();
 
   if (resident_blocks_ < arch_.num_layers) {
     heap_.pin_host_tail(blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset);
@@ -729,12 +766,11 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
 void Ideogram4Dit::set_resident(int new_resident, cudaStream_t stream, int ring_slots) {
   if (!loaded_) return;
   gpu::DeviceGuard dg(device_);
-  const int target = std::clamp(new_resident, 0, arch_.num_layers);
-  const int slots = target < arch_.num_layers ? std::max(1, ring_slots) : 0;
-  if (!parked_ && target == resident_blocks_ && slots == ring_slots_) return;
   clear_graph_cache();
   ring_arena_.release();
+  ring_pieces_ = {};
   parked_ = true;
+  const int target = std::clamp(new_resident, 0, arch_.num_layers);
   const std::size_t keep_bytes =
       (target >= arch_.num_layers) ? heap_.used() : blocks_[static_cast<std::size_t>(target)].heap_offset;
   heap_.set_resident(keep_bytes, stream, target < arch_.num_layers ? HostPin::tail : HostPin::unpinned);
@@ -747,34 +783,27 @@ void Ideogram4Dit::set_resident(int new_resident, cudaStream_t stream, int ring_
   }
   resident_blocks_ = target;
   if (resident_blocks_ < arch_.num_layers) {
-    ring_slots_ = slots;
+    ring_slots_ = std::max(1, ring_slots);
     heap_.pin_host_tail(blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset);
     quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   } else {
     ring_slots_ = 0;
-    ring_pieces_ = {};
-    ring_arena_.release();
   }
   parked_ = false;
   refresh_weights_hash();
 }
 
-bool Ideogram4Dit::fits_resident_render(RenderShape shape, std::size_t vram_budget_bytes) {
-  const std::size_t owned = fixed_weight_bytes() + heap_.mapped() + ring_arena_.capacity();
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, owned, vram_budget_bytes, fixed_weight_bytes());
-  return heap_.used() + render_workspace_bytes(shape) <= usable;
-}
-
-void Ideogram4Dit::plan_render(RenderShape shape, std::size_t vram_budget_bytes, cudaStream_t stream) {
+void Ideogram4Dit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream, std::size_t peer_vram_bytes,
+                            int l_total) {
+  vram_budget_bytes_ = vram_budget_bytes;
+  if (!loaded_) return;
   gpu::DeviceGuard dg(device_);
-  const std::size_t owned = fixed_weight_bytes() + heap_.mapped() + ring_arena_.capacity();
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, owned, vram_budget_bytes, fixed_weight_bytes());
-  std::vector<std::size_t> blocks;
-  blocks.reserve(blocks_.size());
-  for (const auto& block : blocks_) blocks.push_back(block.bytes);
-  const auto plan = choose_residency(usable, render_workspace_bytes(shape), blocks, heap_.ensure_granularity(), true);
-  set_resident(plan.resident_layers, stream, plan.ring_slots);
+  const vram::RingPlan rplan = plan_ring(vram_budget_bytes, peer_vram_bytes, l_total);
+  const int target_resident = std::clamp(rplan.resident_layers, 0, arch_.num_layers);
+  const int target_slots = (target_resident < arch_.num_layers) ? std::max(1, rplan.ring_slots) : 0;
+  if (!parked_ && target_resident == resident_blocks_ && target_slots == ring_slots_) return;
+  set_resident(target_resident, stream, target_slots);
 }
 
 }

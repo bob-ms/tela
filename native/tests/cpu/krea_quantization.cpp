@@ -3,6 +3,7 @@
 #include "synth_safetensors.h"
 
 #include <array>
+#include <nlohmann/json.hpp>
 #include <string_view>
 
 using namespace tela;

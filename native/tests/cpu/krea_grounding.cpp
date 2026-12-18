@@ -1,7 +1,7 @@
 #include "check.h"
 #include "models/common/image_resize.h"
 #include "models/krea/text.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/qwen3vl/tokens.h"
 
 #include <algorithm>
 #include <array>
