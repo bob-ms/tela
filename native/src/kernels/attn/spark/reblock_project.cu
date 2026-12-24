@@ -92,6 +92,15 @@ __global__ void __launch_bounds__(k_gram_threads)
       for (int k = 0; k < 4; ++k) batch[warp * head_dim + 4 * lane + k] = round_bf16(x[k]);
     }
     __syncthreads();
+    // Sums are taken about the first sample: raw second moments of a large mean lose the covariance in float32,
+    // and the factor then overflows to NaN. `mean` holds that sample until the loop ends.
+    if (first == 0) {
+      if (threadIdx.x < head_dim) mean[threadIdx.x] = batch[threadIdx.x];
+      __syncthreads();
+    }
+    if (first + warp < count)
+      for (int k = 0; k < 4; ++k) batch[warp * head_dim + 4 * lane + k] -= mean[4 * lane + k];
+    __syncthreads();
     const int n_rows = min(32, count - first);
     if (threadIdx.x < head_dim) {
       for (int r = 0; r < n_rows; ++r) sum_col += batch[r * head_dim + threadIdx.x];

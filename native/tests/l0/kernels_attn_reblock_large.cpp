@@ -317,7 +317,7 @@ void test_reblock_chunked_large(bool fast) {
   std::fflush(stdout);
 }
 
-void test_centered_covariance_factor() {
+void test_centered_covariance_factor(float mean, float noise) {
   require(attn::detail::factor_smem_bytes() + 2 * sizeof(float) <= 64 * 1024, "factor exceeds 64 KiB per block");
   constexpr int tokens = 33 * attn::tile, heads = 2;
   std::vector<__nv_bfloat16> hq_shift(std::size_t(tokens) * heads * k_dim), hq_const(hq_shift.size());
@@ -326,8 +326,8 @@ void test_centered_covariance_factor() {
     for (int r = 0; r < tokens; ++r) {
       const std::size_t off = (std::size_t(r) * heads + h) * k_dim;
       for (int d = 0; d < k_dim; ++d) {
-        const float base = 0.5f * rng.uniform();
-        const float shift = (d < 16) ? ((d & 1) ? 4.0f : -4.0f) : 0.f;
+        const float base = noise * rng.uniform();
+        const float shift = (d < 16) ? ((d & 1) ? mean : -mean) : 0.f;
         hq_shift[off + d] = __float2bfloat16_rn(base + shift);
         hq_const[off + d] = __float2bfloat16_rn(shift);
       }
@@ -416,7 +416,8 @@ void test_centered_covariance_factor() {
               "constant-Q centered ridge Cholesky diagonal out of expected ~1e-3 range");
     }
   }
-  std::printf("centered_covariance_factor: FP64 oracle rel_l2=%.3e, constant-Q ridge OK\n", rel);
+  std::printf("centered_covariance_factor: mean=%g noise=%g FP64 oracle rel_l2=%.3e, constant-Q ridge OK\n", mean, noise,
+              rel);
 }
 
 void test_failfast_guards() {
@@ -482,7 +483,8 @@ int main(int argc, char** argv) {
     test_multilevel_pingpong(fast);
     test_boundary_and_spark_e2e(fast);
     test_reblock_chunked_large(fast);
-    test_centered_covariance_factor();
+    test_centered_covariance_factor(4.f, 0.5f);
+    test_centered_covariance_factor(40.f, 0.1f);
     test_failfast_guards();
   });
 }
