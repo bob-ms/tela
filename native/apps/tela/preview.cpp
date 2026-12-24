@@ -178,9 +178,24 @@ PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols, int term_r
   return {rows, cols};
 }
 
-void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t* rgb_out) {
+std::pair<int, int> fit_preview_pixels(int src_w, int src_h, int max_edge) {
+  if (src_w <= 0 || src_h <= 0 || max_edge <= 0) return {0, 0};
+  const int long_edge = std::max(src_w, src_h);
+  if (long_edge <= max_edge) return {src_w, src_h};
+  const double ratio = double(max_edge) / double(long_edge);
+  return {std::max(1, int(std::lround(double(src_w) * ratio))),
+          std::max(1, int(std::lround(double(src_h) * ratio)))};
+}
+
+bool project_latent_rgb(const float* z0, int channels, int video_h, int video_w, std::uint8_t* rgb_out) {
+  if (!z0 || !rgb_out || video_h <= 0 || video_w <= 0 || channels != k_latent_rgb_channels) return false;
   const std::size_t hw = std::size_t(video_h) * std::size_t(video_w);
   project_latent_rgb(z0, hw, hw, rgb_out, k_latent_to_rgb, k_latent_to_rgb_bias);
+  return true;
+}
+
+void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t* rgb_out) {
+  (void)project_latent_rgb(z0, k_latent_rgb_channels, video_h, video_w, rgb_out);
 }
 
 void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h) {
@@ -273,12 +288,7 @@ bool supports_kitty_graphics() {
 }
 
 std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, float scale) {
-  const int max_edge = int(std::lround(256 * scale));
-  if (decoded_w <= 0 || decoded_h <= 0 || max_edge <= 0) return {0, 0};
-  const int long_edge = std::max(decoded_w, decoded_h);
-  if (long_edge <= max_edge) return {decoded_w, decoded_h};
-  const double ratio = double(max_edge) / double(long_edge);
-  return {std::max(1, int(std::lround(decoded_w * ratio))), std::max(1, int(std::lround(decoded_h * ratio)))};
+  return fit_preview_pixels(decoded_w, decoded_h, int(std::lround(256 * scale)));
 }
 
 std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows, std::uint32_t image_id) {

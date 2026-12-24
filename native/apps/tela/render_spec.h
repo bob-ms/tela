@@ -51,7 +51,7 @@ struct VideoEncodeFlags {
 };
 
 struct RenderSpec {
-  std::string prompt, prompt_neg, model, size, out;
+  std::string prompt, prompt_neg, model, size, out, last_frame_out, preview;
   std::filesystem::path resolved_model;
   std::vector<std::string> refs, options;
   engine::Edits edits;

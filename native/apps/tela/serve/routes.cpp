@@ -531,6 +531,8 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
              {"ok", true}, {"ready", is_r}, {"version", TELA_VERSION}, {"abi_version", tela_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
+             {"vram_loaded", s.is_vram_loaded()},
+             {"idle_unload_seconds", s.backend.idle_unload_ms > 0 ? (s.backend.idle_unload_ms / 1000) : 0},
              {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
              {"jobs_queued", queued}, {"jobs_in_progress", running},
              {"perf", std::move(perf_json)},
@@ -709,12 +711,22 @@ const engine::Family* resolve_json_model(const serve_detail::ServerCore& s, nloh
 void preflight_validate_spec(const RenderSpec& spec, const engine::Family* family,
                              const std::optional<engine::ModelSpec>& mspec, const engine::Edits* edits = nullptr) {
   const engine::ModelSpec* sp = mspec ? &*mspec : nullptr;
-  if (const RefBundle parsed_refs = parse_refs(spec.refs); parsed_refs.has_prompt_refs()) {
-    std::vector<std::string> check_opts = spec.options;
+  std::vector<std::string> check_opts = spec.options;
+  if (spec.cfg > 0.0f) check_opts.push_back("cfg=" + std::format("{:g}", spec.cfg));
+  if (!spec.prompt_neg.empty()) check_opts.push_back("prompt-neg=" + spec.prompt_neg);
+  if (const RefBundle parsed_refs = parse_refs(spec.refs); parsed_refs.has_prompt_refs())
     check_opts.push_back("prompt-refs=" + prompt_refs_value(parsed_refs));
-    preflight_validate_options(check_opts, family, sp, edits);
-  } else {
-    preflight_validate_options(spec.options, family, sp, edits);
+  preflight_validate_options(check_opts, family, sp, edits);
+
+  if (family && std::string_view(family->name) == "h3" && !(sp && sp->is_upscaler)) {
+    std::vector<std::string_view> views(check_opts.begin(), check_opts.end());
+    const engine::Options parsed = engine::parse(views);
+    const float eff_cfg = spec.cfg > 0.0f ? spec.cfg : parsed.cfg_scale;
+    const std::string_view eff_prompt_neg = !spec.prompt_neg.empty() ? std::string_view(spec.prompt_neg)
+                                                                     : std::string_view(parsed.prompt_neg);
+    if (eff_cfg > 1.0f && parse::trim(eff_prompt_neg).empty())
+      throw BadRequest("cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)", "prompt_neg", 400,
+                       "invalid_value");
   }
 }
 
@@ -934,6 +946,8 @@ struct ParsedVideoRequest {
   std::optional<engine::ModelSpec> mspec;
   std::optional<std::string> size_val, width_val, height_val;
   std::string mask_path, mask_suffix;
+  std::vector<ShotEntry> shots;
+  bool has_preview = false;
   bool standalone_up = false;
 };
 
@@ -948,6 +962,11 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
     if (norm == "prompt") {
       apply_spec_field(spec, "prompt", field.content, SpecPolicy::http_upload, out.family, &resolver);
       has_prompt = true;
+    } else if (norm == "shots") {
+      out.shots = load_shots_json(field.content, SpecPolicy::http_upload, out.family, &resolver);
+    } else if (norm == "preview") {
+      spec.preview = validate_http_preview(field.content);
+      out.has_preview = true;
     } else if (norm == "size") out.size_val = field.content;
     else if (norm == "width") out.width_val = field.content;
     else if (norm == "height") out.height_val = field.content;
@@ -974,7 +993,8 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, out.family, &resolver);
     }
   }
-  out.standalone_up = validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, has_prompt, true, false);
+  out.standalone_up =
+      validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, has_prompt || !out.shots.empty(), true, false);
   apply_http_geometry(spec, out.size_val, out.width_val, out.height_val, out.family, resolver);
   for (const auto& [k, f] : req.form.files) {
     const std::string norm = ascii_lower(k);
@@ -1008,10 +1028,28 @@ void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, 
     }
     j.erase("input_reference");
   }
+  if (j.contains("shots") && !j["shots"].is_null()) {
+    out.shots = parse_shots_array(j["shots"], SpecPolicy::http_upload, out.family, &resolver);
+    j.erase("shots");
+  }
+  if (j.contains("preview") && !j["preview"].is_null()) {
+    const auto& pv = j["preview"];
+    if (pv.is_boolean()) {
+      spec.preview = pv.get<bool>() ? "on" : "off";
+    } else if (pv.is_string()) {
+      spec.preview = validate_http_preview(pv.get<std::string>());
+    } else {
+      throw BadRequest("'preview' must be a boolean or string", "preview");
+    }
+    out.has_preview = true;
+    j.erase("preview");
+  }
   extract_typed_refs_and_inpaint_mask(j, spec, resolver, out.mask_path, out.mask_suffix);
   extract_json_geometry(j, out.size_val, out.width_val, out.height_val);
   parse_spec_json(j, spec, SpecPolicy::http_upload, out.family, &resolver, false);
-  out.standalone_up = validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, !spec.prompt.empty(), true, true);
+  out.standalone_up =
+      validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, !spec.prompt.empty() || !out.shots.empty(),
+                                        true, true);
   apply_http_geometry(spec, out.size_val, out.width_val, out.height_val, out.family, resolver);
 }
 
@@ -1049,6 +1087,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       rec->spec.frames = remix_src.frames;
       rec->spec.seconds = remix_src.seconds;
     }
+    if (!parsed.has_preview && !remix_src.preview.empty()) rec->spec.preview = remix_src.preview;
   }
   wire_mask(s, rec->spec, parsed.mask_path, rec->temp_inputs, parsed.family, parsed.mask_suffix, false);
 
@@ -1062,6 +1101,17 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
   preflight_validate_spec(rec->spec, parsed.family, parsed.mspec);
+  if (!parsed.shots.empty()) {
+    if (!remix_from.empty()) throw BadRequest("shots cannot be combined with remix", "shots");
+    if (!rec->spec.prompt.empty()) throw BadRequest("shots cannot be combined with prompt", "shots");
+    engine::ModelSpec standalone_spec{};
+    standalone_spec.is_upscaler = true;
+    const engine::ModelSpec* eff_sp = parsed.mspec ? &*parsed.mspec : (parsed.standalone_up ? &standalone_spec : nullptr);
+    validate_shots_upfront(rec->spec, parse_refs(rec->spec.refs), parsed.shots, SpecPolicy::http_upload, parsed.family,
+                           eff_sp);
+    rec->shots = std::move(parsed.shots);
+    rec->family = parsed.family;
+  }
 
   if (!remix_from.empty()) {
     const std::uint64_t n = s.seq.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1304,7 +1354,7 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
     if (!s.backend.free_vram) { send_json(res, 500, openai_error(500, "free_vram unavailable")); return; }
     const auto drop = req.has_param("drop") ? req.get_param_value("drop") : "false";
     if (drop != "true" && drop != "false") throw BadRequest("'drop' must be true or false", "drop");
-    const auto [free_mb, total_mb, weights] = s.backend.free_vram(drop == "true");
+    const auto [free_mb, total_mb, weights] = s.free_vram_now(drop == "true");
     send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
                          {"weights", weights == engine::HostWeights::parked ? "parked" : "dropped"}});
     return;

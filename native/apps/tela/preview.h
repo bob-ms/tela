@@ -24,6 +24,7 @@
 
 namespace tela::cli {
 
+inline constexpr int k_latent_rgb_channels = static_cast<int>(std::size(k_latent_to_rgb[0]));
 inline constexpr int k_max_preview_frames = 8;
 inline constexpr std::array<std::string_view, 5> k_sfumato_glyphs = {"\xc2\xb7", "\xe2\x96\x91", "\xe2\x96\x92", "\xe2\x96\x93", "\xe2\x96\x88"};
 
@@ -52,6 +53,8 @@ bool is_preview_enabled(int mode, bool is_tty, const char* term);
 bool is_preview_enabled(int mode, int fd);
 std::vector<int> select_keyframe_indices(int video_t, int max_frames = k_max_preview_frames);
 PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols = 0, int term_rows = 0, float scale = 1.0f);
+std::pair<int, int> fit_preview_pixels(int src_w, int src_h, int max_edge);
+bool project_latent_rgb(const float* z0, int channels, int video_h, int video_w, std::uint8_t* rgb_out);
 void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t* rgb_out);
 void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);
 void downsample_rgb_box(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);
